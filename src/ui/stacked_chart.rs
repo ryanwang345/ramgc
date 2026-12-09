@@ -11,9 +11,6 @@ const BRAILLE_DOTS: [[u8; 4]; 2] = [
     [0x08, 0x10, 0x20, 0x80],
 ];
 
-/// 8-step sub-character horizontal block characters for ultra-smooth progress bars
-const SUB_BLOCKS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
-
 /// Zero-allocation Unicode Braille stacked area chart (2 or 3 stacked percentage layers)
 /// with a subtle 50% horizontal reference dotted guide.
 pub struct StackedAreaChart<'a> {
@@ -109,7 +106,10 @@ impl<'a> Widget for StackedAreaChart<'a> {
     }
 }
 
-/// Smooth 8-level sub-character segmented progress bar (up to 3 colored segments on a track).
+/// Seamless solid-background segmented progress bar (up to 4 colored segments on a track).
+/// Uses pure terminal cell background fills (`' '` + `bg`) instead of Unicode block/sub-block
+/// glyphs (`█`, `▏`..`▉`) so mobile SSH clients (iOS/Android) and HiDPI fonts never render
+/// vertical hairline seams, broken gaps, or mismatched glyph heights between cells.
 pub struct SegmentedBar<'a> {
     /// Each segment is (fraction 0..=1, color). Fractions are laid out left-to-right.
     pub segments: &'a [(f64, Color)],
@@ -122,54 +122,45 @@ impl<'a> Widget for SegmentedBar<'a> {
             return;
         }
         let w = area.width as usize;
-        let total_sub = w * 8;
 
-        // Compute cumulative sub-pixel end positions on the stack (max 4 segments)
+        // Compute contiguous integer cell end positions on the stack (max 4 segments).
+        // Using cumulative cell rounding guarantees segments touch edge-to-edge with zero track gaps.
         let mut ends = [(0usize, Color::Reset); 4];
         let mut seg_count = 0usize;
         let mut acc = 0.0f64;
+        let mut prev_end = 0usize;
+
         for &(frac, color) in self.segments.iter().take(4) {
-            if frac <= 0.0 {
+            if !frac.is_finite() || frac <= 0.0 {
                 continue;
             }
             acc = (acc + frac).clamp(0.0, 1.0);
-            ends[seg_count] = ((acc * total_sub as f64).round() as usize, color);
-            seg_count += 1;
+            let mut end_col = ((acc * w as f64).round() as usize).min(w);
+            // Preserve visibility for small but real non-zero segments (e.g. >= 1.5%)
+            if end_col == prev_end && frac >= 0.015 && prev_end < w {
+                end_col = prev_end + 1;
+            }
+            if end_col > prev_end {
+                ends[seg_count] = (end_col, color);
+                seg_count += 1;
+                prev_end = end_col;
+            }
         }
 
         let y = area.y;
+        let mut seg_idx = 0usize;
         for cx in 0..w {
-            let cell_start = cx * 8;
-            let cell_end = cell_start + 8;
+            while seg_idx < seg_count && cx >= ends[seg_idx].0 {
+                seg_idx += 1;
+            }
+            let bg = if seg_idx < seg_count {
+                ends[seg_idx].1
+            } else {
+                self.track
+            };
             let cell = &mut buf[(area.x + cx as u16, y)];
-
-            // Find the first segment that covers past `cell_start`
-            let mut drawn = false;
-            for i in 0..seg_count {
-                let (seg_end, seg_color) = ends[i];
-                if seg_end <= cell_start {
-                    continue;
-                }
-                if seg_end >= cell_end {
-                    cell.set_char('█').set_fg(seg_color).set_bg(self.track);
-                } else {
-                    let partial = (seg_end - cell_start).min(8);
-                    // Background is the next segment's color if one exists immediately after, else track
-                    let next_bg = if i + 1 < seg_count && ends[i + 1].0 > seg_end {
-                        ends[i + 1].1
-                    } else {
-                        self.track
-                    };
-                    cell.set_char(SUB_BLOCKS[partial])
-                        .set_fg(seg_color)
-                        .set_bg(next_bg);
-                }
-                drawn = true;
-                break;
-            }
-            if !drawn {
-                cell.set_char(' ').set_bg(self.track);
-            }
+            cell.reset();
+            cell.set_char(' ').set_bg(bg);
         }
     }
 }
@@ -255,5 +246,53 @@ impl<'a> Widget for NetSparkline<'a> {
                 }
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segmented_bar_uses_seamless_solid_cells_without_gaps() {
+        let track = Color::Rgb(54, 54, 62);
+        let c1 = Color::Rgb(66, 158, 255);
+        let c2 = Color::Rgb(245, 194, 66);
+        let c3 = Color::Rgb(50, 197, 182);
+
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buf = Buffer::empty(area);
+        let bar = SegmentedBar {
+            segments: &[(0.45, c1), (0.18, c2), (0.12, c3)],
+            track,
+        };
+        bar.render(area, &mut buf);
+
+        let mut seen_track = false;
+        let mut counts = (0usize, 0usize, 0usize, 0usize);
+        for x in 0..40 {
+            let cell = &buf[(x, 0)];
+            // Must use pure space + background fill (never font-dependent █/▏..▉ glyphs)
+            assert_eq!(cell.symbol(), " ");
+            if cell.bg == track {
+                seen_track = true;
+                counts.3 += 1;
+            } else {
+                // Once track starts, filled segments must never reappear (zero gaps)
+                assert!(!seen_track, "gap detected in SegmentedBar at col {}", x);
+                if cell.bg == c1 {
+                    counts.0 += 1;
+                } else if cell.bg == c2 {
+                    counts.1 += 1;
+                } else if cell.bg == c3 {
+                    counts.2 += 1;
+                } else {
+                    panic!("unexpected color {:?} at col {}", cell.bg, x);
+                }
+            }
+        }
+        assert!(counts.0 > 0 && counts.1 > 0 && counts.2 > 0 && counts.3 > 0);
+        assert_eq!(counts.0 + counts.1 + counts.2 + counts.3, 40);
     }
 }
