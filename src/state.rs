@@ -1,5 +1,4 @@
 use serde::Serialize;
-use std::collections::VecDeque;
 
 pub const HISTORY_LEN: usize = 60;
 
@@ -11,15 +10,34 @@ pub struct CpuMetrics {
     pub idle_pct: f32,
     pub temp_c: Option<f32>,
     pub core_count: usize,
+    pub p_core_count: Option<usize>,
+    pub e_core_count: Option<usize>,
+    pub per_core_pct: Vec<f32>,
+    pub load_avg: [f64; 3],
+    pub uptime_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GpuMetrics {
     pub chip_name: String,
     pub core_count: Option<u32>,
+    pub die_core_slots: Option<u32>,
+    pub mgpu_count: Option<u32>,
+    pub gp_count: Option<u32>,
+    pub gpu_gen: Option<u32>,
+    pub metal_plugin: Option<String>,
+    pub core_masks: Vec<u32>,
     pub device_pct: f32,
     pub render_pct: f32,
     pub tiler_pct: f32,
+    pub temp_c: Option<f32>,
+    pub in_use_mem_bytes: u64,
+    pub alloc_mem_bytes: u64,
+    pub pb_size_bytes: u64,
+    pub tiled_scene_bytes: u64,
+    pub split_scene_count: u64,
+    pub recovery_count: u64,
+    pub last_submit_pid: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -29,6 +47,10 @@ pub struct DiskMetrics {
     pub total_bytes: u64,
     pub read_bytes_per_sec: f64,
     pub write_bytes_per_sec: f64,
+    pub ssd_temp_c: Option<f32>,
+    pub ssd_health_pct: Option<u8>,
+    pub ssd_tbw_tb: Option<f64>,
+    pub smart_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -40,6 +62,9 @@ pub struct RamMetrics {
     pub compressed_bytes: u64,
     pub swap_used_bytes: u64,
     pub swap_total_bytes: u64,
+    pub pageins_per_sec: f64,
+    pub pageouts_per_sec: f64,
+    pub decompressions_per_sec: f64,
     pub pressure: MemoryPressure,
 }
 
@@ -61,18 +86,45 @@ impl MemoryPressure {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BatteryMetrics {
+    pub charge_pct: f32,
+    pub is_charging: bool,
+    pub external_connected: bool,
+    pub fully_charged: bool,
+    /// Real-time system/battery power draw in Watts
+    pub power_watts: Option<f32>,
+    /// Wall adapter input power in Watts when plugged in
+    pub adapter_watts: Option<f32>,
+    /// Battery health = AppleRawMaxCapacity / DesignCapacity * 100
+    pub health_pct: Option<f32>,
+    pub cycle_count: Option<u32>,
+    pub temp_c: Option<f32>,
+    pub time_remaining_mins: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ProcessEntry {
     pub pid: i32,
     pub ppid: i32,
     pub name: String,
-    pub path: String,
     pub phys_footprint: u64,
     pub cpu_pct: f32,
+    pub ports: Vec<u16>,
     pub is_dev: bool,
     pub is_orphan: bool,
     pub is_frozen: bool,
     pub is_protected: bool,
-    pub score: u8,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ListeningPort {
+    pub port: u16,
+    pub bind_addr: String,
+    pub pid: i32,
+    pub process_name: String,
+    pub phys_footprint: u64,
+    pub is_dev: bool,
+    pub is_protected: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,44 +170,93 @@ pub struct SystemSnapshot {
     pub gpu: GpuMetrics,
     pub disk: DiskMetrics,
     pub ram: RamMetrics,
+    pub battery: Option<BatteryMetrics>,
     pub fan: FanMetrics,
     pub net: NetMetrics,
     pub top_processes: Vec<ProcessEntry>,
+    pub listening_ports: Vec<ListeningPort>,
+}
+
+/// Fixed-size stack-allocated ring buffer — zero heap allocations across the app lifetime.
+#[derive(Debug, Clone)]
+pub struct RingHistory<T: Copy> {
+    buf: [T; HISTORY_LEN],
+    head: usize,
+}
+
+impl<T: Copy> RingHistory<T> {
+    pub fn new(fill: T) -> Self {
+        Self {
+            buf: [fill; HISTORY_LEN],
+            head: 0,
+        }
+    }
+
+    pub fn push(&mut self, val: T) {
+        self.buf[self.head] = val;
+        self.head = (self.head + 1) % HISTORY_LEN;
+    }
+
+    pub fn copy_ordered(&self, out: &mut [T; HISTORY_LEN]) {
+        let first_len = HISTORY_LEN - self.head;
+        out[..first_len].copy_from_slice(&self.buf[self.head..]);
+        out[first_len..].copy_from_slice(&self.buf[..self.head]);
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct TelemetryHistory {
-    /// (user_pct, system_pct)
-    pub cpu: VecDeque<(f32, f32)>,
-    /// (device_pct, render_pct, tiler_pct)
-    pub gpu: VecDeque<(f32, f32, f32)>,
+    pub cpu: RingHistory<(f32, f32, f32)>,
+    pub gpu: RingHistory<(f32, f32, f32)>,
+    pub net: RingHistory<(f64, f64)>,
 }
 
 impl TelemetryHistory {
     pub fn new() -> Self {
-        let mut cpu = VecDeque::with_capacity(HISTORY_LEN);
-        let mut gpu = VecDeque::with_capacity(HISTORY_LEN);
-        for _ in 0..HISTORY_LEN {
-            cpu.push_back((0.0, 0.0));
-            gpu.push_back((0.0, 0.0, 0.0));
+        Self {
+            cpu: RingHistory::new((0.0, 0.0, 0.0)),
+            gpu: RingHistory::new((0.0, 0.0, 0.0)),
+            net: RingHistory::new((0.0, 0.0)),
         }
-        Self { cpu, gpu }
     }
 
     pub fn push(&mut self, snap: &SystemSnapshot) {
-        if self.cpu.len() >= HISTORY_LEN {
-            self.cpu.pop_front();
-        }
-        self.cpu.push_back((snap.cpu.user_pct, snap.cpu.system_pct));
-
-        if self.gpu.len() >= HISTORY_LEN {
-            self.gpu.pop_front();
-        }
-        self.gpu.push_back((
+        self.cpu
+            .push((snap.cpu.user_pct, snap.cpu.system_pct, 0.0));
+        self.gpu.push((
             snap.gpu.device_pct,
             snap.gpu.render_pct,
             snap.gpu.tiler_pct,
         ));
+        self.net
+            .push((snap.net.down_bytes_per_sec, snap.net.up_bytes_per_sec));
+    }
+
+    pub fn cpu_ordered(&self) -> [(f32, f32, f32); HISTORY_LEN] {
+        let mut out = [(0.0, 0.0, 0.0); HISTORY_LEN];
+        self.cpu.copy_ordered(&mut out);
+        out
+    }
+
+    pub fn gpu_ordered(&self) -> [(f32, f32, f32); HISTORY_LEN] {
+        let mut out = [(0.0, 0.0, 0.0); HISTORY_LEN];
+        self.gpu.copy_ordered(&mut out);
+        for item in &mut out {
+            let sum = item.0 + item.1 + item.2;
+            if sum > 100.0 {
+                let scale = 100.0 / sum;
+                item.0 *= scale;
+                item.1 *= scale;
+                item.2 *= scale;
+            }
+        }
+        out
+    }
+
+    pub fn net_ordered(&self) -> [(f64, f64); HISTORY_LEN] {
+        let mut out = [(0.0, 0.0); HISTORY_LEN];
+        self.net.copy_ordered(&mut out);
+        out
     }
 }
 
@@ -178,6 +279,16 @@ pub fn format_gib(bytes: u64) -> String {
     }
 }
 
+pub fn format_gib_short(bytes: u64) -> String {
+    let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gib >= 1.0 {
+        format!("{:.1}G", gib)
+    } else {
+        let mib = bytes as f64 / (1024.0 * 1024.0);
+        format!("{:.0}M", mib)
+    }
+}
+
 pub fn format_rate(bytes_per_sec: f64) -> String {
     if bytes_per_sec >= 1024.0 * 1024.0 * 1024.0 {
         format!("{:.1} GB/s", bytes_per_sec / (1024.0 * 1024.0 * 1024.0))
@@ -185,5 +296,50 @@ pub fn format_rate(bytes_per_sec: f64) -> String {
         format!("{:.1} MB/s", bytes_per_sec / (1024.0 * 1024.0))
     } else {
         format!("{:.0} KB/s", bytes_per_sec / 1024.0)
+    }
+}
+
+pub fn format_rate_short(bytes_per_sec: f64) -> String {
+    if bytes_per_sec >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1}G", bytes_per_sec / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes_per_sec >= 1024.0 * 1024.0 {
+        format!("{:.1}M", bytes_per_sec / (1024.0 * 1024.0))
+    } else {
+        format!("{:.0}K", bytes_per_sec / 1024.0)
+    }
+}
+
+pub fn format_uptime(secs: u64) -> String {
+    let days = secs / 86400;
+    let hours = (secs % 86400) / 3600;
+    let mins = (secs % 3600) / 60;
+    if days > 0 {
+        format!("{}d {}h", days, hours)
+    } else if hours > 0 {
+        format!("{}h {}m", hours, mins)
+    } else {
+        format!("{}m", mins)
+    }
+}
+
+pub fn format_minutes(mins: u32) -> String {
+    let h = mins / 60;
+    let m = mins % 60;
+    if h > 0 {
+        format!("{}h{:02}m", h, m)
+    } else {
+        format!("{}m", m)
+    }
+}
+
+pub fn format_ports_compact(ports: &[u16]) -> String {
+    if ports.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<String> = ports.iter().take(2).map(|p| format!(":{}", p)).collect();
+    if ports.len() > 2 {
+        format!("{}+{}", shown.join(","), ports.len() - 2)
+    } else {
+        shown.join(",")
     }
 }

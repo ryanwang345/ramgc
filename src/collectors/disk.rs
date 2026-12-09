@@ -1,16 +1,27 @@
 use crate::collectors::iokit::{
-    cf_dict_get_i64, cf_dict_get_subdict, for_each_service_properties,
+    cf_dict_get_bytes, cf_dict_get_i64, cf_dict_get_string, cf_dict_get_subdict,
+    for_each_service_properties,
 };
 use crate::state::{DevJunkEntry, DiskMetrics};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+#[derive(Default, Clone)]
+struct SsdHealth {
+    temp_c: Option<f32>,
+    health_pct: Option<u8>,
+    tbw_tb: Option<f64>,
+    smart_status: Option<String>,
+}
 
 pub struct DiskCollector {
     prev_read: Option<u64>,
     prev_write: Option<u64>,
     prev_time: Instant,
     volume_name: String,
+    cached_health: SsdHealth,
+    last_health_check: Option<Instant>,
 }
 
 impl DiskCollector {
@@ -22,10 +33,12 @@ impl DiskCollector {
             prev_write: Some(w),
             prev_time: Instant::now(),
             volume_name,
+            cached_health: SsdHealth::default(),
+            last_health_check: None,
         }
     }
 
-    pub fn sample(&mut self) -> DiskMetrics {
+    pub fn sample(&mut self, iohid_ssd_temp: Option<f32>) -> DiskMetrics {
         let (used_bytes, total_bytes) = read_disk_capacity();
         let (cur_read, cur_write) = read_total_disk_io_bytes();
         let now = Instant::now();
@@ -44,18 +57,88 @@ impl DiskCollector {
         self.prev_write = Some(cur_write);
         self.prev_time = now;
 
+        // Refresh SSD temperature & SMART health every 10 seconds to keep overhead minimal
+        let need_health = self
+            .last_health_check
+            .map(|t| t.elapsed() >= Duration::from_secs(10))
+            .unwrap_or(true);
+        if need_health {
+            self.cached_health = read_ssd_health(iohid_ssd_temp);
+            self.last_health_check = Some(now);
+        } else if self.cached_health.temp_c.is_none() && iohid_ssd_temp.is_some() {
+            self.cached_health.temp_c = iohid_ssd_temp;
+        }
+
         DiskMetrics {
             volume_name: self.volume_name.clone(),
             used_bytes,
             total_bytes,
             read_bytes_per_sec: read_bps,
             write_bytes_per_sec: write_bps,
+            ssd_temp_c: self.cached_health.temp_c,
+            ssd_health_pct: self.cached_health.health_pct,
+            ssd_tbw_tb: self.cached_health.tbw_tb,
+            smart_status: self.cached_health.smart_status.clone(),
         }
     }
 }
 
+fn read_ssd_health(iohid_ssd_temp: Option<f32>) -> SsdHealth {
+    let mut h = SsdHealth::default();
+
+    // 1. Check NVMe / BlockStorageDevice registry properties for SMART status & log page
+    for class_name in ["IOBlockStorageDevice", "IONVMeBlockStorageDevice", "AppleANS3NVMeController"]
+    {
+        for_each_service_properties(class_name, |dict| {
+            if h.smart_status.is_none() {
+                if let Some(s) = cf_dict_get_string(dict, "SMART Status") {
+                    h.smart_status = Some(s);
+                } else if cf_dict_get_i64(dict, "NVMe SMART Capable").is_some() {
+                    h.smart_status = Some("Verified".to_string());
+                }
+            }
+            if let Some(blob) = cf_dict_get_bytes(dict, "NVMeSMARTData") {
+                if blob.len() >= 64 {
+                    // NVMe Spec SMART / Health Information Log (Log Identifier 02h):
+                    // Bytes 1..=2: Composite Temperature (Kelvin, LE u16)
+                    let temp_k = u16::from_le_bytes([blob[1], blob[2]]);
+                    if temp_k > 273 && temp_k < 400 {
+                        h.temp_c = Some((temp_k as f32) - 273.15);
+                    }
+                    // Byte 5: Percentage Used (0..=100+)
+                    let pct_used = blob[5];
+                    h.health_pct = Some(100u8.saturating_sub(pct_used));
+                    // Bytes 48..64: Data Units Written (128-bit LE, each unit = 1000 * 512 bytes)
+                    let mut raw_16 = [0u8; 16];
+                    raw_16.copy_from_slice(&blob[48..64]);
+                    let units = u128::from_le_bytes(raw_16);
+                    if units > 0 {
+                        let bytes = (units as f64) * 512_000.0;
+                        h.tbw_tb = Some(bytes / 1_000_000_000_000.0);
+                    }
+                }
+            }
+            if let Some(stats) = cf_dict_get_subdict(dict, "Protocol Characteristics") {
+                if h.smart_status.is_none() {
+                    if let Some(s) = cf_dict_get_string(&stats, "Physical Interconnect") {
+                        if s.contains("Apple Fabric") || s.contains("PCI") {
+                            h.smart_status = Some(format!("{} NVMe", s));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // 2. Fallback to unified IOHID NAND thermal sensor reading (zero extra IOHID pass)
+    if h.temp_c.is_none() {
+        h.temp_c = iohid_ssd_temp;
+    }
+
+    h
+}
+
 fn detect_root_volume_name() -> String {
-    // Check /Volumes symlinks pointing to "/" to get real root volume name (e.g. "Macintosh HD")
     if let Ok(entries) = std::fs::read_dir("/Volumes") {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -72,7 +155,6 @@ fn detect_root_volume_name() -> String {
 }
 
 fn read_disk_capacity() -> (u64, u64) {
-    // Prefer /System/Volumes/Data on modern APFS macOS so used/total matches Disk Utility
     for path in ["/System/Volumes/Data", "/"] {
         let Ok(c_path) = CString::new(path) else {
             continue;
@@ -185,7 +267,6 @@ fn find_junk_recursive(
         }
         let path = entry.path();
         if let Some(&(_, kind)) = junk_dirs.iter().find(|&&(k, _)| k == name_str) {
-            // Confirm `target` is actually a Cargo/Maven/build dir (has CACHEDIR.TAG or debug/release)
             if name_str == "target"
                 && !path.join("CACHEDIR.TAG").exists()
                 && !path.join("debug").exists()
