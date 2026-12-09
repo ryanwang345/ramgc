@@ -76,7 +76,7 @@ enum ShellKind {
 #[command(
     name = "ramgc",
     version,
-    about = "Lightweight macOS terminal system monitor & developer RAM garbage manager"
+    about = "Lightweight macOS & Linux terminal system monitor & developer RAM manager"
 )]
 struct Cli {
     /// Print a one-shot hardware, battery, SSD, ports & RAM summary and exit
@@ -912,8 +912,16 @@ fn print_once(snap: &SystemSnapshot) {
         .map(|c| format!("{} Core", c))
         .unwrap_or_else(|| "Apple GPU".to_string());
 
+    let os_lbl = if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        std::env::consts::OS
+    };
     println!(
-        "=== ramgc macOS System Monitor (Up {} | Load {:.2} {:.2} {:.2}) ===",
+        "=== ramgc {} System Monitor (Up {} | Load {:.2} {:.2} {:.2}) ===",
+        os_lbl,
         format_uptime(snap.cpu.uptime_secs),
         snap.cpu.load_avg[0],
         snap.cpu.load_avg[1],

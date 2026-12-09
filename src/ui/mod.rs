@@ -1285,20 +1285,42 @@ pub fn evaluate_alert(
 }
 
 pub fn send_macos_notification(title: &str, body: &str) {
-    let safe_title = title.replace('"', "'");
-    let safe_body = body.replace('"', "'");
-    let script = format!(
-        "display notification \"{}\" with title \"{}\"",
-        safe_body, safe_title
-    );
-    std::thread::spawn(move || {
-        let _ = std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(script)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    });
+    #[cfg(target_os = "macos")]
+    {
+        let safe_title = title.replace('"', "'");
+        let safe_body = body.replace('"', "'");
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            safe_body, safe_title
+        );
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(script)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            let t = title.to_string();
+            let b = body.to_string();
+            std::thread::spawn(move || {
+                let _ = std::process::Command::new("notify-send")
+                    .arg(&t)
+                    .arg(&b)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (title, body);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
