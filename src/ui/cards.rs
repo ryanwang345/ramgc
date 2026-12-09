@@ -1,8 +1,12 @@
 use crate::state::{
-    format_gb_decimal, format_gib, format_gib_short, format_minutes, format_rate, format_uptime,
-    SystemSnapshot, TelemetryHistory,
+    format_gb_decimal, format_gib, format_gib_short, format_minutes, format_rate,
+    format_rate_short, format_uptime, SystemSnapshot, TelemetryHistory,
 };
-use crate::ui::actions::{render_button_bar, ActionButton, HitMap, UiAction};
+use crate::ui::actions::{
+    button_bar_rows, display_width, render_button_bar, truncate_to_width, ActionButton, HitMap,
+    UiAction,
+};
+use crate::ui::i18n::{diagnose_health, pressure_label, HealthLevel, Lang};
 use crate::ui::stacked_chart::{NetSparkline, SegmentedBar, StackedAreaChart};
 use crate::ui::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -62,6 +66,7 @@ pub fn render_dashboard(
     snap: &SystemSnapshot,
     history: &TelemetryHistory,
     theme: &Theme,
+    lang: Lang,
     focus: FocusCard,
     tick_count: u64,
     paused: bool,
@@ -75,20 +80,65 @@ pub fn render_dashboard(
         f.render_widget(Block::default().style(Style::default().bg(theme.app_bg)), area);
     }
 
+    let is_narrow = area.width < 68;
+    let max_footer_rows = if area.height >= 24 {
+        4
+    } else if area.height >= 16 {
+        3
+    } else {
+        2
+    };
+    let footer_h = if area.width < 94 && area.height >= 12 {
+        let btns = mobile_footer_buttons(theme, paused, lang);
+        button_bar_rows(area.width, &btns).min(max_footer_rows)
+    } else {
+        1
+    };
+    let top_h = if is_narrow && area.height >= 28 && !force_compact {
+        2
+    } else {
+        1
+    };
+    let show_health = area.height >= 22 && !force_compact;
+
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
+            Constraint::Length(top_h),
+            Constraint::Length(if show_health { 1 } else { 0 }),
             Constraint::Min(8),
-            Constraint::Length(1),
+            Constraint::Length(footer_h),
         ])
         .split(area);
 
-    render_top_bar(f, outer[0], snap, theme, active_alert, hits);
+    render_top_bar(f, outer[0], snap, theme, lang, active_alert, hits);
+    if show_health {
+        render_health_banner(f, outer[1], snap, theme, lang, hits);
+    }
 
-    if force_compact || outer[1].width < 68 || outer[1].height < 18 {
-        render_compact_hud(f, outer[1], snap, theme, hits);
-        render_footer(f, outer[2], theme, paused, toast, hits);
+    let body = outer[2];
+    let footer = outer[3];
+
+    if force_compact || body.height < 18 || body.width < 30 {
+        render_compact_hud(f, body, snap, theme, lang, focus, hits);
+        render_footer(f, footer, theme, lang, paused, toast, hits);
+        return;
+    }
+
+    if is_narrow {
+        render_mobile_dashboard(
+            f,
+            body,
+            snap,
+            history,
+            theme,
+            lang,
+            focus,
+            tick_count,
+            session_freed_bytes,
+            hits,
+        );
+        render_footer(f, footer, theme, lang, paused, toast, hits);
         return;
     }
 
@@ -100,20 +150,21 @@ pub fn render_dashboard(
             Constraint::Percentage(29),
             Constraint::Percentage(25),
         ])
-        .split(outer[1]);
+        .split(body);
 
     let row0 = split_two_cols(rows[0]);
     let row1 = split_two_cols(rows[1]);
     let row2 = split_two_cols(rows[2]);
 
-    render_cpu_card(f, row0[0], snap, history, theme, focus == FocusCard::Cpu, hits);
-    render_gpu_card(f, row0[1], snap, history, theme, focus == FocusCard::Gpu, hits);
-    render_disk_card(f, row1[0], snap, theme, focus == FocusCard::Disk, hits);
+    render_cpu_card(f, row0[0], snap, history, theme, lang, focus == FocusCard::Cpu, hits);
+    render_gpu_card(f, row0[1], snap, history, theme, lang, focus == FocusCard::Gpu, hits);
+    render_disk_card(f, row1[0], snap, theme, lang, focus == FocusCard::Disk, hits);
     render_ram_card(
         f,
         row1[1],
         snap,
         theme,
+        lang,
         focus == FocusCard::Ram,
         session_freed_bytes,
         hits,
@@ -123,13 +174,56 @@ pub fn render_dashboard(
         row2[0],
         snap,
         theme,
+        lang,
         focus == FocusCard::Fan,
         tick_count,
         hits,
     );
-    render_net_card(f, row2[1], snap, history, theme, focus == FocusCard::Net, hits);
+    render_net_card(f, row2[1], snap, history, theme, lang, focus == FocusCard::Net, hits);
 
-    render_footer(f, outer[2], theme, paused, toast, hits);
+    render_footer(f, footer, theme, lang, paused, toast, hits);
+}
+
+fn render_health_banner(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    theme: &Theme,
+    lang: Lang,
+    hits: &mut HitMap,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let narrow = area.width < 68;
+    let (msg, level, action) = diagnose_health(snap, narrow, lang);
+    let (icon, color) = match level {
+        HealthLevel::Good => ("●", theme.green),
+        HealthLevel::Warn => ("▲", theme.amber),
+        HealthLevel::Hot => ("!", theme.red),
+    };
+    let line = Line::from(vec![
+        Span::styled(
+            format!(" {} ", icon),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            msg,
+            Style::default()
+                .fg(if level == HealthLevel::Good {
+                    theme.text_muted
+                } else {
+                    color
+                })
+                .add_modifier(if level == HealthLevel::Good {
+                    Modifier::empty()
+                } else {
+                    Modifier::BOLD
+                }),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(line), area);
+    hits.push(area, action);
 }
 
 fn render_top_bar(
@@ -137,16 +231,174 @@ fn render_top_bar(
     area: Rect,
     snap: &SystemSnapshot,
     theme: &Theme,
+    lang: Lang,
     active_alert: Option<&str>,
     hits: &mut HitMap,
 ) {
-    let left_str = format!(
-        " ramgc  │  Up {}  │  Load {:.2} {:.2} {:.2}",
-        format_uptime(snap.cpu.uptime_secs),
-        snap.cpu.load_avg[0],
-        snap.cpu.load_avg[1],
-        snap.cpu.load_avg[2]
-    );
+    let w = area.width;
+    if area.height >= 2 && w < 68 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(area);
+
+        // Row 0: Brand + Uptime (left) | Alert or Battery %/W or AC Power (right)
+        let l0 = if lang.is_zh() {
+            format!(" ramgc · 已开机 {}", format_uptime(snap.cpu.uptime_secs))
+        } else {
+            format!(" ramgc · Up {}", format_uptime(snap.cpu.uptime_secs))
+        };
+        let (r0, r0_style, r0_act) = if let Some(alert) = active_alert {
+            let act = if alert.contains("RAM") {
+                UiAction::OpenRam
+            } else {
+                UiAction::OpenCpu
+            };
+            (
+                format!("! {} ", truncate_to_width(alert, w.saturating_sub(14))),
+                Style::default().fg(theme.red).add_modifier(Modifier::BOLD),
+                act,
+            )
+        } else if let Some(bat) = &snap.battery {
+            let color = if bat.charge_pct <= 15.0 && !bat.is_charging {
+                theme.red
+            } else if bat.is_charging {
+                theme.green
+            } else {
+                theme.teal
+            };
+            let icon = if bat.is_charging {
+                "⚡"
+            } else if bat.external_connected {
+                "🔌"
+            } else {
+                "🔋"
+            };
+            let watts = bat
+                .power_watts
+                .map(|pw| format!(" {:.1}W", pw))
+                .unwrap_or_default();
+            (
+                format!("{} {:.0}%{} ", icon, bat.charge_pct, watts),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+                UiAction::OpenCpu,
+            )
+        } else {
+            (
+                if lang.is_zh() {
+                    "交流电源 ".to_string()
+                } else {
+                    "AC Power ".to_string()
+                },
+                Style::default().fg(theme.text_muted),
+                UiAction::OpenNet,
+            )
+        };
+        render_split_line(
+            f,
+            rows[0],
+            &l0,
+            Style::default().fg(theme.text_muted),
+            &r0,
+            r0_style,
+        );
+
+        // Row 1: Full 1/5/15m Load Avg (left) | Battery Remaining + Health(Cycles) (right)
+        let l1 = if lang.is_zh() {
+            format!(
+                " 负载 {:.2} {:.2} {:.2}",
+                snap.cpu.load_avg[0], snap.cpu.load_avg[1], snap.cpu.load_avg[2]
+            )
+        } else {
+            format!(
+                " Load {:.2} {:.2} {:.2}",
+                snap.cpu.load_avg[0], snap.cpu.load_avg[1], snap.cpu.load_avg[2]
+            )
+        };
+        let r1 = if let Some(bat) = &snap.battery {
+            let rem = bat
+                .time_remaining_mins
+                .filter(|_| !bat.fully_charged)
+                .map(format_minutes)
+                .unwrap_or_default();
+            let hlth = match (bat.health_pct, bat.cycle_count) {
+                (Some(h), Some(c)) => format!("{:.0}%({}c)", h, c),
+                (Some(h), None) => format!("{:.0}%", h),
+                _ => String::new(),
+            };
+            match (rem.is_empty(), hlth.is_empty()) {
+                (false, false) => format!("{} · {} ", rem, hlth),
+                (false, true) => format!("{} ", rem),
+                (true, false) => format!("{} ", hlth),
+                (true, true) => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        render_split_line(
+            f,
+            rows[1],
+            &l1,
+            Style::default().fg(theme.text_muted),
+            &r1,
+            Style::default().fg(theme.text_muted),
+        );
+        hits.push(rows[0], r0_act);
+        hits.push(rows[1], UiAction::OpenCpu);
+        return;
+    }
+
+    let left_str = if w < 38 {
+        if lang.is_zh() {
+            " ramgc 管家".to_string()
+        } else {
+            " ramgc".to_string()
+        }
+    } else if w < 56 {
+        if lang.is_zh() {
+            format!(
+                " ramgc · {} · 负载 {:.1}",
+                format_uptime(snap.cpu.uptime_secs),
+                snap.cpu.load_avg[0]
+            )
+        } else {
+            format!(
+                " ramgc · Up {} · L {:.1}",
+                format_uptime(snap.cpu.uptime_secs),
+                snap.cpu.load_avg[0]
+            )
+        }
+    } else if w < 78 {
+        if lang.is_zh() {
+            format!(
+                " ramgc 管家 │ 已开机 {} │ 负载 {:.1}",
+                format_uptime(snap.cpu.uptime_secs),
+                snap.cpu.load_avg[0]
+            )
+        } else {
+            format!(
+                " ramgc │ Up {} │ L {:.1}",
+                format_uptime(snap.cpu.uptime_secs),
+                snap.cpu.load_avg[0]
+            )
+        }
+    } else if lang.is_zh() {
+        format!(
+            " ramgc 电脑管家  │  已开机 {}  │  系统负载 {:.2} {:.2} {:.2}",
+            format_uptime(snap.cpu.uptime_secs),
+            snap.cpu.load_avg[0],
+            snap.cpu.load_avg[1],
+            snap.cpu.load_avg[2]
+        )
+    } else {
+        format!(
+            " ramgc  │  Up {}  │  Load {:.2} {:.2} {:.2}",
+            format_uptime(snap.cpu.uptime_secs),
+            snap.cpu.load_avg[0],
+            snap.cpu.load_avg[1],
+            snap.cpu.load_avg[2]
+        )
+    };
 
     let (right_str, right_style, right_action) = if let Some(alert) = active_alert {
         let act = if alert.contains("RAM") {
@@ -154,35 +406,20 @@ fn render_top_bar(
         } else {
             UiAction::OpenCpu
         };
+        let max_alert = w.saturating_sub(12) as usize;
+        let short_alert = if alert.chars().count() > max_alert && max_alert > 4 {
+            truncate_to_width(alert, max_alert as u16)
+        } else {
+            alert.to_string()
+        };
         (
-            format!("⚠ {} ", alert),
+            format!("! {} ", short_alert),
             Style::default()
                 .fg(theme.red)
                 .add_modifier(Modifier::BOLD),
             act,
         )
     } else if let Some(bat) = &snap.battery {
-        let icon = if bat.is_charging {
-            "⚡"
-        } else if bat.external_connected {
-            "🔌"
-        } else {
-            "🔋"
-        };
-        let watts = bat
-            .power_watts
-            .map(|w| format!(" · {:.1}W", w))
-            .unwrap_or_default();
-        let rem = bat
-            .time_remaining_mins
-            .filter(|_| !bat.fully_charged)
-            .map(|m| format!(" · {}", format_minutes(m)))
-            .unwrap_or_default();
-        let health = match (bat.health_pct, bat.cycle_count) {
-            (Some(h), Some(c)) => format!(" · {:.0}%({}c)", h, c),
-            (Some(h), None) => format!(" · {:.0}%", h),
-            _ => String::new(),
-        };
         let color = if bat.charge_pct <= 15.0 && !bat.is_charging {
             theme.red
         } else if bat.is_charging {
@@ -190,20 +427,81 @@ fn render_top_bar(
         } else {
             theme.teal
         };
-        (
-            format!("{} {:.0}%{}{}{} ", icon, bat.charge_pct, watts, rem, health),
-            Style::default().fg(color),
-            UiAction::OpenCpu,
-        )
+        if w < 56 {
+            let icon = if bat.is_charging {
+                "⚡"
+            } else if bat.external_connected {
+                "AC"
+            } else {
+                "BAT"
+            };
+            let watts = bat
+                .power_watts
+                .map(|pw| format!(" {:.0}W", pw))
+                .unwrap_or_default();
+            (
+                format!("{}{:.0}%{} ", icon, bat.charge_pct, watts),
+                Style::default().fg(color),
+                UiAction::OpenCpu,
+            )
+        } else if w < 78 {
+            let icon = if bat.is_charging {
+                "⚡"
+            } else if bat.external_connected {
+                "🔌"
+            } else {
+                "🔋"
+            };
+            let watts = bat
+                .power_watts
+                .map(|pw| format!(" · {:.1}W", pw))
+                .unwrap_or_default();
+            (
+                format!("{} {:.0}%{} ", icon, bat.charge_pct, watts),
+                Style::default().fg(color),
+                UiAction::OpenCpu,
+            )
+        } else {
+            let icon = if bat.is_charging {
+                "⚡"
+            } else if bat.external_connected {
+                "🔌"
+            } else {
+                "🔋"
+            };
+            let watts = bat
+                .power_watts
+                .map(|pw| format!(" · {:.1}W", pw))
+                .unwrap_or_default();
+            let rem = bat
+                .time_remaining_mins
+                .filter(|_| !bat.fully_charged)
+                .map(|m| format!(" · {}", format_minutes(m)))
+                .unwrap_or_default();
+            let health = match (bat.health_pct, bat.cycle_count) {
+                (Some(h), Some(c)) => format!(" · {:.0}%({}c)", h, c),
+                (Some(h), None) => format!(" · {:.0}%", h),
+                _ => String::new(),
+            };
+            (
+                format!("{} {:.0}%{}{}{} ", icon, bat.charge_pct, watts, rem, health),
+                Style::default().fg(color),
+                UiAction::OpenCpu,
+            )
+        }
     } else {
         (
-            "AC Power ".to_string(),
+            if w < 56 {
+                "AC ".to_string()
+            } else {
+                "AC Power ".to_string()
+            },
             Style::default().fg(theme.text_muted),
             UiAction::OpenNet,
         )
     };
 
-    let right_len = (right_str.chars().count() as u16).min(area.width.saturating_sub(1));
+    let right_len = display_width(&right_str).min(area.width.saturating_sub(1));
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(1), Constraint::Length(right_len)])
@@ -221,16 +519,1284 @@ fn render_top_bar(
     hits.push(cols[1], right_action);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_mobile_dashboard(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    history: &TelemetryHistory,
+    theme: &Theme,
+    lang: Lang,
+    focus: FocusCard,
+    tick_count: u64,
+    session_freed_bytes: u64,
+    hits: &mut HitMap,
+) {
+    let h = area.height;
+
+    if h >= 24 {
+        // 6 dedicated single-column mobile cards matching desktop 1:1 data density!
+        let ram_h: u16 = 5;
+        let disk_h: u16 = if h >= 32 { 5 } else { 4 };
+        let net_h: u16 = if h >= 30 { 5 } else { 4 };
+        let fan_h: u16 = if h >= 34 { 5 } else { 3 };
+        let fixed_h = ram_h + disk_h + net_h + fan_h;
+        let rem = h.saturating_sub(fixed_h);
+        let cpu_h = (rem / 2).max(4);
+        let gpu_h = rem.saturating_sub(cpu_h).max(4);
+
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(cpu_h),
+                Constraint::Length(gpu_h),
+                Constraint::Length(ram_h),
+                Constraint::Length(disk_h),
+                Constraint::Length(net_h),
+                Constraint::Min(fan_h),
+            ])
+            .split(area);
+
+        render_mobile_cpu_card(f, rows[0], snap, history, theme, lang, focus == FocusCard::Cpu, hits);
+        render_mobile_gpu_card(f, rows[1], snap, history, theme, lang, focus == FocusCard::Gpu, hits);
+        render_mobile_ram_card(
+            f,
+            rows[2],
+            snap,
+            theme,
+            lang,
+            focus == FocusCard::Ram,
+            session_freed_bytes,
+            hits,
+        );
+        render_mobile_disk_card(f, rows[3], snap, theme, lang, focus == FocusCard::Disk, hits);
+        render_mobile_net_card(f, rows[4], snap, history, theme, lang, focus == FocusCard::Net, hits);
+        render_mobile_fan_card(
+            f,
+            rows[5],
+            snap,
+            theme,
+            lang,
+            focus == FocusCard::Fan,
+            tick_count,
+            hits,
+        );
+    } else {
+        // Short portrait / keyboard-open mode (18..23 rows): 5 crisp cards with SegmentedBars
+        let cpu_h = 4u16;
+        let gpu_h = 3u16;
+        let ram_h = 4u16;
+        let disk_h = 4u16;
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(cpu_h),
+                Constraint::Length(gpu_h),
+                Constraint::Length(ram_h),
+                Constraint::Length(disk_h),
+                Constraint::Min(3),
+            ])
+            .split(area);
+
+        render_mobile_cpu_card(f, rows[0], snap, history, theme, lang, focus == FocusCard::Cpu, hits);
+        render_mobile_gpu_card(f, rows[1], snap, history, theme, lang, focus == FocusCard::Gpu, hits);
+        render_mobile_ram_card(
+            f,
+            rows[2],
+            snap,
+            theme,
+            lang,
+            focus == FocusCard::Ram,
+            session_freed_bytes,
+            hits,
+        );
+        render_mobile_disk_card(f, rows[3], snap, theme, lang, focus == FocusCard::Disk, hits);
+        render_mobile_net_fan_card(
+            f,
+            rows[4],
+            snap,
+            theme,
+            lang,
+            focus == FocusCard::Net || focus == FocusCard::Fan,
+            tick_count,
+            hits,
+        );
+    }
+}
+
+fn mobile_card_block<'a>(
+    title: &'a str,
+    right_badge: Option<Span<'a>>,
+    area_width: u16,
+    theme: &Theme,
+    focused: bool,
+) -> Block<'a> {
+    let border_color = if focused {
+        theme.border_focus
+    } else {
+        theme.border
+    };
+    let title_color = if focused {
+        theme.border_focus
+    } else {
+        theme.text_primary
+    };
+    let pad = if area_width < 36 { 0 } else { 1 };
+    let mut block = Block::default()
+        .title(Span::styled(
+            format!(" {} ", title),
+            Style::default()
+                .fg(title_color)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme.card_bg))
+        .padding(Padding::horizontal(pad));
+    if let Some(badge) = right_badge {
+        let title_w = display_width(title) + 4;
+        let badge_w = badge.width() as u16;
+        if title_w + badge_w + 2 <= area_width {
+            block = block.title_top(Line::from(badge).alignment(Alignment::Right));
+        }
+    }
+    block
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mobile_cpu_card(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    history: &TelemetryHistory,
+    theme: &Theme,
+    lang: Lang,
+    focused: bool,
+    hits: &mut HitMap,
+) {
+    hits.push(area, UiAction::OpenCpu);
+    let data = history.cpu_ordered();
+    let peak = data
+        .iter()
+        .map(|&(u, s, _)| u + s)
+        .fold(0.0f32, f32::max)
+        .max(snap.cpu.user_pct + snap.cpu.system_pct);
+    let (badge_text, badge_color) = match snap.cpu.temp_c {
+        Some(t) => {
+            if lang.is_zh() {
+                (format!(" 峰{:.0}% · {:.1}°C ", peak.round(), t), theme.temp_color(t))
+            } else {
+                (format!(" Pk {:.0}% · {:.1}°C ", peak.round(), t), theme.temp_color(t))
+            }
+        }
+        None => {
+            if lang.is_zh() {
+                (format!(" 峰{:.0}% · {}核 ", peak.round(), snap.cpu.core_count), theme.blue)
+            } else {
+                (format!(" Pk {:.0}% · {}C ", peak.round(), snap.cpu.core_count), theme.blue)
+            }
+        }
+    };
+    let badge = Span::styled(
+        badge_text,
+        Style::default()
+            .fg(badge_color)
+            .add_modifier(Modifier::BOLD),
+    );
+    let title = if lang.is_zh() { "CPU 处理器" } else { "CPU" };
+    let block = mobile_card_block(title, Some(badge), area.width, theme, focused);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let (u_lbl, s_lbl, i_lbl, cta) = if lang.is_zh() {
+        ("软件", "系统", "闲", "看核心>")
+    } else {
+        ("U:", "S:", "I:", "Cores>")
+    };
+
+    if inner.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(2),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+        let (temp_text, temp_color) = match snap.cpu.temp_c {
+            Some(t) => (format!("{:.1}°C", t), theme.temp_color(t)),
+            None => (format!("{}C", snap.cpu.core_count), theme.blue),
+        };
+        render_split_line(
+            f,
+            chunks[0],
+            &snap.cpu.chip_name,
+            Style::default().fg(theme.text_primary),
+            &temp_text,
+            Style::default().fg(temp_color).add_modifier(Modifier::BOLD),
+        );
+        f.render_widget(
+            StackedAreaChart {
+                data: &data,
+                colors: [theme.blue, theme.red, theme.chart_bg],
+                bg: theme.chart_bg,
+                gridline: theme.gridline,
+            },
+            chunks[1],
+        );
+        let legend = Line::from(vec![
+            Span::styled("■", Style::default().fg(theme.blue)),
+            Span::styled(
+                format!("{}{:.0}% ", u_lbl, snap.cpu.user_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled("■", Style::default().fg(theme.red)),
+            Span::styled(
+                format!("{}{:.0}% ", s_lbl, snap.cpu.system_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled("■", Style::default().fg(theme.track)),
+            Span::styled(
+                format!("{}{:.0}%", i_lbl, snap.cpu.idle_pct),
+                Style::default().fg(theme.text_muted),
+            ),
+        ]);
+        let right_lbl = if inner.width >= 36 { cta } else { ">" };
+        render_split_line_widget(
+            f,
+            chunks[2],
+            legend,
+            right_lbl,
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        );
+    } else if inner.height >= 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(1)])
+            .split(inner);
+        f.render_widget(
+            StackedAreaChart {
+                data: &data,
+                colors: [theme.blue, theme.red, theme.chart_bg],
+                bg: theme.chart_bg,
+                gridline: theme.gridline,
+            },
+            chunks[0],
+        );
+        let legend = Line::from(vec![
+            Span::styled("■", Style::default().fg(theme.blue)),
+            Span::styled(
+                format!("{}{:.0}% ", u_lbl, snap.cpu.user_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled("■", Style::default().fg(theme.red)),
+            Span::styled(
+                format!("{}{:.0}% ", s_lbl, snap.cpu.system_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled("■", Style::default().fg(theme.track)),
+            Span::styled(
+                format!("{}{:.0}%", i_lbl, snap.cpu.idle_pct),
+                Style::default().fg(theme.text_muted),
+            ),
+        ]);
+        let right_lbl = if inner.width >= 36 { cta } else { ">" };
+        render_split_line_widget(
+            f,
+            chunks[1],
+            legend,
+            right_lbl,
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        );
+    } else if inner.height == 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(inner);
+        f.render_widget(
+            SegmentedBar {
+                segments: &[
+                    ((snap.cpu.user_pct / 100.0).clamp(0.0, 1.0) as f64, theme.blue),
+                    ((snap.cpu.system_pct / 100.0).clamp(0.0, 1.0) as f64, theme.red),
+                ],
+                track: theme.track,
+            },
+            chunks[0],
+        );
+        let legend = Line::from(vec![
+            Span::styled("■", Style::default().fg(theme.blue)),
+            Span::styled(
+                format!("{}{:.0}% ", u_lbl, snap.cpu.user_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled("■", Style::default().fg(theme.red)),
+            Span::styled(
+                format!("{}{:.0}%", s_lbl, snap.cpu.system_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+        ]);
+        render_split_line_widget(
+            f,
+            chunks[1],
+            legend,
+            cta,
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        );
+    } else {
+        f.render_widget(
+            SegmentedBar {
+                segments: &[
+                    ((snap.cpu.user_pct / 100.0).clamp(0.0, 1.0) as f64, theme.blue),
+                    ((snap.cpu.system_pct / 100.0).clamp(0.0, 1.0) as f64, theme.red),
+                ],
+                track: theme.track,
+            },
+            inner,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mobile_gpu_card(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    history: &TelemetryHistory,
+    theme: &Theme,
+    lang: Lang,
+    focused: bool,
+    hits: &mut HitMap,
+) {
+    hits.push(area, UiAction::OpenGpu);
+    let data = history.gpu_ordered();
+    let peak = data
+        .iter()
+        .map(|&(d, _, _)| d)
+        .fold(0.0f32, f32::max)
+        .max(snap.gpu.device_pct);
+    let badge_text = match snap.gpu.temp_c {
+        Some(t) => {
+            if lang.is_zh() {
+                format!(" 峰{:.0}% · {:.0}°C ", peak.round(), t)
+            } else {
+                format!(" Pk {:.0}% · {:.0}°C ", peak.round(), t)
+            }
+        }
+        None => {
+            if lang.is_zh() {
+                format!(" 峰{:.0}% ", peak.round())
+            } else {
+                format!(" Pk {:.0}% ", peak.round())
+            }
+        }
+    };
+    let badge = Span::styled(
+        badge_text,
+        Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+    );
+    let title = if lang.is_zh() { "GPU 显卡" } else { "GPU" };
+    let block = mobile_card_block(title, Some(badge), area.width, theme, focused);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let (d_lbl, r_lbl, t_lbl, cta) = if lang.is_zh() {
+        ("总", "渲染", "几何", "详情>")
+    } else {
+        ("D:", "R:", "T:", "Detail>")
+    };
+
+    if inner.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(2),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+        let core_text = match (snap.gpu.core_count, snap.gpu.temp_c) {
+            (Some(c), Some(t)) => {
+                if lang.is_zh() {
+                    format!("{} 核 · {:.0}°C", c, t)
+                } else {
+                    format!("{} Core · {:.0}°C", c, t)
+                }
+            }
+            (Some(c), None) => {
+                if lang.is_zh() {
+                    format!("{} 核", c)
+                } else {
+                    format!("{} Core", c)
+                }
+            }
+            (None, Some(t)) => format!("{:.0}°C", t),
+            (None, None) => "Apple GPU".to_string(),
+        };
+        render_split_line(
+            f,
+            chunks[0],
+            &snap.gpu.chip_name,
+            Style::default().fg(theme.text_primary),
+            &core_text,
+            Style::default()
+                .fg(theme.text_primary)
+                .add_modifier(Modifier::BOLD),
+        );
+        f.render_widget(
+            StackedAreaChart {
+                data: &data,
+                colors: [theme.blue, theme.red, theme.teal],
+                bg: theme.chart_bg,
+                gridline: theme.gridline,
+            },
+            chunks[1],
+        );
+        let legend = Line::from(vec![
+            Span::styled("■", Style::default().fg(theme.blue)),
+            Span::styled(
+                format!("{}{:.0}% ", d_lbl, snap.gpu.device_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled("■", Style::default().fg(theme.red)),
+            Span::styled(
+                format!("{}{:.0}% ", r_lbl, snap.gpu.render_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled("■", Style::default().fg(theme.teal)),
+            Span::styled(
+                format!("{}{:.0}%", t_lbl, snap.gpu.tiler_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+        ]);
+        let right_lbl = if inner.width >= 36 { cta } else { ">" };
+        render_split_line_widget(
+            f,
+            chunks[2],
+            legend,
+            right_lbl,
+            Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+        );
+    } else if inner.height >= 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(1)])
+            .split(inner);
+        f.render_widget(
+            StackedAreaChart {
+                data: &data,
+                colors: [theme.blue, theme.red, theme.teal],
+                bg: theme.chart_bg,
+                gridline: theme.gridline,
+            },
+            chunks[0],
+        );
+        let legend = Line::from(vec![
+            Span::styled("■", Style::default().fg(theme.blue)),
+            Span::styled(
+                format!("{}{:.0}% ", d_lbl, snap.gpu.device_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled("■", Style::default().fg(theme.red)),
+            Span::styled(
+                format!("{}{:.0}% ", r_lbl, snap.gpu.render_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled("■", Style::default().fg(theme.teal)),
+            Span::styled(
+                format!("{}{:.0}%", t_lbl, snap.gpu.tiler_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+        ]);
+        let right_lbl = if inner.width >= 36 { cta } else { ">" };
+        render_split_line_widget(
+            f,
+            chunks[1],
+            legend,
+            right_lbl,
+            Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+        );
+    } else if inner.height == 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(inner);
+        f.render_widget(
+            SegmentedBar {
+                segments: &[((snap.gpu.device_pct / 100.0).clamp(0.0, 1.0) as f64, theme.teal)],
+                track: theme.track,
+            },
+            chunks[0],
+        );
+        let legend = Line::from(vec![
+            Span::styled("■", Style::default().fg(theme.blue)),
+            Span::styled(
+                format!("{}{:.0}% ", d_lbl, snap.gpu.device_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled("■", Style::default().fg(theme.red)),
+            Span::styled(
+                format!("{}{:.0}% ", r_lbl, snap.gpu.render_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled("■", Style::default().fg(theme.teal)),
+            Span::styled(
+                format!("{}{:.0}%", t_lbl, snap.gpu.tiler_pct),
+                Style::default().fg(theme.text_primary),
+            ),
+        ]);
+        render_split_line_widget(
+            f,
+            chunks[1],
+            legend,
+            ">",
+            Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+        );
+    } else {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(6), Constraint::Length(14)])
+            .split(inner);
+        f.render_widget(
+            SegmentedBar {
+                segments: &[((snap.gpu.device_pct / 100.0).clamp(0.0, 1.0) as f64, theme.teal)],
+                track: theme.track,
+            },
+            cols[0],
+        );
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                format!(" R:{:.0}% T:{:.0}%", snap.gpu.render_pct, snap.gpu.tiler_pct),
+                Style::default().fg(theme.text_muted),
+            ))
+            .alignment(Alignment::Right),
+            cols[1],
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mobile_ram_card(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    theme: &Theme,
+    lang: Lang,
+    focused: bool,
+    session_freed_bytes: u64,
+    hits: &mut HitMap,
+) {
+    hits.push(area, UiAction::OpenRam);
+    let swapping = snap.ram.pageouts_per_sec >= 1.0;
+    let p_lbl = pressure_label(snap.ram.pressure, lang);
+    let badge_text = if swapping {
+        if lang.is_zh() {
+            format!(" {} · 借硬盘中 ", p_lbl)
+        } else {
+            format!(" {} · PO{:.0} ", p_lbl, snap.ram.pageouts_per_sec)
+        }
+    } else {
+        format!(" {} ", p_lbl)
+    };
+    let badge_color = if swapping {
+        theme.amber
+    } else {
+        theme.pressure_color(snap.ram.pressure)
+    };
+    let badge = Span::styled(
+        badge_text,
+        Style::default()
+            .fg(badge_color)
+            .add_modifier(Modifier::BOLD),
+    );
+    let title = if lang.is_zh() { "RAM 内存" } else { "RAM" };
+    let block = mobile_card_block(title, Some(badge), area.width, theme, focused);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let total = snap.ram.total_bytes.max(1) as f64;
+    let used_str = if lang.is_zh() {
+        format!(
+            "已用 {} / {}",
+            format_gib_short(snap.ram.used_bytes),
+            format_gib_short(snap.ram.total_bytes)
+        )
+    } else {
+        format!(
+            "{} / {}",
+            format_gib_short(snap.ram.used_bytes),
+            format_gib_short(snap.ram.total_bytes)
+        )
+    };
+    let (right_action_str, right_style) = if session_freed_bytes > 0 {
+        (
+            if lang.is_zh() {
+                format!("✓已释{}", format_gib_short(session_freed_bytes))
+            } else {
+                format!("✓{}", format_gib_short(session_freed_bytes))
+            },
+            Style::default()
+                .fg(theme.green)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        (
+            if lang.is_zh() {
+                "清理内存>".to_string()
+            } else {
+                "FreeUp>".to_string()
+            },
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        )
+    };
+
+    if inner.height >= 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+
+        render_split_line(
+            f,
+            chunks[0],
+            &used_str,
+            Style::default()
+                .fg(theme.text_primary)
+                .add_modifier(Modifier::BOLD),
+            &right_action_str,
+            right_style,
+        );
+        f.render_widget(
+            SegmentedBar {
+                segments: &[
+                    (snap.ram.app_bytes as f64 / total, theme.blue),
+                    (snap.ram.wired_bytes as f64 / total, theme.amber),
+                    (snap.ram.compressed_bytes as f64 / total, theme.teal),
+                ],
+                track: theme.track,
+            },
+            chunks[1],
+        );
+        let (a_l, w_l, c_l, sw_l) = if lang.is_zh() {
+            ("软件", "系统", "压缩", "虚存")
+        } else {
+            ("A:", "W:", "C:", "Sw:")
+        };
+        let breakdown = Line::from(vec![
+            Span::styled("■", Style::default().fg(theme.blue)),
+            Span::styled(
+                format!("{}{} ", a_l, format_gib_short(snap.ram.app_bytes)),
+                Style::default().fg(theme.text_muted),
+            ),
+            Span::styled("■", Style::default().fg(theme.amber)),
+            Span::styled(
+                format!("{}{} ", w_l, format_gib_short(snap.ram.wired_bytes)),
+                Style::default().fg(theme.text_muted),
+            ),
+            Span::styled("■", Style::default().fg(theme.teal)),
+            Span::styled(
+                format!("{}{}", c_l, format_gib_short(snap.ram.compressed_bytes)),
+                Style::default().fg(theme.text_muted),
+            ),
+        ]);
+        let swap_str = if inner.width >= 34 {
+            format!("{}{}", sw_l, format_gib_short(snap.ram.swap_used_bytes))
+        } else {
+            String::new()
+        };
+        if swap_str.is_empty() {
+            f.render_widget(Paragraph::new(breakdown), chunks[2]);
+        } else {
+            let sw_c = if snap.ram.swap_used_bytes > 0 {
+                theme.red
+            } else {
+                theme.text_muted
+            };
+            render_split_line_widget(
+                f,
+                chunks[2],
+                breakdown,
+                &swap_str,
+                Style::default().fg(sw_c),
+            );
+        }
+    } else if inner.height == 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(inner);
+        render_split_line(
+            f,
+            chunks[0],
+            &used_str,
+            Style::default()
+                .fg(theme.text_primary)
+                .add_modifier(Modifier::BOLD),
+            &right_action_str,
+            right_style,
+        );
+        f.render_widget(
+            SegmentedBar {
+                segments: &[
+                    (snap.ram.app_bytes as f64 / total, theme.blue),
+                    (snap.ram.wired_bytes as f64 / total, theme.amber),
+                    (snap.ram.compressed_bytes as f64 / total, theme.teal),
+                ],
+                track: theme.track,
+            },
+            chunks[1],
+        );
+    } else {
+        render_split_line(
+            f,
+            inner,
+            &used_str,
+            Style::default().fg(theme.text_primary),
+            &right_action_str,
+            right_style,
+        );
+    }
+}
+
+fn render_mobile_disk_card(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    theme: &Theme,
+    lang: Lang,
+    focused: bool,
+    hits: &mut HitMap,
+) {
+    hits.push(area, UiAction::OpenDisk);
+    let pct = if snap.disk.total_bytes > 0 {
+        (snap.disk.used_bytes as f64 / snap.disk.total_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let cta = if lang.is_zh() { "查缓存>" } else { "Detail>" };
+    let badge_text = match snap.disk.ssd_temp_c {
+        Some(t) => format!(" {:.0}°C · {:.0}% ", t, pct),
+        None => format!(" {:.0}% ", pct),
+    };
+    let badge = Span::styled(
+        badge_text,
+        Style::default()
+            .fg(theme.load_color(pct as f32))
+            .add_modifier(Modifier::BOLD),
+    );
+    let title = if lang.is_zh() {
+        if area.width >= 40 {
+            format!("硬盘 · {}", truncate_to_width(&snap.disk.volume_name, 12))
+        } else {
+            "硬盘空间".to_string()
+        }
+    } else {
+        truncate_to_width(&snap.disk.volume_name, 14)
+    };
+    let block = mobile_card_block(&title, Some(badge), area.width, theme, focused);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let ratio = (pct / 100.0).clamp(0.0, 1.0);
+    let used_gb = snap.disk.used_bytes as f64 / 1_000_000_000.0;
+    let total_gb = snap.disk.total_bytes as f64 / 1_000_000_000.0;
+    let cap_str = format!("{:.0}G/{:.0}G", used_gb, total_gb);
+    let rw_line = Line::from(vec![
+        Span::styled(
+            format!("{} ", cap_str),
+            Style::default().fg(theme.text_primary),
+        ),
+        Span::styled(
+            if lang.is_zh() {
+                format!(
+                    "读{} 写{}",
+                    format_rate_short(snap.disk.read_bytes_per_sec),
+                    format_rate_short(snap.disk.write_bytes_per_sec)
+                )
+            } else {
+                format!(
+                    "R:{} W:{}",
+                    format_rate_short(snap.disk.read_bytes_per_sec),
+                    format_rate_short(snap.disk.write_bytes_per_sec)
+                )
+            },
+            Style::default().fg(theme.text_muted),
+        ),
+    ]);
+
+    if inner.height >= 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+        let left = if lang.is_zh() {
+            format!("已用 {}", format_gb_decimal(snap.disk.used_bytes))
+        } else {
+            format!("U:{}", format_gb_decimal(snap.disk.used_bytes))
+        };
+        let right = if lang.is_zh() {
+            format!("共 {}", format_gb_decimal(snap.disk.total_bytes))
+        } else {
+            format!("T:{}", format_gb_decimal(snap.disk.total_bytes))
+        };
+        render_split_line(
+            f,
+            chunks[0],
+            &left,
+            Style::default().fg(theme.text_primary),
+            &right,
+            Style::default().fg(theme.text_muted),
+        );
+        f.render_widget(
+            SegmentedBar {
+                segments: &[(ratio, theme.load_color(pct as f32))],
+                track: theme.track,
+            },
+            chunks[1],
+        );
+        let rw_only = if lang.is_zh() {
+            format!(
+                "读 {} 写 {}",
+                format_rate(snap.disk.read_bytes_per_sec),
+                format_rate(snap.disk.write_bytes_per_sec)
+            )
+        } else {
+            format!(
+                "R:{} W:{}",
+                format_rate(snap.disk.read_bytes_per_sec),
+                format_rate(snap.disk.write_bytes_per_sec)
+            )
+        };
+        render_split_line(
+            f,
+            chunks[2],
+            &rw_only,
+            Style::default().fg(theme.text_muted),
+            if inner.width >= 34 { cta } else { ">" },
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        );
+    } else if inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(inner);
+        f.render_widget(
+            SegmentedBar {
+                segments: &[(ratio, theme.load_color(pct as f32))],
+                track: theme.track,
+            },
+            chunks[0],
+        );
+        render_split_line_widget(
+            f,
+            chunks[1],
+            rw_line,
+            if inner.width >= 34 { cta } else { ">" },
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        );
+    } else {
+        render_split_line_widget(
+            f,
+            inner,
+            rw_line,
+            ">",
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mobile_net_card(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    history: &TelemetryHistory,
+    theme: &Theme,
+    lang: Lang,
+    focused: bool,
+    hits: &mut HitMap,
+) {
+    hits.push(area, UiAction::OpenNet);
+    let ports_cta = if lang.is_zh() { "端口>" } else { "Ports>" };
+    let badge_text = if area.height >= 5 {
+        format!(" {} ", snap.net.primary_iface)
+    } else {
+        format!(" {} · {} ", snap.net.primary_iface, ports_cta)
+    };
+    let badge = Span::styled(badge_text, Style::default().fg(theme.text_muted));
+    let title = if lang.is_zh() { "网络" } else { "NET" };
+    let block = mobile_card_block(title, Some(badge), area.width, theme, focused);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let speed_line = Line::from(vec![
+        Span::styled("↓", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("{} ", format_rate_short(snap.net.down_bytes_per_sec)),
+            Style::default().fg(theme.text_primary),
+        ),
+        Span::styled("↑", Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format_rate_short(snap.net.up_bytes_per_sec),
+            Style::default().fg(theme.text_primary),
+        ),
+    ]);
+
+    if inner.height >= 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+        let p_cnt = if lang.is_zh() {
+            format!("{}个端口", snap.listening_ports.len())
+        } else {
+            format!("{}p", snap.listening_ports.len())
+        };
+        render_split_line_widget(
+            f,
+            chunks[0],
+            speed_line,
+            &p_cnt,
+            Style::default().fg(theme.text_muted),
+        );
+        let net_data = history.net_ordered();
+        f.render_widget(
+            NetSparkline {
+                data: &net_data,
+                down_color: theme.blue,
+                up_color: theme.teal,
+                bg: theme.chart_bg,
+            },
+            chunks[1],
+        );
+        render_split_line(
+            f,
+            chunks[2],
+            &format!("⇄ {}", snap.net.local_ip),
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+            ports_cta,
+            Style::default().fg(theme.blue),
+        );
+    } else if inner.height == 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(inner);
+        render_split_line_widget(
+            f,
+            chunks[0],
+            speed_line,
+            snap.net.local_ip.as_str(),
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        );
+        let net_data = history.net_ordered();
+        f.render_widget(
+            NetSparkline {
+                data: &net_data,
+                down_color: theme.blue,
+                up_color: theme.teal,
+                bg: theme.chart_bg,
+            },
+            chunks[1],
+        );
+    } else {
+        render_split_line_widget(
+            f,
+            inner,
+            speed_line,
+            snap.net.local_ip.as_str(),
+            Style::default().fg(theme.blue),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mobile_fan_card(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    theme: &Theme,
+    lang: Lang,
+    focused: bool,
+    tick_count: u64,
+    hits: &mut HitMap,
+) {
+    hits.push(area, UiAction::OpenCpu);
+    let badge = if let Some(bat) = &snap.battery {
+        let w = bat
+            .power_watts
+            .map(|pw| format!(" {:.1}W", pw))
+            .unwrap_or_default();
+        Some(Span::styled(
+            format!(" {:.0}%{} ", bat.charge_pct, w),
+            Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+        ))
+    } else {
+        None
+    };
+    let title = if lang.is_zh() { "风扇/电源" } else { "FAN/PWR" };
+    let block = mobile_card_block(title, badge, area.width, theme, focused);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    if snap.fan.fans.is_empty() {
+        let right = snap
+            .battery
+            .as_ref()
+            .and_then(|b| b.power_watts.map(|w| format!("{:.1}W", w)))
+            .unwrap_or_else(|| if lang.is_zh() { "插电中".to_string() } else { "AC".to_string() });
+        render_split_line(
+            f,
+            inner,
+            if lang.is_zh() { "无风扇 (静音)" } else { "No fan (Silent)" },
+            Style::default().fg(theme.text_muted),
+            &right,
+            Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+        );
+    } else {
+        let fan = &snap.fan.fans[0];
+        let spinning = fan.rpm > 10.0;
+        let icon = if spinning {
+            FAN_SPINNER[(tick_count as usize) % FAN_SPINNER.len()]
+        } else {
+            "○"
+        };
+        let max_rpm = fan.max_rpm.unwrap_or(5500.0).max(1000.0);
+        let ratio = (fan.rpm as f64 / max_rpm as f64).clamp(0.0, 1.0);
+        let pct = (ratio * 100.0) as f32;
+        if inner.height >= 3 {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+            let left = Line::from(vec![
+                Span::styled(
+                    format!("{} ", icon),
+                    Style::default().fg(if spinning { theme.teal } else { theme.text_muted }),
+                ),
+                Span::styled(
+                    if lang.is_zh() {
+                        format!("风扇 {} {:>4.0} 转/分", fan.index + 1, fan.rpm)
+                    } else {
+                        format!("Fan {} {:>4.0} RPM", fan.index + 1, fan.rpm)
+                    },
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            render_split_line_widget(
+                f,
+                rows[0],
+                left,
+                &format!("{:.0}%", pct),
+                Style::default().fg(theme.load_color(pct)),
+            );
+            f.render_widget(
+                SegmentedBar {
+                    segments: &[(ratio, theme.teal)],
+                    track: theme.track,
+                },
+                rows[1],
+            );
+            if snap.fan.fans.len() > 1 {
+                let f2 = &snap.fan.fans[1];
+                let line = Line::from(vec![
+                    Span::styled(
+                        if lang.is_zh() {
+                            format!("风扇 {}  ", f2.index + 1)
+                        } else {
+                            format!("Fan {}  ", f2.index + 1)
+                        },
+                        Style::default().fg(theme.text_muted),
+                    ),
+                    Span::styled(
+                        format!("{:>4.0} RPM", f2.rpm),
+                        Style::default().fg(theme.text_primary),
+                    ),
+                ]);
+                f.render_widget(Paragraph::new(line), rows[2]);
+            } else if let Some(bat) = &snap.battery {
+                if let Some(w) = bat.power_watts {
+                    let state = if bat.is_charging {
+                        if lang.is_zh() { "充电中" } else { "Charging" }
+                    } else if bat.external_connected {
+                        if lang.is_zh() { "插电中" } else { "AC" }
+                    } else if lang.is_zh() {
+                        "用电池"
+                    } else {
+                        "Battery"
+                    };
+                    let line = Line::from(vec![
+                        Span::styled(
+                            if lang.is_zh() { "整机功耗 " } else { "Power " },
+                            Style::default().fg(theme.text_muted),
+                        ),
+                        Span::styled(
+                            format!("{:.1} W", w),
+                            Style::default()
+                                .fg(theme.amber)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!(" ({})", state), Style::default().fg(theme.text_muted)),
+                    ]);
+                    f.render_widget(Paragraph::new(line), rows[2]);
+                }
+            }
+        } else {
+            let rpm_str = if snap.fan.fans.len() > 1 {
+                format!("F1:{:.0} F2:{:.0}", fan.rpm, snap.fan.fans[1].rpm)
+            } else if lang.is_zh() {
+                format!("风扇1 {:.0} 转/分", fan.rpm)
+            } else {
+                format!("Fan1 {:.0} RPM", fan.rpm)
+            };
+            let left = Line::from(vec![
+                Span::styled(
+                    format!("{} ", icon),
+                    Style::default().fg(if spinning { theme.teal } else { theme.text_muted }),
+                ),
+                Span::styled(
+                    rpm_str,
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            let right = if let Some(bat) = &snap.battery {
+                if let Some(w) = bat.power_watts {
+                    format!("{:.0}% · {:.1}W", pct, w)
+                } else {
+                    format!("{:.0}%", pct)
+                }
+            } else {
+                format!("{:.0}%", pct)
+            };
+            render_split_line_widget(
+                f,
+                inner,
+                left,
+                &right,
+                Style::default().fg(theme.load_color(pct)),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mobile_net_fan_card(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    theme: &Theme,
+    lang: Lang,
+    focused: bool,
+    tick_count: u64,
+    hits: &mut HitMap,
+) {
+    hits.push(area, UiAction::OpenNet);
+    let badge = Span::styled(
+        format!(" {} ", snap.net.local_ip),
+        Style::default().fg(theme.blue),
+    );
+    let title = if lang.is_zh() { "网络/风扇" } else { "NET/FAN" };
+    let block = mobile_card_block(title, Some(badge), area.width, theme, focused);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let speed_line = Line::from(vec![
+        Span::styled("↓", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("{} ", format_rate_short(snap.net.down_bytes_per_sec)),
+            Style::default().fg(theme.text_primary),
+        ),
+        Span::styled("↑", Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format_rate_short(snap.net.up_bytes_per_sec),
+            Style::default().fg(theme.text_primary),
+        ),
+    ]);
+    let fan_str = if snap.fan.fans.is_empty() {
+        snap.battery
+            .as_ref()
+            .and_then(|b| b.power_watts.map(|w| format!("{:.1}W", w)))
+            .unwrap_or_else(|| if lang.is_zh() { "静音".to_string() } else { "Silent".to_string() })
+    } else {
+        let fan = &snap.fan.fans[0];
+        let icon = if fan.rpm > 10.0 {
+            FAN_SPINNER[(tick_count as usize) % FAN_SPINNER.len()]
+        } else {
+            "○"
+        };
+        format!("{} {:.0}RPM", icon, fan.rpm)
+    };
+    render_split_line_widget(
+        f,
+        inner,
+        speed_line,
+        &fan_str,
+        Style::default().fg(theme.teal),
+    );
+}
+
 fn render_compact_hud(
     f: &mut Frame,
     area: Rect,
     snap: &SystemSnapshot,
     theme: &Theme,
+    lang: Lang,
+    focus: FocusCard,
     hits: &mut HitMap,
 ) {
+    let title = if area.width < 40 {
+        if lang.is_zh() { " ramgc 极简 ".to_string() } else { " ramgc ".to_string() }
+    } else {
+        format!(
+            " ramgc · {} ",
+            truncate_to_width(&snap.cpu.chip_name, area.width.saturating_sub(14))
+        )
+    };
+    let pad = if area.width < 36 { 0 } else { 1 };
     let block = Block::default()
         .title(Span::styled(
-            format!(" ramgc · {} ", snap.cpu.chip_name),
+            title,
             Style::default()
                 .fg(theme.text_primary)
                 .add_modifier(Modifier::BOLD),
@@ -239,9 +1805,12 @@ fn render_compact_hud(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border_focus))
         .style(Style::default().bg(theme.card_bg))
-        .padding(Padding::horizontal(1));
+        .padding(Padding::horizontal(pad));
     let inner = block.inner(area);
     f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -257,84 +1826,187 @@ fn render_compact_hud(
         ])
         .split(inner);
 
-    let cpu_total = snap.cpu.user_pct + snap.cpu.system_pct;
+    let narrow = inner.width < 46;
+    let show_bar = inner.width >= 34;
+
+    // Row 0: CPU
+    let cpu_total = (snap.cpu.user_pct + snap.cpu.system_pct).clamp(0.0, 100.0);
     let temp_str = snap
         .cpu
         .temp_c
-        .map(|t| format!("  {:.1}°C", t))
+        .map(|t| format!(" {:.0}°C", t))
         .unwrap_or_default();
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("CPU  ", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{:>3.0}%", cpu_total), Style::default().fg(theme.text_primary)),
-            Span::styled(
-                format!(" (U:{:.0}% S:{:.0}%)", snap.cpu.user_pct, snap.cpu.system_pct),
-                Style::default().fg(theme.text_muted),
-            ),
-            Span::styled(
-                temp_str,
-                Style::default().fg(
-                    snap.cpu
-                        .temp_c
-                        .map(|t| theme.temp_color(t))
-                        .unwrap_or(theme.text_muted),
+    if show_bar && narrow {
+        let val = format!("{:>3.0}%{}", cpu_total, temp_str);
+        render_compact_bar_row(
+            f,
+            rows[0],
+            "CPU",
+            theme.blue,
+            &[
+                ((snap.cpu.user_pct / 100.0).clamp(0.0, 1.0) as f64, theme.blue),
+                ((snap.cpu.system_pct / 100.0).clamp(0.0, 1.0) as f64, theme.red),
+            ],
+            &val,
+            theme,
+            focus == FocusCard::Cpu,
+        );
+    } else {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "CPU  ",
+                    Style::default()
+                        .fg(if focus == FocusCard::Cpu { theme.border_focus } else { theme.blue })
+                        .add_modifier(Modifier::BOLD),
                 ),
-            ),
-        ])),
-        rows[0],
-    );
+                Span::styled(format!("{:>3.0}%", cpu_total), Style::default().fg(theme.text_primary)),
+                Span::styled(
+                    format!(" (U:{:.0}% S:{:.0}%)", snap.cpu.user_pct, snap.cpu.system_pct),
+                    Style::default().fg(theme.text_muted),
+                ),
+                Span::styled(
+                    temp_str,
+                    Style::default().fg(
+                        snap.cpu
+                            .temp_c
+                            .map(|t| theme.temp_color(t))
+                            .unwrap_or(theme.text_muted),
+                    ),
+                ),
+            ])),
+            rows[0],
+        );
+    }
     hits.push(rows[0], UiAction::OpenCpu);
 
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("GPU  ", Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                format!(
-                    "Dev {:>2.0}%  Ren {:>2.0}%  Til {:>2.0}%",
-                    snap.gpu.device_pct, snap.gpu.render_pct, snap.gpu.tiler_pct
+    // Row 1: GPU
+    if show_bar && narrow {
+        let val = format!("D{:>2.0}% R{:.0}%", snap.gpu.device_pct, snap.gpu.render_pct);
+        render_compact_bar_row(
+            f,
+            rows[1],
+            "GPU",
+            theme.teal,
+            &[((snap.gpu.device_pct / 100.0).clamp(0.0, 1.0) as f64, theme.teal)],
+            &val,
+            theme,
+            focus == FocusCard::Gpu,
+        );
+    } else {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "GPU  ",
+                    Style::default()
+                        .fg(if focus == FocusCard::Gpu { theme.border_focus } else { theme.teal })
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Style::default().fg(theme.text_primary),
-            ),
-        ])),
-        rows[1],
-    );
+                Span::styled(
+                    format!(
+                        "Dev {:>2.0}%  Ren {:>2.0}%  Til {:>2.0}%",
+                        snap.gpu.device_pct, snap.gpu.render_pct, snap.gpu.tiler_pct
+                    ),
+                    Style::default().fg(theme.text_primary),
+                ),
+            ])),
+            rows[1],
+        );
+    }
     hits.push(rows[1], UiAction::OpenGpu);
 
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("RAM  ", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                format!(
-                    "{} / {}  ({})",
-                    format_gib(snap.ram.used_bytes),
-                    format_gib(snap.ram.total_bytes),
-                    snap.ram.pressure.as_str()
+    // Row 2: RAM
+    let ram_total = snap.ram.total_bytes.max(1) as f64;
+    if show_bar && narrow {
+        let val = format!(
+            "{}/{}",
+            format_gib_short(snap.ram.used_bytes),
+            format_gib_short(snap.ram.total_bytes)
+        );
+        render_compact_bar_row(
+            f,
+            rows[2],
+            "RAM",
+            theme.blue,
+            &[
+                (snap.ram.app_bytes as f64 / ram_total, theme.blue),
+                (snap.ram.wired_bytes as f64 / ram_total, theme.amber),
+                (snap.ram.compressed_bytes as f64 / ram_total, theme.teal),
+            ],
+            &val,
+            theme,
+            focus == FocusCard::Ram,
+        );
+    } else {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "RAM  ",
+                    Style::default()
+                        .fg(if focus == FocusCard::Ram { theme.border_focus } else { theme.blue })
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Style::default().fg(theme.text_primary),
-            ),
-        ])),
-        rows[2],
-    );
+                Span::styled(
+                    format!(
+                        "{} / {}  ({})",
+                        format_gib(snap.ram.used_bytes),
+                        format_gib(snap.ram.total_bytes),
+                        snap.ram.pressure.as_str()
+                    ),
+                    Style::default().fg(theme.text_primary),
+                ),
+            ])),
+            rows[2],
+        );
+    }
     hits.push(rows[2], UiAction::OpenRam);
 
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("DISK ", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                format!(
-                    "{} / {}  R:{} W:{}",
-                    format_gb_decimal(snap.disk.used_bytes),
-                    format_gb_decimal(snap.disk.total_bytes),
-                    format_rate(snap.disk.read_bytes_per_sec),
-                    format_rate(snap.disk.write_bytes_per_sec)
+    // Row 3: DISK
+    let disk_pct = if snap.disk.total_bytes > 0 {
+        (snap.disk.used_bytes as f64 / snap.disk.total_bytes as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if show_bar && narrow {
+        let used_gb = snap.disk.used_bytes as f64 / 1_000_000_000.0;
+        let total_gb = snap.disk.total_bytes as f64 / 1_000_000_000.0;
+        let val = format!("{:.0}G/{:.0}G", used_gb, total_gb);
+        render_compact_bar_row(
+            f,
+            rows[3],
+            "DSK",
+            theme.blue,
+            &[(disk_pct, theme.load_color((disk_pct * 100.0) as f32))],
+            &val,
+            theme,
+            focus == FocusCard::Disk,
+        );
+    } else {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "DISK ",
+                    Style::default()
+                        .fg(if focus == FocusCard::Disk { theme.border_focus } else { theme.blue })
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Style::default().fg(theme.text_primary),
-            ),
-        ])),
-        rows[3],
-    );
+                Span::styled(
+                    format!(
+                        "{} / {}  R:{} W:{}",
+                        format_gb_decimal(snap.disk.used_bytes),
+                        format_gb_decimal(snap.disk.total_bytes),
+                        format_rate(snap.disk.read_bytes_per_sec),
+                        format_rate(snap.disk.write_bytes_per_sec)
+                    ),
+                    Style::default().fg(theme.text_primary),
+                ),
+            ])),
+            rows[3],
+        );
+    }
     hits.push(rows[3], UiAction::OpenDisk);
 
+    // Row 4: FAN
     let fan_text = if snap.fan.fans.is_empty() {
         "No fan".to_string()
     } else {
@@ -349,23 +2021,32 @@ fn render_compact_hud(
     );
     hits.push(rows[4], UiAction::OpenCpu);
 
+    // Row 5: NET
+    let net_text = if narrow {
+        format!(
+            "↓{} ↑{} {}",
+            format_rate_short(snap.net.down_bytes_per_sec),
+            format_rate_short(snap.net.up_bytes_per_sec),
+            snap.net.local_ip
+        )
+    } else {
+        format!(
+            "↓{} ↑{}  {}",
+            format_rate(snap.net.down_bytes_per_sec),
+            format_rate(snap.net.up_bytes_per_sec),
+            snap.net.local_ip
+        )
+    };
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("NET  ", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                format!(
-                    "↓{} ↑{}  {}",
-                    format_rate(snap.net.down_bytes_per_sec),
-                    format_rate(snap.net.up_bytes_per_sec),
-                    snap.net.local_ip
-                ),
-                Style::default().fg(theme.text_primary),
-            ),
+            Span::styled(net_text, Style::default().fg(theme.text_primary)),
         ])),
         rows[5],
     );
     hits.push(rows[5], UiAction::OpenNet);
 
+    // Row 6: PWR
     if let Some(bat) = &snap.battery {
         let w = bat
             .power_watts
@@ -383,6 +2064,52 @@ fn render_compact_hud(
         );
         hits.push(rows[6], UiAction::OpenCpu);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_compact_bar_row(
+    f: &mut Frame,
+    area: Rect,
+    label: &str,
+    label_color: Color,
+    segments: &[(f64, Color)],
+    val_text: &str,
+    theme: &Theme,
+    focused: bool,
+) {
+    let val_w = (display_width(val_text) + 1).min(area.width.saturating_sub(8));
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Min(4),
+            Constraint::Length(val_w),
+        ])
+        .split(area);
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            format!("{} ", label),
+            Style::default()
+                .fg(if focused { theme.border_focus } else { label_color })
+                .add_modifier(Modifier::BOLD),
+        )),
+        cols[0],
+    );
+    f.render_widget(
+        SegmentedBar {
+            segments,
+            track: theme.track,
+        },
+        cols[1],
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            format!(" {}", val_text),
+            Style::default().fg(theme.text_primary),
+        ))
+        .alignment(Alignment::Right),
+        cols[2],
+    );
 }
 
 fn split_two_cols(area: Rect) -> [Rect; 2] {
@@ -431,12 +2158,14 @@ fn card_block<'a>(
     block
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_cpu_card(
     f: &mut Frame,
     area: Rect,
     snap: &SystemSnapshot,
     history: &TelemetryHistory,
     theme: &Theme,
+    lang: Lang,
     focused: bool,
     hits: &mut HitMap,
 ) {
@@ -447,10 +2176,19 @@ fn render_cpu_card(
         .map(|&(u, s, _)| u + s)
         .fold(0.0f32, f32::max);
     let badge = Span::styled(
-        format!(" Peak {:>3.0}% · Cores> ", peak.round()),
+        if lang.is_zh() {
+            format!(" 峰值 {:>3.0}% · 看核心> ", peak.round())
+        } else {
+            format!(" Peak {:>3.0}% · Cores> ", peak.round())
+        },
         Style::default().fg(theme.text_muted),
     );
-    let block = card_block("CPU", Some(badge), theme, focused);
+    let block = card_block(
+        if lang.is_zh() { "CPU 处理器" } else { "CPU" },
+        Some(badge),
+        theme,
+        focused,
+    );
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -465,7 +2203,14 @@ fn render_cpu_card(
 
     let (temp_text, temp_color) = match snap.cpu.temp_c {
         Some(t) => (format!("{:.1}°C", t), theme.temp_color(t)),
-        None => (format!("{} Cores", snap.cpu.core_count), theme.blue),
+        None => (
+            if lang.is_zh() {
+                format!("{} 核", snap.cpu.core_count)
+            } else {
+                format!("{} Cores", snap.cpu.core_count)
+            },
+            theme.blue,
+        ),
     };
     render_split_line(
         f,
@@ -495,17 +2240,24 @@ fn render_cpu_card(
         ])
         .split(chunks[2]);
 
-    render_legend_row(f, legend_rows[0], theme.blue, "User", snap.cpu.user_pct, theme);
-    render_legend_row(f, legend_rows[1], theme.red, "System", snap.cpu.system_pct, theme);
-    render_legend_row(f, legend_rows[2], theme.track, "Idle", snap.cpu.idle_pct, theme);
+    let (l_u, l_s, l_i) = if lang.is_zh() {
+        ("软件占用", "系统占用", "空闲")
+    } else {
+        ("User", "System", "Idle")
+    };
+    render_legend_row(f, legend_rows[0], theme.blue, l_u, snap.cpu.user_pct, theme);
+    render_legend_row(f, legend_rows[1], theme.red, l_s, snap.cpu.system_pct, theme);
+    render_legend_row(f, legend_rows[2], theme.track, l_i, snap.cpu.idle_pct, theme);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_gpu_card(
     f: &mut Frame,
     area: Rect,
     snap: &SystemSnapshot,
     history: &TelemetryHistory,
     theme: &Theme,
+    lang: Lang,
     focused: bool,
     hits: &mut HitMap,
 ) {
@@ -513,10 +2265,19 @@ fn render_gpu_card(
     let data = history.gpu_ordered();
     let peak = data.iter().map(|&(d, _, _)| d).fold(0.0f32, f32::max);
     let badge = Span::styled(
-        format!(" Peak {:>3.0}% · Detail> ", peak.round()),
+        if lang.is_zh() {
+            format!(" 峰值 {:>3.0}% · 看详情> ", peak.round())
+        } else {
+            format!(" Peak {:>3.0}% · Detail> ", peak.round())
+        },
         Style::default().fg(theme.text_muted),
     );
-    let block = card_block("GPU", Some(badge), theme, focused);
+    let block = card_block(
+        if lang.is_zh() { "GPU 显卡" } else { "GPU" },
+        Some(badge),
+        theme,
+        focused,
+    );
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -530,8 +2291,20 @@ fn render_gpu_card(
         .split(inner);
 
     let core_text = match (snap.gpu.core_count, snap.gpu.temp_c) {
-        (Some(c), Some(t)) => format!("{} Core · {:.0}°C", c, t),
-        (Some(c), None) => format!("{} Core", c),
+        (Some(c), Some(t)) => {
+            if lang.is_zh() {
+                format!("{} 核 · {:.0}°C", c, t)
+            } else {
+                format!("{} Core · {:.0}°C", c, t)
+            }
+        }
+        (Some(c), None) => {
+            if lang.is_zh() {
+                format!("{} 核", c)
+            } else {
+                format!("{} Core", c)
+            }
+        }
         (None, Some(t)) => format!("{:.0}°C", t),
         (None, None) => "Apple GPU".to_string(),
     };
@@ -565,9 +2338,14 @@ fn render_gpu_card(
         ])
         .split(chunks[2]);
 
-    render_legend_row(f, legend_rows[0], theme.blue, "Device", snap.gpu.device_pct, theme);
-    render_legend_row(f, legend_rows[1], theme.red, "Render", snap.gpu.render_pct, theme);
-    render_legend_row(f, legend_rows[2], theme.teal, "Tiler", snap.gpu.tiler_pct, theme);
+    let (l_d, l_r, l_t) = if lang.is_zh() {
+        ("总负载", "画面与AI渲染", "几何图形")
+    } else {
+        ("Device", "Render", "Tiler")
+    };
+    render_legend_row(f, legend_rows[0], theme.blue, l_d, snap.gpu.device_pct, theme);
+    render_legend_row(f, legend_rows[1], theme.red, l_r, snap.gpu.render_pct, theme);
+    render_legend_row(f, legend_rows[2], theme.teal, l_t, snap.gpu.tiler_pct, theme);
 }
 
 fn render_disk_card(
@@ -575,6 +2353,7 @@ fn render_disk_card(
     area: Rect,
     snap: &SystemSnapshot,
     theme: &Theme,
+    lang: Lang,
     focused: bool,
     hits: &mut HitMap,
 ) {
@@ -589,7 +2368,12 @@ fn render_disk_card(
         None => format!(" {:.0}% ", pct),
     };
     let badge = Span::styled(badge_text, Style::default().fg(theme.load_color(pct as f32)));
-    let block = card_block(&snap.disk.volume_name, Some(badge), theme, focused);
+    let title = if lang.is_zh() {
+        "硬盘空间"
+    } else {
+        snap.disk.volume_name.as_str()
+    };
+    let block = card_block(title, Some(badge), theme, focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -603,8 +2387,16 @@ fn render_disk_card(
         ])
         .split(inner);
 
-    let left = format!("U:{}", format_gb_decimal(snap.disk.used_bytes));
-    let right = format!("T:{}", format_gb_decimal(snap.disk.total_bytes));
+    let left = if lang.is_zh() {
+        format!("已用 {}", format_gb_decimal(snap.disk.used_bytes))
+    } else {
+        format!("U:{}", format_gb_decimal(snap.disk.used_bytes))
+    };
+    let right = if lang.is_zh() {
+        format!("共 {}", format_gb_decimal(snap.disk.total_bytes))
+    } else {
+        format!("T:{}", format_gb_decimal(snap.disk.total_bytes))
+    };
     render_split_line(
         f,
         chunks[0],
@@ -623,40 +2415,51 @@ fn render_disk_card(
         chunks[1],
     );
 
-    let rw = format!(
-        "R:{:>7}  W:{:>7}",
-        format_rate(snap.disk.read_bytes_per_sec),
-        format_rate(snap.disk.write_bytes_per_sec)
-    );
+    let rw = if lang.is_zh() {
+        format!(
+            "读 {:>7} 写 {:>7}",
+            format_rate(snap.disk.read_bytes_per_sec),
+            format_rate(snap.disk.write_bytes_per_sec)
+        )
+    } else {
+        format!(
+            "R:{:>7}  W:{:>7}",
+            format_rate(snap.disk.read_bytes_per_sec),
+            format_rate(snap.disk.write_bytes_per_sec)
+        )
+    };
     render_split_line(
         f,
         chunks[3],
         &rw,
         Style::default().fg(theme.text_muted),
-        "Detail>",
+        if lang.is_zh() { "查缓存>" } else { "Detail>" },
         Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_ram_card(
     f: &mut Frame,
     area: Rect,
     snap: &SystemSnapshot,
     theme: &Theme,
+    lang: Lang,
     focused: bool,
     session_freed_bytes: u64,
     hits: &mut HitMap,
 ) {
     hits.push(area, UiAction::OpenRam);
     let swapping = snap.ram.pageouts_per_sec >= 1.0;
+    let p_lbl = pressure_label(snap.ram.pressure, lang);
     let badge_text = if swapping {
-        format!(
-            " {} · PO {:.0}/s ",
-            snap.ram.pressure.as_str(),
-            snap.ram.pageouts_per_sec
-        )
+        if lang.is_zh() {
+            format!(" {} · 借硬盘中 ", p_lbl)
+        } else {
+            format!(" {} · PO {:.0}/s ", p_lbl, snap.ram.pageouts_per_sec)
+        }
     } else {
-        format!(" {} ", snap.ram.pressure.as_str())
+        format!(" {} ", p_lbl)
     };
     let badge_color = if swapping {
         theme.amber
@@ -669,7 +2472,12 @@ fn render_ram_card(
             .fg(badge_color)
             .add_modifier(Modifier::BOLD),
     );
-    let block = card_block("RAM", Some(badge), theme, focused);
+    let block = card_block(
+        if lang.is_zh() { "RAM 内存" } else { "RAM" },
+        Some(badge),
+        theme,
+        focused,
+    );
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -684,8 +2492,16 @@ fn render_ram_card(
         ])
         .split(inner);
 
-    let left = format!("U:{}", format_gib(snap.ram.used_bytes));
-    let right = format!("T:{}", format_gib(snap.ram.total_bytes));
+    let left = if lang.is_zh() {
+        format!("已用 {}", format_gib(snap.ram.used_bytes))
+    } else {
+        format!("U:{}", format_gib(snap.ram.used_bytes))
+    };
+    let right = if lang.is_zh() {
+        format!("共 {}", format_gib(snap.ram.total_bytes))
+    } else {
+        format!("T:{}", format_gib(snap.ram.total_bytes))
+    };
     render_split_line(
         f,
         chunks[0],
@@ -710,20 +2526,25 @@ fn render_ram_card(
         chunks[1],
     );
 
+    let (a_l, w_l, c_l) = if lang.is_zh() {
+        ("软件", "系统", "压缩")
+    } else {
+        ("App ", "Wire ", "Comp ")
+    };
     let breakdown = Line::from(vec![
         Span::styled("■", Style::default().fg(theme.blue)),
         Span::styled(
-            format!("App {} ", format_gib_short(snap.ram.app_bytes)),
+            format!("{}{} ", a_l, format_gib_short(snap.ram.app_bytes)),
             Style::default().fg(theme.text_muted),
         ),
         Span::styled("■", Style::default().fg(theme.amber)),
         Span::styled(
-            format!("Wire {} ", format_gib_short(snap.ram.wired_bytes)),
+            format!("{}{} ", w_l, format_gib_short(snap.ram.wired_bytes)),
             Style::default().fg(theme.text_muted),
         ),
         Span::styled("■", Style::default().fg(theme.teal)),
         Span::styled(
-            format!("Comp {}", format_gib_short(snap.ram.compressed_bytes)),
+            format!("{}{}", c_l, format_gib_short(snap.ram.compressed_bytes)),
             Style::default().fg(theme.text_muted),
         ),
     ]);
@@ -731,19 +2552,31 @@ fn render_ram_card(
 
     let (status_left, status_style) = if session_freed_bytes > 0 {
         (
-            format!("✓ Freed {}", format_gib(session_freed_bytes)),
+            if lang.is_zh() {
+                format!("✓ 已释放 {}", format_gib(session_freed_bytes))
+            } else {
+                format!("✓ Freed {}", format_gib(session_freed_bytes))
+            },
             Style::default()
                 .fg(theme.green)
                 .add_modifier(Modifier::BOLD),
         )
     } else if snap.ram.swap_used_bytes > 0 {
         (
-            format!("Swap {}", format_gib_short(snap.ram.swap_used_bytes)),
+            if lang.is_zh() {
+                format!("虚拟内存 {}", format_gib_short(snap.ram.swap_used_bytes))
+            } else {
+                format!("Swap {}", format_gib_short(snap.ram.swap_used_bytes))
+            },
             Style::default().fg(theme.text_muted),
         )
     } else {
         (
-            "Swap 0M".to_string(),
+            if lang.is_zh() {
+                "虚拟内存 0M".to_string()
+            } else {
+                "Swap 0M".to_string()
+            },
             Style::default().fg(theme.text_muted),
         )
     };
@@ -753,16 +2586,18 @@ fn render_ram_card(
         chunks[4],
         &status_left,
         status_style,
-        "Free Up",
+        if lang.is_zh() { "清理内存>" } else { "Free Up" },
         Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_fan_card(
     f: &mut Frame,
     area: Rect,
     snap: &SystemSnapshot,
     theme: &Theme,
+    lang: Lang,
     focused: bool,
     tick_count: u64,
     hits: &mut HitMap,
@@ -782,7 +2617,12 @@ fn render_fan_card(
             Style::default().fg(if spinning { theme.teal } else { theme.text_muted }),
         ))
     };
-    let block = card_block("FAN", badge, theme, focused);
+    let block = card_block(
+        if lang.is_zh() { "风扇与电源" } else { "FAN" },
+        badge,
+        theme,
+        focused,
+    );
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -796,8 +2636,11 @@ fn render_fan_card(
             ])
             .split(inner);
         f.render_widget(
-            Paragraph::new(Span::styled("No fan", Style::default().fg(theme.text_muted)))
-                .alignment(Alignment::Center),
+            Paragraph::new(Span::styled(
+                if lang.is_zh() { "无风扇（静音机身）" } else { "No fan" },
+                Style::default().fg(theme.text_muted),
+            ))
+            .alignment(Alignment::Center),
             chunks[1],
         );
         return;
@@ -815,7 +2658,11 @@ fn render_fan_card(
     let fan = &snap.fan.fans[0];
     let max_rpm = fan.max_rpm.unwrap_or(5500.0).max(1000.0);
     let ratio = (fan.rpm as f64 / max_rpm as f64).clamp(0.0, 1.0);
-    let left = format!("Fan {}  {:>4.0} RPM", fan.index + 1, fan.rpm);
+    let left = if lang.is_zh() {
+        format!("风扇 {}  {:>4.0} 转/分", fan.index + 1, fan.rpm)
+    } else {
+        format!("Fan {}  {:>4.0} RPM", fan.index + 1, fan.rpm)
+    };
     let right = format!("{:.0}%", ratio * 100.0);
     render_split_line(
         f,
@@ -840,7 +2687,11 @@ fn render_fan_card(
             let f2 = &snap.fan.fans[1];
             let line = Line::from(vec![
                 Span::styled(
-                    format!("Fan {}  ", f2.index + 1),
+                    if lang.is_zh() {
+                        format!("风扇 {}  ", f2.index + 1)
+                    } else {
+                        format!("Fan {}  ", f2.index + 1)
+                    },
                     Style::default().fg(theme.text_muted),
                 ),
                 Span::styled(
@@ -852,14 +2703,19 @@ fn render_fan_card(
         } else if let Some(bat) = &snap.battery {
             if let Some(w) = bat.power_watts {
                 let state = if bat.is_charging {
-                    "Charging"
+                    if lang.is_zh() { "充电中" } else { "Charging" }
                 } else if bat.external_connected {
-                    "AC"
+                    if lang.is_zh() { "插电中" } else { "AC" }
+                } else if lang.is_zh() {
+                    "用电池"
                 } else {
                     "Battery"
                 };
                 let line = Line::from(vec![
-                    Span::styled("Power  ", Style::default().fg(theme.text_muted)),
+                    Span::styled(
+                        if lang.is_zh() { "整机功耗 " } else { "Power  " },
+                        Style::default().fg(theme.text_muted),
+                    ),
                     Span::styled(
                         format!("{:.1} W", w),
                         Style::default()
@@ -874,21 +2730,32 @@ fn render_fan_card(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_net_card(
     f: &mut Frame,
     area: Rect,
     snap: &SystemSnapshot,
     history: &TelemetryHistory,
     theme: &Theme,
+    lang: Lang,
     focused: bool,
     hits: &mut HitMap,
 ) {
     hits.push(area, UiAction::OpenNet);
     let badge = Span::styled(
-        format!(" {} · Ports> ", snap.net.primary_iface),
+        if lang.is_zh() {
+            format!(" {} · 看端口> ", snap.net.primary_iface)
+        } else {
+            format!(" {} · Ports> ", snap.net.primary_iface)
+        },
         Style::default().fg(theme.text_muted),
     );
-    let block = card_block("INTERNET", Some(badge), theme, focused);
+    let block = card_block(
+        if lang.is_zh() { "网络与端口" } else { "INTERNET" },
+        Some(badge),
+        theme,
+        focused,
+    );
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -986,7 +2853,10 @@ fn render_split_line(
     right: &str,
     right_style: Style,
 ) {
-    let right_len = (right.chars().count() as u16).min(area.width.saturating_sub(1));
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let right_len = display_width(right).min(area.width.saturating_sub(1));
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(1), Constraint::Length(right_len)])
@@ -999,10 +2869,70 @@ fn render_split_line(
     );
 }
 
+fn render_split_line_widget(
+    f: &mut Frame,
+    area: Rect,
+    left: Line<'_>,
+    right: &str,
+    right_style: Style,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let right_len = display_width(right).min(area.width.saturating_sub(1));
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(1), Constraint::Length(right_len)])
+        .split(area);
+
+    f.render_widget(Paragraph::new(left), cols[0]);
+    f.render_widget(
+        Paragraph::new(Span::styled(right, right_style)).alignment(Alignment::Right),
+        cols[1],
+    );
+}
+
+fn mobile_footer_buttons(theme: &Theme, paused: bool, lang: Lang) -> [ActionButton<'static>; 12] {
+    if lang.is_zh() {
+        let pause_lbl = if paused { "继续" } else { "暂停" };
+        [
+            ActionButton { key: "[c]", label: "CPU", key_color: theme.blue, action: UiAction::OpenCpu },
+            ActionButton { key: "[g]", label: "GPU", key_color: theme.teal, action: UiAction::OpenGpu },
+            ActionButton { key: "[f]", label: "内存", key_color: theme.blue, action: UiAction::OpenRam },
+            ActionButton { key: "[d]", label: "硬盘", key_color: theme.blue, action: UiAction::OpenDisk },
+            ActionButton { key: "[n]", label: "网络", key_color: theme.blue, action: UiAction::OpenNet },
+            ActionButton { key: "[e]", label: "导出", key_color: theme.green, action: UiAction::ExportSnapshot },
+            ActionButton { key: "[l]", label: "EN", key_color: theme.green, action: UiAction::ToggleLang },
+            ActionButton { key: "[t]", label: "主题", key_color: theme.teal, action: UiAction::CycleTheme },
+            ActionButton { key: "[m]", label: "极简", key_color: theme.blue, action: UiAction::ToggleCompact },
+            ActionButton { key: "[p]", label: pause_lbl, key_color: theme.blue, action: UiAction::TogglePause },
+            ActionButton { key: "[?]", label: "说明", key_color: theme.amber, action: UiAction::OpenHelp },
+            ActionButton { key: "[q]", label: "退出", key_color: theme.red, action: UiAction::Quit },
+        ]
+    } else {
+        let pause_lbl = if paused { "Run" } else { "Pause" };
+        [
+            ActionButton { key: "[c]", label: "CPU", key_color: theme.blue, action: UiAction::OpenCpu },
+            ActionButton { key: "[g]", label: "GPU", key_color: theme.teal, action: UiAction::OpenGpu },
+            ActionButton { key: "[f]", label: "RAM", key_color: theme.blue, action: UiAction::OpenRam },
+            ActionButton { key: "[d]", label: "Disk", key_color: theme.blue, action: UiAction::OpenDisk },
+            ActionButton { key: "[n]", label: "Net", key_color: theme.blue, action: UiAction::OpenNet },
+            ActionButton { key: "[e]", label: "Snap", key_color: theme.green, action: UiAction::ExportSnapshot },
+            ActionButton { key: "[l]", label: "中文", key_color: theme.green, action: UiAction::ToggleLang },
+            ActionButton { key: "[t]", label: "Theme", key_color: theme.teal, action: UiAction::CycleTheme },
+            ActionButton { key: "[m]", label: "Mini", key_color: theme.blue, action: UiAction::ToggleCompact },
+            ActionButton { key: "[p]", label: pause_lbl, key_color: theme.blue, action: UiAction::TogglePause },
+            ActionButton { key: "[?]", label: "Help", key_color: theme.amber, action: UiAction::OpenHelp },
+            ActionButton { key: "[q]", label: "Quit", key_color: theme.red, action: UiAction::Quit },
+        ]
+    }
+}
+
 fn render_footer(
     f: &mut Frame,
     area: Rect,
     theme: &Theme,
+    lang: Lang,
     paused: bool,
     toast: Option<(&str, ToastKind)>,
     hits: &mut HitMap,
@@ -1017,24 +2947,52 @@ fn render_footer(
             Paragraph::new(Span::styled(
                 format!(" {}", msg),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
-            )),
+            ))
+            .wrap(ratatui::widgets::Wrap { trim: true }),
             area,
         );
         return;
     }
 
-    let pause_lbl = if paused { "Resume" } else { "Pause" };
-    let buttons = [
-        ActionButton { key: "[c]", label: "CPU", key_color: theme.blue, action: UiAction::OpenCpu },
-        ActionButton { key: "[g]", label: "GPU", key_color: theme.teal, action: UiAction::OpenGpu },
-        ActionButton { key: "[f]", label: "FreeUp", key_color: theme.blue, action: UiAction::OpenRam },
-        ActionButton { key: "[d]", label: "Disk", key_color: theme.blue, action: UiAction::OpenDisk },
-        ActionButton { key: "[n]", label: "Net", key_color: theme.blue, action: UiAction::OpenNet },
-        ActionButton { key: "[t]", label: theme.kind.name(), key_color: theme.teal, action: UiAction::CycleTheme },
-        ActionButton { key: "[m]", label: "Mini", key_color: theme.blue, action: UiAction::ToggleCompact },
-        ActionButton { key: "[p]", label: pause_lbl, key_color: theme.blue, action: UiAction::TogglePause },
-        ActionButton { key: "[?]", label: "Guide", key_color: theme.amber, action: UiAction::OpenHelp },
-        ActionButton { key: "[q]", label: "Quit", key_color: theme.red, action: UiAction::Quit },
-    ];
-    render_button_bar(f, area, &buttons, theme.text_muted, hits);
+    if area.width < 94 {
+        let buttons = mobile_footer_buttons(theme, paused, lang);
+        render_button_bar(f, area, &buttons, theme.text_muted, hits);
+        return;
+    }
+
+    if lang.is_zh() {
+        let pause_lbl = if paused { "继续" } else { "暂停" };
+        let buttons = [
+            ActionButton { key: "[c]", label: "处理器", key_color: theme.blue, action: UiAction::OpenCpu },
+            ActionButton { key: "[g]", label: "显卡", key_color: theme.teal, action: UiAction::OpenGpu },
+            ActionButton { key: "[f]", label: "清理内存", key_color: theme.blue, action: UiAction::OpenRam },
+            ActionButton { key: "[d]", label: "硬盘", key_color: theme.blue, action: UiAction::OpenDisk },
+            ActionButton { key: "[n]", label: "网络", key_color: theme.blue, action: UiAction::OpenNet },
+            ActionButton { key: "[e]", label: "导出", key_color: theme.green, action: UiAction::ExportSnapshot },
+            ActionButton { key: "[l]", label: "EN", key_color: theme.green, action: UiAction::ToggleLang },
+            ActionButton { key: "[t]", label: "主题", key_color: theme.teal, action: UiAction::CycleTheme },
+            ActionButton { key: "[m]", label: "极简", key_color: theme.blue, action: UiAction::ToggleCompact },
+            ActionButton { key: "[p]", label: pause_lbl, key_color: theme.blue, action: UiAction::TogglePause },
+            ActionButton { key: "[?]", label: "说明", key_color: theme.amber, action: UiAction::OpenHelp },
+            ActionButton { key: "[q]", label: "退出", key_color: theme.red, action: UiAction::Quit },
+        ];
+        render_button_bar(f, area, &buttons, theme.text_muted, hits);
+    } else {
+        let pause_lbl = if paused { "Resume" } else { "Pause" };
+        let buttons = [
+            ActionButton { key: "[c]", label: "CPU", key_color: theme.blue, action: UiAction::OpenCpu },
+            ActionButton { key: "[g]", label: "GPU", key_color: theme.teal, action: UiAction::OpenGpu },
+            ActionButton { key: "[f]", label: "FreeUp", key_color: theme.blue, action: UiAction::OpenRam },
+            ActionButton { key: "[d]", label: "Disk", key_color: theme.blue, action: UiAction::OpenDisk },
+            ActionButton { key: "[n]", label: "Net", key_color: theme.blue, action: UiAction::OpenNet },
+            ActionButton { key: "[e]", label: "Export", key_color: theme.green, action: UiAction::ExportSnapshot },
+            ActionButton { key: "[l]", label: "中文", key_color: theme.green, action: UiAction::ToggleLang },
+            ActionButton { key: "[t]", label: theme.kind.name(), key_color: theme.teal, action: UiAction::CycleTheme },
+            ActionButton { key: "[m]", label: "Mini", key_color: theme.blue, action: UiAction::ToggleCompact },
+            ActionButton { key: "[p]", label: pause_lbl, key_color: theme.blue, action: UiAction::TogglePause },
+            ActionButton { key: "[?]", label: "Guide", key_color: theme.amber, action: UiAction::OpenHelp },
+            ActionButton { key: "[q]", label: "Quit", key_color: theme.red, action: UiAction::Quit },
+        ];
+        render_button_bar(f, area, &buttons, theme.text_muted, hits);
+    }
 }

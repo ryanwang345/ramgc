@@ -1,6 +1,6 @@
 use crate::collectors::iokit::{sysctl_string, sysctl_val};
 use crate::collectors::smc::SmcConnection;
-use crate::state::CpuMetrics;
+use crate::state::{CpuMetrics, ThermalState};
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::message::mach_msg_type_number_t;
 use mach2::port::mach_port_t;
@@ -116,6 +116,7 @@ impl CpuCollector {
             };
 
         let temp_c = iohid_cpu_temp.or_else(|| read_smc_cpu_temp(smc));
+        let thermal_state = detect_thermal_state(temp_c);
         let load_avg = read_load_avg();
         let uptime_secs = read_uptime_secs();
 
@@ -125,6 +126,7 @@ impl CpuCollector {
             system_pct,
             idle_pct,
             temp_c,
+            thermal_state,
             core_count: self.core_count,
             p_core_count: self.p_core_count,
             e_core_count: self.e_core_count,
@@ -166,6 +168,24 @@ fn read_per_core_cpu_ticks() -> Option<Vec<(u64, u64, u64, u64)>> {
         let byte_size = (info_cnt as usize * std::mem::size_of::<i32>()) as mach_vm_size_t;
         mach_vm_deallocate(mach_task_self(), info_ptr as mach_vm_address_t, byte_size);
         Some(out)
+    }
+}
+
+fn detect_thermal_state(temp_c: Option<f32>) -> ThermalState {
+    if let Some(level) = sysctl_val::<i32>("machdep.xcpm.cpu_thermal_level") {
+        if level >= 80 {
+            return ThermalState::Critical;
+        } else if level >= 50 {
+            return ThermalState::Serious;
+        } else if level >= 20 {
+            return ThermalState::Fair;
+        }
+    }
+    match temp_c {
+        Some(t) if t >= 95.0 => ThermalState::Critical,
+        Some(t) if t >= 85.0 => ThermalState::Serious,
+        Some(t) if t >= 72.0 => ThermalState::Fair,
+        _ => ThermalState::Nominal,
     }
 }
 

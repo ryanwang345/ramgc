@@ -1,13 +1,15 @@
 use crate::collectors::iokit::sysctl_val;
 use crate::collectors::ports::collect_pid_listening_ports;
-use crate::state::{ListeningPort, MemoryPressure, ProcessEntry, RamMetrics};
+use crate::state::{
+    ListeningPort, MemoryPressure, ProcessEntry, ProcessInspectInfo, RamMetrics,
+};
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::mach_time::{mach_timebase_info, mach_timebase_info_data_t};
 use mach2::message::mach_msg_type_number_t;
 use mach2::port::mach_port_t;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void, CStr};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const HOST_VM_INFO64: i32 = 4;
 const SSTOP: u32 = 4;
@@ -67,6 +69,46 @@ const DEV_PROCESS_PATTERNS: &[&str] = &[
     "llama",
 ];
 
+const AI_PROCESS_PATTERNS: &[&str] = &[
+    "ollama",
+    "lm studio",
+    "lmstudio",
+    "llama",
+    "mlx",
+    "vllm",
+    "comfyui",
+    "whisper",
+    "stable-diffusion",
+    "diffusionbee",
+    "draw things",
+    "gpt4all",
+    "koboldcpp",
+    "exllama",
+    "sglang",
+    "tabby",
+    "msty",
+];
+
+const VM_PROCESS_PATTERNS: &[&str] = &[
+    "docker",
+    "orbstack",
+    "colima",
+    "lima",
+    "limactl",
+    "qemu",
+    "virtualization",
+    "utm",
+    "parallels",
+    "prl_vm_app",
+    "vmware",
+    "virtualbox",
+    "vbox",
+    "podman",
+    "gvproxy",
+    "krunkit",
+    "vfkit",
+];
+
 const PROTECTED_NAMES: &[&str] = &[
     "kernel_task",
     "launchd",
@@ -83,11 +125,15 @@ const PROTECTED_NAMES: &[&str] = &[
     "Alacritty",
     "WezTerm",
     "sshd",
+    "tailscaled",
+    "Tailscale",
+    "mosh-server",
     "login",
     "zsh",
     "bash",
     "fish",
     "tmux",
+    "screen",
     "ramgc",
 ];
 
@@ -96,7 +142,10 @@ pub struct RamCollector {
     page_size: u64,
     uid: u32,
     protected_ancestors: HashSet<i32>,
+    extra_protected: Vec<String>,
     prev_proc_cpu_ns: HashMap<i32, u64>,
+    prev_proc_io: HashMap<i32, (u64, u64)>,
+    baseline_proc_mem: HashMap<i32, u64>,
     prev_proc_time: Instant,
     prev_vm_counters: Option<(u64, u64, u64)>,
     prev_vm_time: Instant,
@@ -109,7 +158,12 @@ pub struct RamCollector {
 }
 
 impl RamCollector {
+    #[allow(dead_code)]
     pub fn new() -> Self {
+        Self::with_protected(Vec::new())
+    }
+
+    pub fn with_protected(extra_protected: Vec<String>) -> Self {
         let total_bytes = sysctl_val::<u64>("hw.memsize").unwrap_or(0);
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
         let uid = unsafe { libc::getuid() };
@@ -134,7 +188,10 @@ impl RamCollector {
             page_size,
             uid,
             protected_ancestors,
+            extra_protected,
             prev_proc_cpu_ns: HashMap::new(),
+            prev_proc_io: HashMap::new(),
+            baseline_proc_mem: HashMap::new(),
             prev_proc_time: now,
             prev_vm_counters: initial_vm,
             prev_vm_time: now,
@@ -211,12 +268,14 @@ impl RamCollector {
     /// reusing scratch buffers and a stack path buffer to minimize heap allocations.
     pub fn sample_processes_and_ports(&mut self) -> (Vec<ProcessEntry>, Vec<ListeningPort>) {
         let now = Instant::now();
+        let elapsed_secs = now.duration_since(self.prev_proc_time).as_secs_f64().max(0.05);
         let elapsed_ns = now.duration_since(self.prev_proc_time).as_nanos().max(1) as f64;
         self.prev_proc_time = now;
 
         list_all_pids_into(&mut self.pids_buf);
         let mut next_cpu_map = HashMap::with_capacity(128);
-        let mut entries = Vec::with_capacity(80);
+        let mut next_io_map = HashMap::with_capacity(128);
+        let mut entries = Vec::with_capacity(128);
         let mut all_ports = Vec::with_capacity(24);
         let mut alive_set = HashSet::with_capacity(self.pids_buf.len());
         let mut path_buf = [0u8; 4096];
@@ -260,6 +319,22 @@ impl RamCollector {
             };
             next_cpu_map.insert(pid, cpu_ns);
 
+            // Per-process live Disk I/O rates from rusage_info_v4 (zero extra syscalls)
+            let cur_r = rusage.ri_diskio_bytesread;
+            let cur_w = rusage.ri_diskio_byteswritten;
+            let (disk_read_bps, disk_write_bps) = match self.prev_proc_io.get(&pid) {
+                Some(&(pr, pw)) => (
+                    cur_r.saturating_sub(pr) as f64 / elapsed_secs,
+                    cur_w.saturating_sub(pw) as f64 / elapsed_secs,
+                ),
+                None => (0.0, 0.0),
+            };
+            next_io_map.insert(pid, (cur_r, cur_w));
+
+            // Session baseline RAM growth delta (leak trend radar)
+            let baseline = *self.baseline_proc_mem.entry(pid).or_insert(phys_footprint);
+            let mem_delta_bytes = (phys_footprint as i64).saturating_sub(baseline as i64);
+
             let path = read_proc_path_buf(pid, &mut path_buf);
             let bsd_name = c_char_buf_to_string(&bsd.pbi_name);
             let comm_name = c_char_buf_to_string(&bsd.pbi_comm);
@@ -281,14 +356,40 @@ impl RamCollector {
                 || self.protected_ancestors.contains(&pid)
                 || PROTECTED_NAMES
                     .iter()
-                    .any(|&p| name.eq_ignore_ascii_case(p));
+                    .any(|&p| name.eq_ignore_ascii_case(p))
+                || self
+                    .extra_protected
+                    .iter()
+                    .any(|p| name.eq_ignore_ascii_case(p));
 
+            let app_group = derive_app_group(path, &name);
             let lower_name = name.to_ascii_lowercase();
+            let lower_group = app_group.to_ascii_lowercase();
+            let lower_path = path.to_ascii_lowercase();
             let base_name = path
                 .rsplit('/')
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
+
+            let is_ai = !is_macos_system_path
+                && AI_PROCESS_PATTERNS.iter().any(|&p| {
+                    matches_pattern(&lower_name, p)
+                        || matches_pattern(&base_name, p)
+                        || matches_pattern(&lower_group, p)
+                        || lower_path.contains(&format!("/{}/", p))
+                });
+
+            let is_vm = !is_macos_system_path
+                && VM_PROCESS_PATTERNS.iter().any(|&p| {
+                    matches_pattern(&lower_name, p)
+                        || matches_pattern(&base_name, p)
+                        || matches_pattern(&lower_group, p)
+                        || lower_path.contains(&format!("/{}/", p))
+                        || lower_name.contains("com.docker.")
+                        || lower_name.contains("com.apple.virtualization")
+                });
+
             let is_dev = !is_macos_system_path
                 && DEV_PROCESS_PATTERNS.iter().any(|&p| {
                     lower_name == p
@@ -302,7 +403,7 @@ impl RamCollector {
                         || (p == "llama"
                             && (lower_name.starts_with("llama") || base_name.starts_with("llama")))
                 });
-            let is_orphan = bsd.pbi_ppid == 1 && is_dev;
+            let is_orphan = bsd.pbi_ppid == 1 && (is_dev || is_ai || is_vm);
 
             let mut port_nums: Vec<u16> = Vec::with_capacity(bound.len());
             for (port, bind_addr) in bound {
@@ -324,10 +425,16 @@ impl RamCollector {
                 pid,
                 ppid: bsd.pbi_ppid as i32,
                 name,
+                app_group,
                 phys_footprint,
                 cpu_pct,
+                disk_read_bps,
+                disk_write_bps,
+                mem_delta_bytes,
                 ports: port_nums,
                 is_dev,
+                is_ai,
+                is_vm,
                 is_orphan,
                 is_frozen,
                 is_protected,
@@ -335,10 +442,12 @@ impl RamCollector {
         }
 
         self.prev_proc_cpu_ns = next_cpu_map;
+        self.prev_proc_io = next_io_map;
+        self.baseline_proc_mem.retain(|p, _| alive_set.contains(p));
         self.frozen_pids.retain(|p| alive_set.contains(p));
 
         entries.sort_by(|a, b| b.phys_footprint.cmp(&a.phys_footprint));
-        entries.truncate(80);
+        entries.truncate(160);
 
         all_ports.sort_by(|a, b| a.port.cmp(&b.port).then_with(|| a.pid.cmp(&b.pid)));
         (entries, all_ports)
@@ -365,7 +474,11 @@ impl RamCollector {
             let comm = c_char_buf_to_string(&bsd.pbi_comm);
             return PROTECTED_NAMES
                 .iter()
-                .any(|&p| name.eq_ignore_ascii_case(p) || comm.eq_ignore_ascii_case(p));
+                .any(|&p| name.eq_ignore_ascii_case(p) || comm.eq_ignore_ascii_case(p))
+                || self
+                    .extra_protected
+                    .iter()
+                    .any(|p| name.eq_ignore_ascii_case(p) || comm.eq_ignore_ascii_case(p));
         }
         false
     }
@@ -524,4 +637,230 @@ fn c_char_buf_to_string(buf: &[libc::c_char]) -> String {
             CStr::from_ptr(ptr).to_string_lossy().into_owned()
         }
     }
+}
+
+fn matches_pattern(haystack: &str, pat: &str) -> bool {
+    if haystack.is_empty() {
+        return false;
+    }
+    haystack == pat
+        || haystack.starts_with(&format!("{}-", pat))
+        || haystack.starts_with(&format!("{}_", pat))
+        || haystack.starts_with(&format!("{}.", pat))
+        || haystack.starts_with(&format!("{} ", pat))
+        || (pat.len() >= 4 && haystack.contains(pat))
+}
+
+/// Derive a clean macOS application family name from the executable path or process name.
+/// e.g. `/Applications/Google Chrome.app/.../Google Chrome Helper (Renderer)` -> `Google Chrome`
+pub fn derive_app_group(path: &str, fallback_name: &str) -> String {
+    if let Some(app_end) = path.find(".app/") {
+        let prefix = &path[..app_end];
+        if let Some(app_name) = prefix.rsplit('/').next() {
+            if !app_name.is_empty() {
+                return app_name.to_string();
+            }
+        }
+    }
+
+    // Strip common helper suffixes for non-.app processes
+    let mut name = fallback_name.trim();
+    for suffix in [
+        " Helper (Renderer)",
+        " Helper (GPU)",
+        " Helper (Plugin)",
+        " Helper (Alerts)",
+        " Helper",
+        " (Renderer)",
+        " (GPU)",
+        " Web Content",
+        " Networking",
+        " Graphics",
+    ] {
+        if let Some(stripped) = name.strip_suffix(suffix) {
+            if !stripped.is_empty() {
+                name = stripped.trim();
+                break;
+            }
+        }
+    }
+
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("ollama") {
+        return "Ollama".to_string();
+    }
+    if lower.starts_with("com.docker.") {
+        return "Docker".to_string();
+    }
+    if lower.starts_with("python3") {
+        return "python3".to_string();
+    }
+    name.to_string()
+}
+
+/// On-demand deep process inspection (called only when user opens Process Inspector).
+/// Reads full executable path, KERN_PROCARGS2 command line, PROC_PIDVNODEPATHINFO cwd, and uptime.
+pub fn inspect_process(pid: i32) -> ProcessInspectInfo {
+    let mut path_buf = [0u8; 4096];
+    let exe_path = read_proc_path_buf(pid, &mut path_buf).to_string();
+    let cmdline = read_proc_cmdline(pid).unwrap_or_else(|| exe_path.clone());
+    let cwd = read_proc_cwd(pid).unwrap_or_else(|| "-".to_string());
+    let bsd = read_bsd_info(pid);
+    let uptime_secs = bsd.as_ref().and_then(|b| {
+        let start = b.pbi_start_tvsec;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        if start > 0 && now >= start {
+            Some(now - start)
+        } else {
+            None
+        }
+    });
+    let open_fds = bsd.as_ref().map(|b| b.pbi_nfiles);
+    let thread_count = read_task_info(pid).map(|t| t.pti_threadnum as u32);
+    let (disk_read_bytes, disk_write_bytes, wired_bytes) = read_rusage_v4(pid)
+        .map(|r| (r.ri_diskio_bytesread, r.ri_diskio_byteswritten, r.ri_wired_size))
+        .unwrap_or((0, 0, 0));
+
+    ProcessInspectInfo {
+        exe_path: if exe_path.is_empty() {
+            "-".to_string()
+        } else {
+            exe_path
+        },
+        cmdline: if cmdline.is_empty() {
+            "-".to_string()
+        } else {
+            cmdline
+        },
+        cwd,
+        uptime_secs,
+        thread_count,
+        open_fds,
+        disk_read_bytes,
+        disk_write_bytes,
+        wired_bytes,
+    }
+}
+
+fn read_task_info(pid: i32) -> Option<libc::proc_taskinfo> {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&mut info as *mut libc::proc_taskinfo) as *mut c_void,
+            size,
+        )
+    };
+    if ret == size {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+fn read_proc_cmdline(pid: i32) -> Option<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size < 4 {
+        return None;
+    }
+    let cap = size.min(65536);
+    let mut buf = vec![0u8; cap];
+    let mut actual_size = cap;
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr() as *mut c_void,
+            &mut actual_size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || actual_size < 4 {
+        return None;
+    }
+    buf.truncate(actual_size);
+
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).clamp(0, 128) as usize;
+    if argc == 0 {
+        return None;
+    }
+
+    // Skip exec_path\0
+    let mut pos = 4;
+    while pos < buf.len() && buf[pos] != 0 {
+        pos += 1;
+    }
+    // Skip trailing NUL padding between exec_path and argv[0]
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+
+    let mut args = Vec::with_capacity(argc.min(32));
+    for _ in 0..argc {
+        if pos >= buf.len() {
+            break;
+        }
+        let start = pos;
+        while pos < buf.len() && buf[pos] != 0 {
+            pos += 1;
+        }
+        let arg = String::from_utf8_lossy(&buf[start..pos]).into_owned();
+        if !arg.is_empty() {
+            args.push(arg);
+        }
+        pos += 1; // skip NUL terminator
+    }
+
+    if args.is_empty() {
+        None
+    } else {
+        let joined = args.join(" ");
+        let trimmed: String = joined.chars().take(512).collect();
+        Some(trimmed)
+    }
+}
+
+fn read_proc_cwd(pid: i32) -> Option<String> {
+    let mut vpi: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut vpi as *mut libc::proc_vnodepathinfo) as *mut c_void,
+            size,
+        )
+    };
+    if ret == size {
+        let flat = unsafe {
+            std::slice::from_raw_parts(
+                vpi.pvi_cdir.vip_path.as_ptr() as *const libc::c_char,
+                std::mem::size_of_val(&vpi.pvi_cdir.vip_path),
+            )
+        };
+        let s = c_char_buf_to_string(flat);
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
 }

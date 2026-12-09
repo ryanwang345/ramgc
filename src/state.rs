@@ -2,6 +2,25 @@ use serde::Serialize;
 
 pub const HISTORY_LEN: usize = 60;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ThermalState {
+    Nominal,
+    Fair,
+    Serious,
+    Critical,
+}
+
+impl ThermalState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ThermalState::Nominal => "Nominal",
+            ThermalState::Fair => "Fair",
+            ThermalState::Serious => "Serious",
+            ThermalState::Critical => "Critical",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CpuMetrics {
     pub chip_name: String,
@@ -9,6 +28,7 @@ pub struct CpuMetrics {
     pub system_pct: f32,
     pub idle_pct: f32,
     pub temp_c: Option<f32>,
+    pub thermal_state: ThermalState,
     pub core_count: usize,
     pub p_core_count: Option<usize>,
     pub e_core_count: Option<usize>,
@@ -41,6 +61,16 @@ pub struct GpuMetrics {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct VolumeInfo {
+    pub name: String,
+    pub mount_point: String,
+    pub fs_type: String,
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub is_internal: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DiskMetrics {
     pub volume_name: String,
     pub used_bytes: u64,
@@ -51,6 +81,7 @@ pub struct DiskMetrics {
     pub ssd_health_pct: Option<u8>,
     pub ssd_tbw_tb: Option<f64>,
     pub smart_status: Option<String>,
+    pub volumes: Vec<VolumeInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,10 +138,48 @@ pub struct ProcessEntry {
     pub pid: i32,
     pub ppid: i32,
     pub name: String,
+    pub app_group: String,
     pub phys_footprint: u64,
     pub cpu_pct: f32,
+    pub disk_read_bps: f64,
+    pub disk_write_bps: f64,
+    pub mem_delta_bytes: i64,
     pub ports: Vec<u16>,
     pub is_dev: bool,
+    pub is_ai: bool,
+    pub is_vm: bool,
+    pub is_orphan: bool,
+    pub is_frozen: bool,
+    pub is_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessInspectInfo {
+    pub exe_path: String,
+    pub cmdline: String,
+    pub cwd: String,
+    pub uptime_secs: Option<u64>,
+    pub thread_count: Option<u32>,
+    pub open_fds: Option<u32>,
+    pub disk_read_bytes: u64,
+    pub disk_write_bytes: u64,
+    pub wired_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessGroup {
+    pub name: String,
+    pub member_indices: Vec<usize>,
+    pub pids: Vec<i32>,
+    pub killable_pids: Vec<i32>,
+    pub total_footprint: u64,
+    pub total_cpu_pct: f32,
+    pub total_disk_io_bps: f64,
+    pub total_mem_delta_bytes: i64,
+    pub ports: Vec<u16>,
+    pub is_dev: bool,
+    pub is_ai: bool,
+    pub is_vm: bool,
     pub is_orphan: bool,
     pub is_frozen: bool,
     pub is_protected: bool,
@@ -209,6 +278,8 @@ pub struct TelemetryHistory {
     pub cpu: RingHistory<(f32, f32, f32)>,
     pub gpu: RingHistory<(f32, f32, f32)>,
     pub net: RingHistory<(f64, f64)>,
+    pub ram_pct: RingHistory<f32>,
+    pub disk_io: RingHistory<(f64, f64)>,
 }
 
 impl TelemetryHistory {
@@ -217,6 +288,8 @@ impl TelemetryHistory {
             cpu: RingHistory::new((0.0, 0.0, 0.0)),
             gpu: RingHistory::new((0.0, 0.0, 0.0)),
             net: RingHistory::new((0.0, 0.0)),
+            ram_pct: RingHistory::new(0.0),
+            disk_io: RingHistory::new((0.0, 0.0)),
         }
     }
 
@@ -230,6 +303,14 @@ impl TelemetryHistory {
         ));
         self.net
             .push((snap.net.down_bytes_per_sec, snap.net.up_bytes_per_sec));
+        let rp = if snap.ram.total_bytes > 0 {
+            (snap.ram.used_bytes as f64 / snap.ram.total_bytes as f64 * 100.0) as f32
+        } else {
+            0.0
+        };
+        self.ram_pct.push(rp);
+        self.disk_io
+            .push((snap.disk.read_bytes_per_sec, snap.disk.write_bytes_per_sec));
     }
 
     pub fn cpu_ordered(&self) -> [(f32, f32, f32); HISTORY_LEN] {
@@ -287,6 +368,15 @@ pub fn format_gib_short(bytes: u64) -> String {
         let mib = bytes as f64 / (1024.0 * 1024.0);
         format!("{:.0}M", mib)
     }
+}
+
+pub fn format_signed_bytes_short(delta: i64) -> String {
+    let abs = delta.unsigned_abs();
+    if abs < 1024 * 1024 {
+        return "0".to_string();
+    }
+    let sign = if delta > 0 { "+" } else { "-" };
+    format!("{}{}", sign, format_gib_short(abs))
 }
 
 pub fn format_rate(bytes_per_sec: f64) -> String {

@@ -29,10 +29,14 @@ pub struct SystemCollector {
 
 impl SystemCollector {
     pub fn new() -> Self {
+        Self::with_protected(Vec::new())
+    }
+
+    pub fn with_protected(extra_protected: Vec<String>) -> Self {
         let cpu = CpuCollector::new();
         let gpu = GpuCollector::new(cpu.chip_name().to_string());
         let disk = DiskCollector::new();
-        let ram = RamCollector::new();
+        let ram = RamCollector::with_protected(extra_protected);
         let net = NetCollector::new();
         let smc = SmcConnection::open();
 

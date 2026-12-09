@@ -2,8 +2,8 @@ use crate::collectors::iokit::{
     cf_dict_get_bytes, cf_dict_get_i64, cf_dict_get_string, cf_dict_get_subdict,
     for_each_service_properties,
 };
-use crate::state::{DevJunkEntry, DiskMetrics};
-use std::ffi::CString;
+use crate::state::{DevJunkEntry, DiskMetrics, VolumeInfo};
+use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ pub struct DiskCollector {
     prev_time: Instant,
     volume_name: String,
     cached_health: SsdHealth,
+    cached_volumes: Vec<VolumeInfo>,
     last_health_check: Option<Instant>,
 }
 
@@ -34,6 +35,7 @@ impl DiskCollector {
             prev_time: Instant::now(),
             volume_name,
             cached_health: SsdHealth::default(),
+            cached_volumes: Vec::new(),
             last_health_check: None,
         }
     }
@@ -57,13 +59,14 @@ impl DiskCollector {
         self.prev_write = Some(cur_write);
         self.prev_time = now;
 
-        // Refresh SSD temperature & SMART health every 10 seconds to keep overhead minimal
+        // Refresh SSD temperature, SMART health & mounted volume list every 5 seconds
         let need_health = self
             .last_health_check
-            .map(|t| t.elapsed() >= Duration::from_secs(10))
+            .map(|t| t.elapsed() >= Duration::from_secs(5))
             .unwrap_or(true);
         if need_health {
             self.cached_health = read_ssd_health(iohid_ssd_temp);
+            self.cached_volumes = enumerate_mounted_volumes(&self.volume_name);
             self.last_health_check = Some(now);
         } else if self.cached_health.temp_c.is_none() && iohid_ssd_temp.is_some() {
             self.cached_health.temp_c = iohid_ssd_temp;
@@ -79,6 +82,7 @@ impl DiskCollector {
             ssd_health_pct: self.cached_health.health_pct,
             ssd_tbw_tb: self.cached_health.tbw_tb,
             smart_status: self.cached_health.smart_status.clone(),
+            volumes: self.cached_volumes.clone(),
         }
     }
 }
@@ -152,6 +156,87 @@ fn detect_root_volume_name() -> String {
         }
     }
     "Macintosh HD".to_string()
+}
+
+/// Enumerate all mounted physical/APFS/external volumes via `getfsstat(MNT_NOWAIT)`.
+fn enumerate_mounted_volumes(root_name: &str) -> Vec<VolumeInfo> {
+    let mut out = Vec::new();
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return out;
+    }
+    let cap = (count as usize) + 8;
+    let mut stats: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; cap];
+    let bytes = (cap * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+    let n = unsafe { libc::getfsstat(stats.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    if n <= 0 {
+        return out;
+    }
+
+    let mut seen_mounts = std::collections::HashSet::new();
+    for st in &stats[..(n as usize).min(stats.len())] {
+        let mnt = unsafe { CStr::from_ptr(st.f_mntonname.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let fs_type = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+
+        // Filter out system pseudo/helper mounts
+        if matches!(
+            fs_type.as_str(),
+            "devfs" | "autofs" | "nullfs" | "fdesc" | "volfs"
+        ) {
+            continue;
+        }
+        let is_root_data = mnt == "/System/Volumes/Data";
+        let is_user_vol = mnt.starts_with("/Volumes/");
+        if !is_root_data && !is_user_vol {
+            continue;
+        }
+        // Skip hidden macOS system volumes (e.g. /Volumes/Recovery, Preboot, VM) marked MNT_DONTBROWSE
+        if is_user_vol && (st.f_flags & (libc::MNT_DONTBROWSE as u32)) != 0 {
+            continue;
+        }
+        if is_user_vol
+            && matches!(
+                mnt.as_str(),
+                "/Volumes/Recovery" | "/Volumes/Preboot" | "/Volumes/VM" | "/Volumes/Update"
+            )
+        {
+            continue;
+        }
+        if !seen_mounts.insert(mnt.clone()) {
+            continue;
+        }
+
+        let block = st.f_bsize as u64;
+        let total = st.f_blocks * block;
+        let avail = st.f_bavail * block;
+        let used = total.saturating_sub(avail);
+        if total < 64 * 1024 * 1024 {
+            continue;
+        }
+
+        let name = if is_root_data {
+            root_name.to_string()
+        } else {
+            mnt.rsplit('/').next().unwrap_or(&mnt).to_string()
+        };
+        let is_internal = is_root_data || (st.f_flags & (libc::MNT_LOCAL as u32) != 0 && !mnt.starts_with("/Volumes/"));
+
+        out.push(VolumeInfo {
+            name,
+            mount_point: if is_root_data { "/".to_string() } else { mnt },
+            fs_type,
+            used_bytes: used,
+            total_bytes: total,
+            is_internal,
+        });
+    }
+
+    out.sort_by(|a, b| b.is_internal.cmp(&a.is_internal).then_with(|| a.name.cmp(&b.name)));
+    out
 }
 
 fn read_disk_capacity() -> (u64, u64) {
