@@ -4,10 +4,11 @@ use crate::collectors::linux_parse::{
     parse_proc_pid_stat, parse_proc_stat, parse_proc_status, parse_psi_some_avg10, parse_uptime,
     parse_vmstat_swap, LinuxCpuTicks,
 };
+use crate::collectors::osinfo::{collect_os_info, resolve_uid_name};
 use crate::state::{
     BatteryMetrics, CpuMetrics, DevJunkEntry, DiskMetrics, FanInfo, FanMetrics, GpuMetrics,
-    ListeningPort, MemoryPressure, NetInterfaceInfo, NetMetrics, ProcessEntry, ProcessInspectInfo,
-    RamMetrics, SystemSnapshot, ThermalState, VolumeInfo,
+    ListeningPort, MemoryPressure, NetInterfaceInfo, NetMetrics, OsInfo, ProcessEntry,
+    ProcessInspectInfo, RamMetrics, SystemSnapshot, ThermalState, VolumeInfo,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
@@ -46,6 +47,9 @@ pub struct SystemCollector {
     disk: LinuxDiskCollector,
     pub ram: RamCollector,
     net: LinuxNetCollector,
+    os: Option<OsInfo>,
+    cached_battery: Option<BatteryMetrics>,
+    last_battery_poll: Option<Instant>,
 }
 
 impl SystemCollector {
@@ -60,7 +64,22 @@ impl SystemCollector {
             disk: LinuxDiskCollector::new(),
             ram: RamCollector::with_protected(extra_protected),
             net: LinuxNetCollector::new(),
+            os: None,
+            cached_battery: None,
+            last_battery_poll: None,
         }
+    }
+
+    fn poll_battery(&mut self) -> Option<BatteryMetrics> {
+        let stale = self
+            .last_battery_poll
+            .map(|t| t.elapsed() >= Duration::from_secs(5))
+            .unwrap_or(true);
+        if stale {
+            self.cached_battery = sample_linux_battery();
+            self.last_battery_poll = Some(Instant::now());
+        }
+        self.cached_battery.clone()
     }
 
     pub fn sample(&mut self, refresh_processes: bool) -> SystemSnapshot {
@@ -68,9 +87,17 @@ impl SystemCollector {
         let gpu = self.gpu.sample();
         let disk = self.disk.sample();
         let ram = self.ram.sample_ram();
-        let battery = sample_linux_battery();
+        let battery = self.poll_battery();
         let fan = sample_linux_fans();
         let net = self.net.sample();
+
+        let os = self
+            .os
+            .get_or_insert_with(|| {
+                let cpu_sum = format!("{} ({} cores)", cpu.chip_name, cpu.core_count);
+                collect_os_info(cpu_sum, ram.total_bytes, cpu.uptime_secs)
+            })
+            .clone();
 
         let (top_processes, listening_ports) = if refresh_processes {
             self.ram.sample_processes_and_ports()
@@ -79,6 +106,7 @@ impl SystemCollector {
         };
 
         SystemSnapshot {
+            os,
             cpu,
             gpu,
             disk,
@@ -96,7 +124,7 @@ impl SystemCollector {
         snap.gpu = self.gpu.sample();
         snap.disk = self.disk.sample();
         snap.ram = self.ram.sample_ram();
-        snap.battery = sample_linux_battery();
+        snap.battery = self.poll_battery();
         snap.fan = sample_linux_fans();
         snap.net = self.net.sample();
 
@@ -693,6 +721,7 @@ pub struct RamCollector {
     prev_proc_cpu: HashMap<i32, u64>,
     prev_proc_io: HashMap<i32, (u64, u64)>,
     baseline_proc_mem: HashMap<i32, u64>,
+    uid_cache: HashMap<u32, String>,
     prev_proc_time: Instant,
     pub frozen_pids: HashSet<i32>,
 }
@@ -723,9 +752,22 @@ impl RamCollector {
             prev_proc_cpu: HashMap::new(),
             prev_proc_io: HashMap::new(),
             baseline_proc_mem: HashMap::new(),
+            uid_cache: HashMap::new(),
             prev_proc_time: Instant::now(),
             frozen_pids: HashSet::new(),
         }
+    }
+
+    /// Release per-process delta maps back to the allocator when modals close.
+    pub fn release_scan_buffers(&mut self) {
+        self.prev_proc_cpu.clear();
+        self.prev_proc_cpu.shrink_to_fit();
+        self.prev_proc_io.clear();
+        self.prev_proc_io.shrink_to_fit();
+        self.baseline_proc_mem.clear();
+        self.baseline_proc_mem.shrink_to_fit();
+        self.uid_cache.clear();
+        self.uid_cache.shrink_to_fit();
     }
 
     pub fn sample_ram(&mut self) -> RamMetrics {
@@ -733,20 +775,25 @@ impl RamCollector {
             .map(|s| parse_meminfo(&s))
             .unwrap_or_default();
         let used_bytes = m.mem_total.saturating_sub(m.mem_available);
-        let wired_bytes = m
-            .slab
-            .saturating_sub(m.s_reclaimable)
+        let compressed_bytes = m.zswap.min(used_bytes);
+        let non_comp = used_bytes.saturating_sub(compressed_bytes);
+        let s_unreclaim = if m.s_unreclaim > 0 {
+            m.s_unreclaim
+        } else {
+            m.slab.saturating_sub(m.s_reclaimable)
+        };
+        let kernel_min = s_unreclaim
             .saturating_add(m.kernel_stack)
             .saturating_add(m.page_tables)
             .saturating_add(m.mlocked);
-        let compressed_bytes = m.zswap;
-        let app_bytes = if m.anon_pages > 0 {
-            m.anon_pages.min(used_bytes)
+        let raw_app = m.anon_pages.saturating_add(m.shmem);
+        // Ensure App + Wire + Comp == Used so the segmented RAM bar always matches U:X GB 1:1
+        let app_bytes = if raw_app > 0 {
+            raw_app.min(non_comp)
         } else {
-            used_bytes
-                .saturating_sub(wired_bytes)
-                .saturating_sub(compressed_bytes)
+            non_comp.saturating_sub(kernel_min)
         };
+        let wired_bytes = non_comp.saturating_sub(app_bytes);
         let swap_used_bytes = m.swap_total.saturating_sub(m.swap_free);
 
         let cur_vm = fs::read_to_string("/proc/vmstat")
@@ -833,10 +880,7 @@ impl RamCollector {
                 continue;
             };
             let st = parse_proc_status(&status_raw);
-            // Filter to current user (if root on server, show all user-space processes with RSS > 0)
-            if self.uid != 0 && st.uid != self.uid {
-                continue;
-            }
+            let is_other_user = self.uid != 0 && st.uid != self.uid;
             if st.rss_bytes == 0 {
                 continue;
             }
@@ -886,7 +930,7 @@ impl RamCollector {
             } else {
                 st.name
             };
-            let is_protected = self.is_protected_proc(pid, &name);
+            let is_protected = self.is_protected_proc(pid, &name) || is_other_user;
             let is_ai = matches_any(&name, AI_PATTERNS);
             let is_vm = matches_any(&name, VM_PATTERNS);
             let is_dev = is_ai || is_vm || matches_any(&name, DEV_PATTERNS);
@@ -927,9 +971,11 @@ impl RamCollector {
             }
             proc_ports.sort_unstable();
 
+            let user = resolve_uid_name(st.uid, &mut self.uid_cache);
             entries.push(ProcessEntry {
                 pid,
                 ppid: st.ppid,
+                user,
                 name,
                 app_group,
                 phys_footprint: st.rss_bytes,
@@ -953,7 +999,6 @@ impl RamCollector {
         self.prev_proc_time = Instant::now();
 
         entries.sort_by(|a, b| b.phys_footprint.cmp(&a.phys_footprint));
-        entries.truncate(150);
         ports.sort_by(|a, b| a.port.cmp(&b.port).then_with(|| a.pid.cmp(&b.pid)));
         (entries, ports)
     }

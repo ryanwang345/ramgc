@@ -94,17 +94,12 @@ pub fn render_dashboard(
     } else {
         1
     };
-    let top_h = if is_narrow && area.height >= 28 && !force_compact {
-        2
-    } else {
-        1
-    };
-    let show_health = area.height >= 22 && !force_compact;
+    let show_health = area.height >= 20 && !force_compact;
 
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(top_h),
+            Constraint::Length(1),
             Constraint::Length(if show_health { 1 } else { 0 }),
             Constraint::Min(8),
             Constraint::Length(footer_h),
@@ -184,6 +179,54 @@ pub fn render_dashboard(
     render_footer(f, footer, theme, lang, paused, toast, hits);
 }
 
+fn short_kernel_label(kernel: &str) -> String {
+    let mut parts = kernel.split_whitespace();
+    let sys = parts.next().unwrap_or(kernel);
+    if let Some(rel) = parts.next() {
+        // Strip verbose Linux build/git suffixes (e.g. "7.2.12-orbstack-00394-gbecdd61" -> "7.2.12")
+        let clean_rel = rel.split('-').next().unwrap_or(rel);
+        format!("{} {}", sys, clean_rel)
+    } else {
+        sys.to_string()
+    }
+}
+
+fn gpu_fallback_badge(snap: &SystemSnapshot, lang: Lang) -> String {
+    if snap.gpu.chip_name.contains("Headless") {
+        if lang.is_zh() {
+            "无独显".to_string()
+        } else {
+            "No GPU".to_string()
+        }
+    } else if snap.gpu.chip_name.contains("Apple") {
+        "Apple GPU".to_string()
+    } else {
+        "GPU".to_string()
+    }
+}
+
+fn battery_meta_str(snap: &SystemSnapshot) -> String {
+    let Some(bat) = &snap.battery else {
+        return String::new();
+    };
+    let rem = bat
+        .time_remaining_mins
+        .filter(|_| !bat.fully_charged)
+        .map(format_minutes)
+        .unwrap_or_default();
+    let hlth = match (bat.health_pct, bat.cycle_count) {
+        (Some(h), Some(c)) => format!("{:.0}%({}c)", h, c),
+        (Some(h), None) => format!("{:.0}%", h),
+        _ => String::new(),
+    };
+    match (rem.is_empty(), hlth.is_empty()) {
+        (false, false) => format!("{} · {}", rem, hlth),
+        (false, true) => rem,
+        (true, false) => hlth,
+        (true, true) => String::new(),
+    }
+}
+
 fn render_health_banner(
     f: &mut Frame,
     area: Rect,
@@ -202,7 +245,7 @@ fn render_health_banner(
         HealthLevel::Warn => ("▲", theme.amber),
         HealthLevel::Hot => ("!", theme.red),
     };
-    let line = Line::from(vec![
+    let mut left_spans = vec![
         Span::styled(
             format!(" {} ", icon),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -221,9 +264,60 @@ fn render_health_banner(
                     Modifier::BOLD
                 }),
         ),
-    ]);
-    f.render_widget(Paragraph::new(line), area);
-    hits.push(area, action);
+    ];
+    if narrow && level == HealthLevel::Good {
+        let up = format_uptime(snap.cpu.uptime_secs);
+        let up_text = if lang.is_zh() {
+            format!(" · {}", up)
+        } else {
+            format!(" · Up {}", up)
+        };
+        left_spans.push(Span::styled(up_text, Style::default().fg(theme.text_muted)));
+    }
+    let left_line = Line::from(left_spans);
+
+    let (right_text, right_style, right_action) = if narrow {
+        (
+            format!("{} ", snap.os.hostname),
+            Style::default().fg(theme.teal),
+            UiAction::OpenSystem,
+        )
+    } else {
+        let bat_meta = battery_meta_str(snap);
+        if !bat_meta.is_empty() {
+            (
+                format!("{} ", bat_meta),
+                Style::default().fg(theme.text_muted),
+                UiAction::OpenCpu,
+            )
+        } else if area.width < 84 {
+            (
+                format!("{} ", snap.os.hostname),
+                Style::default().fg(theme.teal),
+                UiAction::OpenSystem,
+            )
+        } else {
+            (String::new(), Style::default().fg(theme.text_muted), action)
+        }
+    };
+
+    if right_text.is_empty() {
+        f.render_widget(Paragraph::new(left_line), area);
+        hits.push(area, action);
+    } else {
+        let right_len = display_width(&right_text).min(area.width / 2);
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(1), Constraint::Length(right_len)])
+            .split(area);
+        f.render_widget(Paragraph::new(left_line), cols[0]);
+        f.render_widget(
+            Paragraph::new(Span::styled(right_text, right_style)).alignment(Alignment::Right),
+            cols[1],
+        );
+        hits.push(cols[0], action);
+        hits.push(cols[1], right_action);
+    }
 }
 
 fn render_top_bar(
@@ -235,287 +329,238 @@ fn render_top_bar(
     active_alert: Option<&str>,
     hits: &mut HitMap,
 ) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let w = area.width;
-    if area.height >= 2 && w < 68 {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1)])
-            .split(area);
+    let os = &snap.os;
+    let short_arch = os
+        .arch
+        .split_whitespace()
+        .next()
+        .unwrap_or(os.arch.as_str());
+    let short_kernel = short_kernel_label(&os.kernel_version);
+    let uptime = format_uptime(snap.cpu.uptime_secs);
 
-        // Row 0: Brand + Uptime (left) | Alert or Battery %/W or AC Power (right)
-        let l0 = if lang.is_zh() {
-            format!(" ramgc · 已开机 {}", format_uptime(snap.cpu.uptime_secs))
-        } else {
-            format!(" ramgc · Up {}", format_uptime(snap.cpu.uptime_secs))
-        };
-        let (r0, r0_style, r0_act) = if let Some(alert) = active_alert {
+    // Build right-aligned metadata: Alert OR [Host ·] Uptime · Power
+    let (right_line, right_w, right_action): (Line<'static>, u16, UiAction) =
+        if let Some(alert) = active_alert {
             let act = if alert.contains("RAM") {
                 UiAction::OpenRam
             } else {
                 UiAction::OpenCpu
             };
+            let max_alert = w.saturating_sub(14);
+            let txt = format!("! {} ", truncate_to_width(alert, max_alert));
+            let rw = display_width(&txt);
             (
-                format!("! {} ", truncate_to_width(alert, w.saturating_sub(14))),
-                Style::default().fg(theme.red).add_modifier(Modifier::BOLD),
+                Line::from(Span::styled(
+                    txt,
+                    Style::default().fg(theme.red).add_modifier(Modifier::BOLD),
+                )),
+                rw,
                 act,
             )
-        } else if let Some(bat) = &snap.battery {
-            let color = if bat.charge_pct <= 15.0 && !bat.is_charging {
-                theme.red
-            } else if bat.is_charging {
-                theme.green
-            } else {
-                theme.teal
-            };
-            let icon = if bat.is_charging {
-                "⚡"
-            } else if bat.external_connected {
-                "🔌"
-            } else {
-                "🔋"
-            };
-            let watts = bat
-                .power_watts
-                .map(|pw| format!(" {:.1}W", pw))
-                .unwrap_or_default();
-            (
-                format!("{} {:.0}%{} ", icon, bat.charge_pct, watts),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-                UiAction::OpenCpu,
-            )
-        } else {
-            (
-                if lang.is_zh() {
-                    "交流电源 ".to_string()
+        } else if w < 68 {
+            if let Some(bat) = &snap.battery {
+                let color = if bat.charge_pct <= 15.0 && !bat.is_charging {
+                    theme.red
+                } else if bat.is_charging {
+                    theme.green
                 } else {
-                    "AC Power ".to_string()
-                },
-                Style::default().fg(theme.text_muted),
-                UiAction::OpenNet,
-            )
-        };
-        render_split_line(
-            f,
-            rows[0],
-            &l0,
-            Style::default().fg(theme.text_muted),
-            &r0,
-            r0_style,
-        );
-
-        // Row 1: Full 1/5/15m Load Avg (left) | Battery Remaining + Health(Cycles) (right)
-        let l1 = if lang.is_zh() {
-            format!(
-                " 负载 {:.2} {:.2} {:.2}",
-                snap.cpu.load_avg[0], snap.cpu.load_avg[1], snap.cpu.load_avg[2]
-            )
-        } else {
-            format!(
-                " Load {:.2} {:.2} {:.2}",
-                snap.cpu.load_avg[0], snap.cpu.load_avg[1], snap.cpu.load_avg[2]
-            )
-        };
-        let r1 = if let Some(bat) = &snap.battery {
-            let rem = bat
-                .time_remaining_mins
-                .filter(|_| !bat.fully_charged)
-                .map(format_minutes)
-                .unwrap_or_default();
-            let hlth = match (bat.health_pct, bat.cycle_count) {
-                (Some(h), Some(c)) => format!("{:.0}%({}c)", h, c),
-                (Some(h), None) => format!("{:.0}%", h),
-                _ => String::new(),
-            };
-            match (rem.is_empty(), hlth.is_empty()) {
-                (false, false) => format!("{} · {} ", rem, hlth),
-                (false, true) => format!("{} ", rem),
-                (true, false) => format!("{} ", hlth),
-                (true, true) => String::new(),
+                    theme.teal
+                };
+                let icon = if bat.is_charging {
+                    "⚡"
+                } else if bat.external_connected {
+                    "🔌"
+                } else {
+                    "🔋"
+                };
+                let watts = bat
+                    .power_watts
+                    .map(|pw| format!(" {:.1}W", pw))
+                    .unwrap_or_default();
+                let txt = format!("{}{:.0}%{} ", icon, bat.charge_pct, watts);
+                let rw = display_width(&txt);
+                (
+                    Line::from(Span::styled(
+                        txt,
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    )),
+                    rw,
+                    UiAction::OpenCpu,
+                )
+            } else {
+                let txt = if lang.is_zh() {
+                    "插电 ".to_string()
+                } else {
+                    "AC ".to_string()
+                };
+                let rw = display_width(&txt);
+                (
+                    Line::from(Span::styled(txt, Style::default().fg(theme.text_muted))),
+                    rw,
+                    UiAction::OpenSystem,
+                )
             }
         } else {
-            String::new()
-        };
-        render_split_line(
-            f,
-            rows[1],
-            &l1,
-            Style::default().fg(theme.text_muted),
-            &r1,
-            Style::default().fg(theme.text_muted),
-        );
-        hits.push(rows[0], r0_act);
-        hits.push(rows[1], UiAction::OpenCpu);
-        return;
-    }
+            let show_host = w >= 84 || snap.battery.is_none();
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut rw: u16 = 0;
 
-    let left_str = if w < 38 {
-        if lang.is_zh() {
-            " ramgc 管家".to_string()
-        } else {
-            " ramgc".to_string()
-        }
-    } else if w < 56 {
-        if lang.is_zh() {
-            format!(
-                " ramgc · {} · 负载 {:.1}",
-                format_uptime(snap.cpu.uptime_secs),
-                snap.cpu.load_avg[0]
-            )
-        } else {
-            format!(
-                " ramgc · Up {} · L {:.1}",
-                format_uptime(snap.cpu.uptime_secs),
-                snap.cpu.load_avg[0]
-            )
-        }
-    } else if w < 78 {
-        if lang.is_zh() {
-            format!(
-                " ramgc 管家 │ 已开机 {} │ 负载 {:.1}",
-                format_uptime(snap.cpu.uptime_secs),
-                snap.cpu.load_avg[0]
-            )
-        } else {
-            format!(
-                " ramgc │ Up {} │ L {:.1}",
-                format_uptime(snap.cpu.uptime_secs),
-                snap.cpu.load_avg[0]
-            )
-        }
-    } else if lang.is_zh() {
-        format!(
-            " ramgc 电脑管家  │  已开机 {}  │  系统负载 {:.2} {:.2} {:.2}",
-            format_uptime(snap.cpu.uptime_secs),
-            snap.cpu.load_avg[0],
-            snap.cpu.load_avg[1],
-            snap.cpu.load_avg[2]
-        )
-    } else {
-        format!(
-            " ramgc  │  Up {}  │  Load {:.2} {:.2} {:.2}",
-            format_uptime(snap.cpu.uptime_secs),
-            snap.cpu.load_avg[0],
-            snap.cpu.load_avg[1],
-            snap.cpu.load_avg[2]
-        )
-    };
+            if show_host {
+                let h = os.hostname.clone();
+                rw += display_width(&h);
+                spans.push(Span::styled(h, Style::default().fg(theme.teal)));
+                spans.push(Span::styled(" | ", Style::default().fg(theme.text_muted)));
+                rw += 3;
+            }
 
-    let (right_str, right_style, right_action) = if let Some(alert) = active_alert {
-        let act = if alert.contains("RAM") {
-            UiAction::OpenRam
-        } else {
-            UiAction::OpenCpu
+            let up_str = if lang.is_zh() {
+                if w >= 96 {
+                    format!("已开机 {}", uptime)
+                } else {
+                    uptime
+                }
+            } else {
+                format!("Up {}", uptime)
+            };
+            rw += display_width(&up_str);
+            spans.push(Span::styled(up_str, Style::default().fg(theme.text_muted)));
+
+            spans.push(Span::styled(" | ", Style::default().fg(theme.text_muted)));
+            rw += 3;
+
+            let act = if let Some(bat) = &snap.battery {
+                let color = if bat.charge_pct <= 15.0 && !bat.is_charging {
+                    theme.red
+                } else if bat.is_charging {
+                    theme.green
+                } else {
+                    theme.teal
+                };
+                let icon = if bat.is_charging {
+                    "⚡"
+                } else if bat.external_connected {
+                    "🔌"
+                } else {
+                    "🔋"
+                };
+                let watts = bat
+                    .power_watts
+                    .map(|pw| format!(" {:.1}W", pw))
+                    .unwrap_or_default();
+                let pwr = format!("{} {:.0}%{} ", icon, bat.charge_pct, watts);
+                rw += display_width(&pwr);
+                spans.push(Span::styled(
+                    pwr,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ));
+                UiAction::OpenCpu
+            } else {
+                let pwr = if w >= 96 {
+                    if lang.is_zh() {
+                        "交流电源 ".to_string()
+                    } else {
+                        "AC Power ".to_string()
+                    }
+                } else if lang.is_zh() {
+                    "插电 ".to_string()
+                } else {
+                    "AC ".to_string()
+                };
+                rw += display_width(&pwr);
+                spans.push(Span::styled(pwr, Style::default().fg(theme.text_muted)));
+                UiAction::OpenSystem
+            };
+
+            (Line::from(spans), rw, act)
         };
-        let max_alert = w.saturating_sub(12) as usize;
-        let short_alert = if alert.chars().count() > max_alert && max_alert > 4 {
-            truncate_to_width(alert, max_alert as u16)
-        } else {
-            alert.to_string()
-        };
-        (
-            format!("! {} ", short_alert),
+
+    let right_len = right_w.saturating_add(1).min(w.saturating_sub(8));
+    let avail_left = w.saturating_sub(right_len + 1);
+
+    let left_line = if w < 36 {
+        Line::from(Span::styled(
+            " ramgc",
             Style::default()
-                .fg(theme.red)
+                .fg(theme.blue)
                 .add_modifier(Modifier::BOLD),
-            act,
-        )
-    } else if let Some(bat) = &snap.battery {
-        let color = if bat.charge_pct <= 15.0 && !bat.is_charging {
-            theme.red
-        } else if bat.is_charging {
-            theme.green
+        ))
+    } else if w < 68 {
+        let arch_suffix = format!(" | {}", short_arch);
+        let fixed_w = display_width(" ramgc | ") + display_width(&arch_suffix);
+        if avail_left > fixed_w + 4 {
+            let os_max = avail_left.saturating_sub(fixed_w);
+            Line::from(vec![
+                Span::styled(
+                    " ramgc",
+                    Style::default()
+                        .fg(theme.blue)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" | ", Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    truncate_to_width(&os.os_name, os_max),
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(arch_suffix, Style::default().fg(theme.text_muted)),
+            ])
         } else {
-            theme.teal
-        };
-        if w < 56 {
-            let icon = if bat.is_charging {
-                "⚡"
-            } else if bat.external_connected {
-                "AC"
-            } else {
-                "BAT"
-            };
-            let watts = bat
-                .power_watts
-                .map(|pw| format!(" {:.0}W", pw))
-                .unwrap_or_default();
-            (
-                format!("{}{:.0}%{} ", icon, bat.charge_pct, watts),
-                Style::default().fg(color),
-                UiAction::OpenCpu,
-            )
-        } else if w < 78 {
-            let icon = if bat.is_charging {
-                "⚡"
-            } else if bat.external_connected {
-                "🔌"
-            } else {
-                "🔋"
-            };
-            let watts = bat
-                .power_watts
-                .map(|pw| format!(" · {:.1}W", pw))
-                .unwrap_or_default();
-            (
-                format!("{} {:.0}%{} ", icon, bat.charge_pct, watts),
-                Style::default().fg(color),
-                UiAction::OpenCpu,
-            )
-        } else {
-            let icon = if bat.is_charging {
-                "⚡"
-            } else if bat.external_connected {
-                "🔌"
-            } else {
-                "🔋"
-            };
-            let watts = bat
-                .power_watts
-                .map(|pw| format!(" · {:.1}W", pw))
-                .unwrap_or_default();
-            let rem = bat
-                .time_remaining_mins
-                .filter(|_| !bat.fully_charged)
-                .map(|m| format!(" · {}", format_minutes(m)))
-                .unwrap_or_default();
-            let health = match (bat.health_pct, bat.cycle_count) {
-                (Some(h), Some(c)) => format!(" · {:.0}%({}c)", h, c),
-                (Some(h), None) => format!(" · {:.0}%", h),
-                _ => String::new(),
-            };
-            (
-                format!("{} {:.0}%{}{}{} ", icon, bat.charge_pct, watts, rem, health),
-                Style::default().fg(color),
-                UiAction::OpenCpu,
-            )
+            let os_max = avail_left.saturating_sub(display_width(" ramgc | "));
+            Line::from(vec![
+                Span::styled(
+                    " ramgc",
+                    Style::default()
+                        .fg(theme.blue)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" | ", Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    truncate_to_width(&os.os_name, os_max),
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ])
         }
     } else {
-        (
-            if w < 56 {
-                "AC ".to_string()
-            } else {
-                "AC Power ".to_string()
-            },
-            Style::default().fg(theme.text_muted),
-            UiAction::OpenNet,
-        )
+        let suffix = if w >= 78 {
+            format!(" | {} | {}", short_kernel, short_arch)
+        } else {
+            format!(" | {}", short_arch)
+        };
+        let fixed_w = display_width(" ramgc | ") + display_width(&suffix);
+        let os_max = avail_left.saturating_sub(fixed_w).max(6);
+        Line::from(vec![
+            Span::styled(
+                " ramgc",
+                Style::default()
+                    .fg(theme.blue)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" | ", Style::default().fg(theme.text_muted)),
+            Span::styled(
+                truncate_to_width(&os.os_name, os_max),
+                Style::default()
+                    .fg(theme.text_primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(suffix, Style::default().fg(theme.text_muted)),
+        ])
     };
 
-    let right_len = display_width(&right_str).min(area.width.saturating_sub(1));
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(1), Constraint::Length(right_len)])
         .split(area);
 
-    f.render_widget(
-        Paragraph::new(Span::styled(left_str, Style::default().fg(theme.text_muted))),
-        cols[0],
-    );
-    f.render_widget(
-        Paragraph::new(Span::styled(right_str, right_style)).alignment(Alignment::Right),
-        cols[1],
-    );
-    hits.push(cols[0], UiAction::OpenCpu);
+    f.render_widget(Paragraph::new(left_line), cols[0]);
+    f.render_widget(Paragraph::new(right_line).alignment(Alignment::Right), cols[1]);
+    hits.push(cols[0], UiAction::OpenSystem);
     hits.push(cols[1], right_action);
 }
 
@@ -539,7 +584,7 @@ fn render_mobile_dashboard(
         let ram_h: u16 = 5;
         let disk_h: u16 = if h >= 32 { 5 } else { 4 };
         let net_h: u16 = if h >= 30 { 5 } else { 4 };
-        let fan_h: u16 = if h >= 34 { 5 } else { 3 };
+        let fan_h: u16 = if h >= 33 { 5 } else { 3 };
         let fixed_h = ram_h + disk_h + net_h + fan_h;
         let rem = h.saturating_sub(fixed_h);
         let cpu_h = (rem / 2).max(4);
@@ -937,7 +982,7 @@ fn render_mobile_gpu_card(
                 }
             }
             (None, Some(t)) => format!("{:.0}°C", t),
-            (None, None) => "Apple GPU".to_string(),
+            (None, None) => gpu_fallback_badge(snap, lang),
         };
         render_split_line(
             f,
@@ -1663,18 +1708,25 @@ fn render_mobile_fan_card(
                     };
                     let line = Line::from(vec![
                         Span::styled(
-                            if lang.is_zh() { "整机功耗 " } else { "Power " },
-                            Style::default().fg(theme.text_muted),
-                        ),
-                        Span::styled(
-                            format!("{:.1} W", w),
+                            format!("{:.1}W", w),
                             Style::default()
                                 .fg(theme.amber)
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(format!(" ({})", state), Style::default().fg(theme.text_muted)),
                     ]);
-                    f.render_widget(Paragraph::new(line), rows[2]);
+                    let bat_meta = battery_meta_str(snap);
+                    if bat_meta.is_empty() {
+                        f.render_widget(Paragraph::new(line), rows[2]);
+                    } else {
+                        render_split_line_widget(
+                            f,
+                            rows[2],
+                            line,
+                            &bat_meta,
+                            Style::default().fg(theme.text_muted),
+                        );
+                    }
                 }
             }
         } else {
@@ -2306,7 +2358,7 @@ fn render_gpu_card(
             }
         }
         (None, Some(t)) => format!("{:.0}°C", t),
-        (None, None) => "Apple GPU".to_string(),
+        (None, None) => gpu_fallback_badge(snap, lang),
     };
     render_split_line(
         f,
@@ -2901,7 +2953,7 @@ fn mobile_footer_buttons(theme: &Theme, paused: bool, lang: Lang) -> [ActionButt
             ActionButton { key: "[f]", label: "内存", key_color: theme.blue, action: UiAction::OpenRam },
             ActionButton { key: "[d]", label: "硬盘", key_color: theme.blue, action: UiAction::OpenDisk },
             ActionButton { key: "[n]", label: "网络", key_color: theme.blue, action: UiAction::OpenNet },
-            ActionButton { key: "[e]", label: "导出", key_color: theme.green, action: UiAction::ExportSnapshot },
+            ActionButton { key: "[o]", label: "系统", key_color: theme.teal, action: UiAction::OpenSystem },
             ActionButton { key: "[l]", label: "EN", key_color: theme.green, action: UiAction::ToggleLang },
             ActionButton { key: "[t]", label: "主题", key_color: theme.teal, action: UiAction::CycleTheme },
             ActionButton { key: "[m]", label: "极简", key_color: theme.blue, action: UiAction::ToggleCompact },
@@ -2917,7 +2969,7 @@ fn mobile_footer_buttons(theme: &Theme, paused: bool, lang: Lang) -> [ActionButt
             ActionButton { key: "[f]", label: "RAM", key_color: theme.blue, action: UiAction::OpenRam },
             ActionButton { key: "[d]", label: "Disk", key_color: theme.blue, action: UiAction::OpenDisk },
             ActionButton { key: "[n]", label: "Net", key_color: theme.blue, action: UiAction::OpenNet },
-            ActionButton { key: "[e]", label: "Snap", key_color: theme.green, action: UiAction::ExportSnapshot },
+            ActionButton { key: "[o]", label: "OS", key_color: theme.teal, action: UiAction::OpenSystem },
             ActionButton { key: "[l]", label: "中文", key_color: theme.green, action: UiAction::ToggleLang },
             ActionButton { key: "[t]", label: "Theme", key_color: theme.teal, action: UiAction::CycleTheme },
             ActionButton { key: "[m]", label: "Mini", key_color: theme.blue, action: UiAction::ToggleCompact },
@@ -2968,7 +3020,7 @@ fn render_footer(
             ActionButton { key: "[f]", label: "清理内存", key_color: theme.blue, action: UiAction::OpenRam },
             ActionButton { key: "[d]", label: "硬盘", key_color: theme.blue, action: UiAction::OpenDisk },
             ActionButton { key: "[n]", label: "网络", key_color: theme.blue, action: UiAction::OpenNet },
-            ActionButton { key: "[e]", label: "导出", key_color: theme.green, action: UiAction::ExportSnapshot },
+            ActionButton { key: "[o]", label: "系统", key_color: theme.teal, action: UiAction::OpenSystem },
             ActionButton { key: "[l]", label: "EN", key_color: theme.green, action: UiAction::ToggleLang },
             ActionButton { key: "[t]", label: "主题", key_color: theme.teal, action: UiAction::CycleTheme },
             ActionButton { key: "[m]", label: "极简", key_color: theme.blue, action: UiAction::ToggleCompact },
@@ -2985,7 +3037,7 @@ fn render_footer(
             ActionButton { key: "[f]", label: "FreeUp", key_color: theme.blue, action: UiAction::OpenRam },
             ActionButton { key: "[d]", label: "Disk", key_color: theme.blue, action: UiAction::OpenDisk },
             ActionButton { key: "[n]", label: "Net", key_color: theme.blue, action: UiAction::OpenNet },
-            ActionButton { key: "[e]", label: "Export", key_color: theme.green, action: UiAction::ExportSnapshot },
+            ActionButton { key: "[o]", label: "OS", key_color: theme.teal, action: UiAction::OpenSystem },
             ActionButton { key: "[l]", label: "中文", key_color: theme.green, action: UiAction::ToggleLang },
             ActionButton { key: "[t]", label: theme.kind.name(), key_color: theme.teal, action: UiAction::CycleTheme },
             ActionButton { key: "[m]", label: "Mini", key_color: theme.blue, action: UiAction::ToggleCompact },

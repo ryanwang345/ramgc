@@ -63,9 +63,10 @@ pub fn parse_proc_stat(raw: &str) -> (LinuxCpuTicks, Vec<LinuxCpuTicks>) {
     (agg, cores)
 }
 
-/// Parse CPU model name from `/proc/cpuinfo` (handles both x86_64 and ARM64 servers).
+/// Parse CPU model name from `/proc/cpuinfo` (handles both x86_64 and ARM64 servers/VMs).
 pub fn parse_cpu_model(raw: &str) -> Option<String> {
     let mut fallback: Option<String> = None;
+    let mut arm_implementer: Option<String> = None;
     for line in raw.lines() {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
@@ -76,16 +77,33 @@ pub fn parse_cpu_model(raw: &str) -> Option<String> {
             if key.eq_ignore_ascii_case("model name") {
                 return Some(val.to_string());
             }
+            // Never treat numeric core indices (`processor : 0`) as a CPU model name.
+            let is_numeric = val.chars().all(|c| c.is_ascii_digit());
             if fallback.is_none()
+                && !is_numeric
                 && (key.eq_ignore_ascii_case("Hardware")
                     || key.eq_ignore_ascii_case("Model")
-                    || key.eq_ignore_ascii_case("Processor"))
+                    || key == "Processor")
             {
                 fallback = Some(val.to_string());
             }
+            if arm_implementer.is_none() && key.eq_ignore_ascii_case("CPU implementer") {
+                arm_implementer = Some(val.to_ascii_lowercase());
+            }
         }
     }
-    fallback
+    if fallback.is_some() {
+        return fallback;
+    }
+    match arm_implementer.as_deref() {
+        Some("0x61") => Some("Apple Silicon (ARM64)".to_string()),
+        Some("0x41") => Some("ARM Neoverse / Cortex (ARM64)".to_string()),
+        Some("0xc0") => Some("Ampere ARM64".to_string()),
+        Some("0x51") => Some("Qualcomm ARM64".to_string()),
+        Some("0x42") => Some("Broadcom ARM64".to_string()),
+        Some("0x4e") => Some("NVIDIA Grace (ARM64)".to_string()),
+        _ => None,
+    }
 }
 
 /// Parse `/proc/loadavg` -> `[1m, 5m, 15m]`.
@@ -115,8 +133,10 @@ pub struct LinuxMemInfo {
     pub buffers: u64,
     pub cached: u64,
     pub anon_pages: u64,
+    pub shmem: u64,
     pub slab: u64,
     pub s_reclaimable: u64,
+    pub s_unreclaim: u64,
     pub kernel_stack: u64,
     pub page_tables: u64,
     pub mlocked: u64,
@@ -144,8 +164,10 @@ pub fn parse_meminfo(raw: &str) -> LinuxMemInfo {
             "Buffers" => m.buffers = bytes,
             "Cached" => m.cached = bytes,
             "AnonPages" => m.anon_pages = bytes,
+            "Shmem" => m.shmem = bytes,
             "Slab" => m.slab = bytes,
             "SReclaimable" => m.s_reclaimable = bytes,
+            "SUnreclaim" => m.s_unreclaim = bytes,
             "KernelStack" => m.kernel_stack = bytes,
             "PageTables" => m.page_tables = bytes,
             "Mlocked" => m.mlocked = bytes,
@@ -532,6 +554,14 @@ mod tests {
 
         let ci = "processor\t: 0\nmodel name\t: AMD EPYC 9654 96-Core Processor\n";
         assert_eq!(parse_cpu_model(ci).as_deref(), Some("AMD EPYC 9654 96-Core Processor"));
+
+        // ARM64 Linux (e.g. OrbStack on Apple Silicon) has `processor : 0` and no `model name`
+        let arm_ci = "processor\t: 0\nBogoMIPS\t: 48.00\nCPU implementer\t: 0x61\nCPU architecture: 8\n";
+        assert_eq!(parse_cpu_model(arm_ci).as_deref(), Some("Apple Silicon (ARM64)"));
+
+        // Generic ARM64 without implementer must return None, never "0"
+        let bare_ci = "processor\t: 0\nBogoMIPS\t: 48.00\n";
+        assert_eq!(parse_cpu_model(bare_ci), None);
     }
 
     #[test]

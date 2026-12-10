@@ -1825,11 +1825,11 @@ pub fn render_ram_modal(
     let compact_banner = banner_rect.height < 3;
     if ctx.filtering || !ctx.filter.is_empty() {
         let prompt = if zh {
-            if narrow { "搜索: " } else { "搜索软件名 / PID / 端口: " }
+            if narrow { "搜索: " } else { "搜索软件 / 用户 / PID / 端口: " }
         } else if narrow {
             "Filter: "
         } else {
-            "Filter (/ name, app, pid, or port): "
+            "Filter (/ name, user, pid, or port): "
         };
         let line = Line::from(vec![
             Span::styled(prompt, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
@@ -1883,6 +1883,14 @@ pub fn render_ram_modal(
             f.render_widget(Paragraph::new(line), res_inner);
         }
     } else {
+        let mut root_bytes: u64 = 0;
+        let mut root_procs: usize = 0;
+        for p in &snap.top_processes {
+            if p.user == "root" {
+                root_bytes = root_bytes.saturating_add(p.phys_footprint);
+                root_procs += 1;
+            }
+        }
         let info_line = if !ctx.checked_pids.is_empty() {
             if zh {
                 if narrow {
@@ -1934,9 +1942,30 @@ pub fn render_ram_modal(
             }
         } else if zh {
             if narrow {
+                if root_procs > 0 {
+                    Line::from(vec![
+                        Span::styled(
+                            format!("root {}({}程) ", format_gib_short(root_bytes), root_procs),
+                            Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("· [Spc]选 [k]关 [↵]详", Style::default().fg(theme.text_muted)),
+                    ])
+                } else {
+                    Line::from(vec![
+                        Span::styled("提示 ", Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
+                        Span::styled("[Spc]勾选 [k]关闭 [↵]详情", Style::default().fg(theme.text_muted)),
+                    ])
+                }
+            } else if root_procs > 0 {
                 Line::from(vec![
-                    Span::styled("提示 ", Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
-                    Span::styled("[Spc]勾选 [k]关闭 [↵]详情", Style::default().fg(theme.text_muted)),
+                    Span::styled(
+                        format!("root 占用 {}（{}个进程） ", format_gib(root_bytes), root_procs),
+                        Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "· 按[/]搜root · [Space]勾选 [k]安全关闭 [z]休眠 · 带[系统]受保护",
+                        Style::default().fg(theme.text_muted),
+                    ),
                 ])
             } else {
                 Line::from(vec![
@@ -1948,12 +1977,33 @@ pub fn render_ram_modal(
                 ])
             }
         } else if narrow {
+            if root_procs > 0 {
+                Line::from(vec![
+                    Span::styled(
+                        format!("root {}({}p) ", format_gib_short(root_bytes), root_procs),
+                        Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("· [Spc]Sel [k]Close", Style::default().fg(theme.text_muted)),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(
+                        if ctx.group_mode { "Group " } else { "Flat " },
+                        Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("· [Spc]Sel [k]Close [↵]Info", Style::default().fg(theme.text_muted)),
+                ])
+            }
+        } else if root_procs > 0 {
             Line::from(vec![
                 Span::styled(
-                    if ctx.group_mode { "Group " } else { "Flat " },
-                    Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+                    format!("root RAM {} ({} procs) ", format_gib(root_bytes), root_procs),
+                    Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("· [Spc]Sel [k]Close [↵]Info", Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    "· [/] filter root · [1-7/Tab] presets · [g] group · [k] Safe Close · [z] Freeze",
+                    Style::default().fg(theme.text_muted),
+                ),
             ])
         } else {
             Line::from(vec![
@@ -2332,6 +2382,16 @@ pub fn render_ram_modal(
     }
 }
 
+fn user_style(user: &str, theme: &Theme) -> Style {
+    if user == "root" || user == "root+" {
+        Style::default().fg(theme.amber)
+    } else if user.starts_with('_') || user.starts_with("systemd") || user == "daemon" {
+        Style::default().fg(theme.text_muted)
+    } else {
+        Style::default().fg(theme.teal)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_ram_flat_table(
     f: &mut Frame,
@@ -2349,12 +2409,12 @@ fn render_ram_flat_table(
     let zh = lang.is_zh();
     if narrow {
         let sub_hdr = match (zh, sort_mode) {
-            (true, SortMode::DiskIo) => "程序 / PID·I/O·端口",
-            (true, SortMode::Growth) => "程序 / PID·ΔRAM·端口",
-            (true, _) => "程序 / PID·CPU·端口",
-            (false, SortMode::DiskIo) => "Process / PID·I/O·Ports",
-            (false, SortMode::Growth) => "Process / PID·ΔRAM·Ports",
-            (false, _) => "Process / PID·CPU·Ports",
+            (true, SortMode::DiskIo) => "程序·用户 / PID·I/O·端口",
+            (true, SortMode::Growth) => "程序·用户 / PID·ΔRAM·端口",
+            (true, _) => "程序·用户 / PID·CPU·端口",
+            (false, SortMode::DiskIo) => "Proc·User / PID·I/O·Ports",
+            (false, SortMode::Growth) => "Proc·User / PID·ΔRAM·Ports",
+            (false, _) => "Proc·User / PID·CPU·Ports",
         };
         let header = Row::new(if zh {
             vec!["选", sub_hdr, "内存/类"]
@@ -2431,10 +2491,11 @@ fn render_ram_flat_table(
                     ));
                 }
                 let name_cell = Cell::from(Text::from(vec![
-                    Line::from(Span::styled(
-                        p.name.as_str(),
-                        Style::default().fg(theme.text_primary),
-                    )),
+                    Line::from(vec![
+                        Span::styled(p.name.as_str(), Style::default().fg(theme.text_primary)),
+                        Span::styled(" · ", Style::default().fg(theme.text_muted)),
+                        Span::styled(truncate_to_width(&p.user, 10), user_style(&p.user, theme)),
+                    ]),
                     Line::from(sub_spans),
                 ]));
                 let right_line2 = if tag_str.is_empty() {
@@ -2483,9 +2544,9 @@ fn render_ram_flat_table(
             (false, _) => "CPU%",
         };
         let header = Row::new(if zh {
-            vec!["选", "PID", "程序名", "内存", metric_hdr, "标签"]
+            vec!["选", "PID", "用户", "程序名", "内存", metric_hdr, "标签"]
         } else {
-            vec!["Sel", "PID", "Process", "RAM", metric_hdr, "Tags"]
+            vec!["Sel", "PID", "User", "Process", "RAM", metric_hdr, "Tags"]
         })
         .style(
             Style::default()
@@ -2542,6 +2603,7 @@ fn render_ram_flat_table(
                 Row::new(vec![
                     sel_cell,
                     Cell::from(format!("{:>6}", p.pid)).style(Style::default().fg(theme.text_muted)),
+                    Cell::from(truncate_to_width(&p.user, 9)).style(user_style(&p.user, theme)),
                     Cell::from(p.name.as_str()).style(Style::default().fg(theme.text_primary)),
                     Cell::from(format!("{:>7}", format_gib_short(p.phys_footprint)))
                         .style(Style::default().fg(theme.blue)),
@@ -2556,7 +2618,8 @@ fn render_ram_flat_table(
             [
                 Constraint::Length(4),
                 Constraint::Length(6),
-                Constraint::Min(12),
+                Constraint::Length(9),
+                Constraint::Min(10),
                 Constraint::Length(7),
                 Constraint::Length(7),
                 Constraint::Length(10),
@@ -2580,9 +2643,9 @@ fn render_ram_flat_table(
             (false, _) => "CPU%",
         };
         let header = Row::new(if zh {
-            vec!["选", "PID", "程序名", "联网端口", "内存占用", metric_hdr, "分类标签"]
+            vec!["选", "PID", "用户", "程序名", "联网端口", "内存占用", metric_hdr, "分类标签"]
         } else {
-            vec!["Sel", "PID", "Process", "Ports", "RAM", metric_hdr, "Tags"]
+            vec!["Sel", "PID", "User", "Process", "Ports", "RAM", metric_hdr, "Tags"]
         })
         .style(
             Style::default()
@@ -2648,6 +2711,7 @@ fn render_ram_flat_table(
                 Row::new(vec![
                     sel_cell,
                     Cell::from(format!("{:>6}", p.pid)).style(Style::default().fg(theme.text_muted)),
+                    Cell::from(truncate_to_width(&p.user, 10)).style(user_style(&p.user, theme)),
                     Cell::from(p.name.as_str()).style(Style::default().fg(theme.text_primary)),
                     Cell::from(port_str).style(Style::default().fg(theme.teal)),
                     Cell::from(format!("{:>8}", format_gib(p.phys_footprint)))
@@ -2663,11 +2727,12 @@ fn render_ram_flat_table(
             [
                 Constraint::Length(4),
                 Constraint::Length(7),
-                Constraint::Min(17),
-                Constraint::Length(14),
+                Constraint::Length(10),
+                Constraint::Min(15),
+                Constraint::Length(13),
                 Constraint::Length(9),
                 Constraint::Length(8),
-                Constraint::Length(17),
+                Constraint::Length(15),
             ],
         )
         .header(header)
@@ -2718,12 +2783,12 @@ fn render_ram_group_table(
 
     if narrow {
         let sub_hdr = match (zh, sort_mode) {
-            (true, SortMode::DiskIo) => "软件 / 进程数·I/O·端口",
-            (true, SortMode::Growth) => "软件 / 进程数·ΔRAM·端口",
-            (true, _) => "软件 / 进程数·CPU·端口",
-            (false, SortMode::DiskIo) => "App Group / Procs·I/O·Ports",
-            (false, SortMode::Growth) => "App Group / Procs·ΔRAM·Ports",
-            (false, _) => "App Group / Procs·CPU·Ports",
+            (true, SortMode::DiskIo) => "软件·用户 / 进程·I/O·端口",
+            (true, SortMode::Growth) => "软件·用户 / 进程·ΔRAM·端口",
+            (true, _) => "软件·用户 / 进程·CPU·端口",
+            (false, SortMode::DiskIo) => "App·User / Procs·I/O·Ports",
+            (false, SortMode::Growth) => "App·User / Procs·ΔRAM·Ports",
+            (false, _) => "App·User / Procs·CPU·Ports",
         };
         let header = Row::new(if zh {
             vec!["选", sub_hdr, "内存/类"]
@@ -2796,10 +2861,11 @@ fn render_ram_group_table(
                     ));
                 }
                 let name_cell = Cell::from(Text::from(vec![
-                    Line::from(Span::styled(
-                        g.name.as_str(),
-                        Style::default().fg(theme.text_primary),
-                    )),
+                    Line::from(vec![
+                        Span::styled(g.name.as_str(), Style::default().fg(theme.text_primary)),
+                        Span::styled(" · ", Style::default().fg(theme.text_muted)),
+                        Span::styled(truncate_to_width(&g.user, 10), user_style(&g.user, theme)),
+                    ]),
                     Line::from(sub_spans),
                 ]));
                 let right_line2 = if tag_str.is_empty() {
@@ -2848,9 +2914,9 @@ fn render_ram_group_table(
             (false, _) => "CPU%",
         };
         let header = Row::new(if zh {
-            vec!["选", "数量", "软件名", "内存", metric_hdr, "标签"]
+            vec!["选", "数量", "用户", "软件名", "内存", metric_hdr, "标签"]
         } else {
-            vec!["Sel", "Procs", "App Group", "RAM", metric_hdr, "Tags"]
+            vec!["Sel", "Procs", "User", "App Group", "RAM", metric_hdr, "Tags"]
         })
         .style(
             Style::default()
@@ -2895,6 +2961,7 @@ fn render_ram_group_table(
                     group_sel_cell(g),
                     Cell::from(format!("{:>4}p", g.pids.len()))
                         .style(Style::default().fg(theme.teal)),
+                    Cell::from(truncate_to_width(&g.user, 9)).style(user_style(&g.user, theme)),
                     Cell::from(g.name.as_str()).style(Style::default().fg(theme.text_primary)),
                     Cell::from(format!("{:>7}", format_gib_short(g.total_footprint)))
                         .style(Style::default().fg(theme.blue)),
@@ -2908,7 +2975,8 @@ fn render_ram_group_table(
             [
                 Constraint::Length(4),
                 Constraint::Length(6),
-                Constraint::Min(12),
+                Constraint::Length(9),
+                Constraint::Min(10),
                 Constraint::Length(7),
                 Constraint::Length(7),
                 Constraint::Length(10),
@@ -2932,9 +3000,9 @@ fn render_ram_group_table(
             (false, _) => "CPU%",
         };
         let header = Row::new(if zh {
-            vec!["选", "进程数", "软件名称", "联网端口", "总内存", metric_hdr, "分类标签"]
+            vec!["选", "进程数", "用户", "软件名称", "联网端口", "总内存", metric_hdr, "分类标签"]
         } else {
-            vec!["Sel", "Procs", "App Group", "Ports", "RAM", metric_hdr, "Tags"]
+            vec!["Sel", "Procs", "User", "App Group", "Ports", "RAM", metric_hdr, "Tags"]
         })
         .style(
             Style::default()
@@ -2989,6 +3057,7 @@ fn render_ram_group_table(
                     group_sel_cell(g),
                     Cell::from(format!("{:>4}p", g.pids.len()))
                         .style(Style::default().fg(theme.teal)),
+                    Cell::from(truncate_to_width(&g.user, 10)).style(user_style(&g.user, theme)),
                     Cell::from(g.name.as_str()).style(Style::default().fg(theme.text_primary)),
                     Cell::from(port_str).style(Style::default().fg(theme.teal)),
                     Cell::from(format!("{:>8}", format_gib(g.total_footprint)))
@@ -3003,11 +3072,12 @@ fn render_ram_group_table(
             [
                 Constraint::Length(4),
                 Constraint::Length(7),
-                Constraint::Min(17),
-                Constraint::Length(14),
+                Constraint::Length(10),
+                Constraint::Min(15),
+                Constraint::Length(13),
                 Constraint::Length(9),
                 Constraint::Length(8),
-                Constraint::Length(17),
+                Constraint::Length(15),
             ],
         )
         .header(header)
@@ -3152,6 +3222,8 @@ fn render_proc_inspector(
                 lines.push(Line::from(vec![
                     Span::styled("PID: ", Style::default().fg(theme.text_muted)),
                     Span::styled(format!("{}", p.pid), Style::default().fg(theme.text_primary)),
+                    Span::styled(if zh { " · 用户: " } else { " · User: " }, Style::default().fg(theme.text_muted)),
+                    Span::styled(&p.user, user_style(&p.user, theme)),
                     Span::styled(if zh { " · 内存: " } else { " · RAM: " }, Style::default().fg(theme.text_muted)),
                     Span::styled(
                         format_gib(p.phys_footprint),
@@ -4640,8 +4712,8 @@ pub fn render_help_modal(
                 Span::styled("清理页按 [s] 切换：内存占用 → CPU% → 磁盘I/O → 内存增长(ΔRAM)", Style::default().fg(theme.text_muted)),
             ]),
             Line::from(vec![
-                Span::styled("  导出/CLI     ", Style::default().fg(theme.text_primary)),
-                Span::styled("主页按 [e] 一键导出 JSON 快照；终端支持 ramgc doctor / record / config", Style::default().fg(theme.text_muted)),
+                Span::styled("  终端命令     ", Style::default().fg(theme.text_primary)),
+                Span::styled("终端支持 ramgc info / doctor / record / config", Style::default().fg(theme.text_muted)),
             ]),
             Line::from(vec![
                 Span::styled("  中英切换     ", Style::default().fg(theme.text_primary)),
@@ -4719,11 +4791,174 @@ pub fn render_help_modal(
                 Span::styled("Active en* ↓/↑ rate, local IPv4, native libproc TCP LISTEN sockets (amber = LAN)", Style::default().fg(theme.text_muted)),
             ]),
             Line::from(vec![
-                Span::styled("  Export & Pro CLI   ", Style::default().fg(theme.text_primary)),
-                Span::styled("[e] exports JSON snapshot; CLI supports `ramgc doctor`, `record`, `config`, `completions`", Style::default().fg(theme.text_muted)),
+                Span::styled("  Pro CLI            ", Style::default().fg(theme.text_primary)),
+                Span::styled("CLI supports `ramgc info`, `doctor`, `record`, `config`, `completions`", Style::default().fg(theme.text_muted)),
             ]),
         ]
     };
+
+    f.render_widget(
+        Paragraph::new(rows)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        chunks[0],
+    );
+    render_button_bar(f, chunks[1], &btns, theme.text_muted, hits);
+}
+
+
+/// OS & System Overview modal (`[o]`): displays full OS, kernel, architecture, host, hardware,
+/// session environment, boot time, and timezone consistently on both desktop and mobile screens.
+pub fn render_system_modal(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    scroll: u16,
+    lang: Lang,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    let zh = lang.is_zh();
+    let popup = modal_rect(86, 84, area);
+    let narrow = popup.width < 64;
+    let title = if zh {
+        if narrow {
+            format!(" 系统信息 · {} ", snap.os.hostname)
+        } else {
+            format!(" 操作系统与硬件基础信息 · {} ", snap.os.hostname)
+        }
+    } else if narrow {
+        format!(" OS Info · {} ", snap.os.hostname)
+    } else {
+        format!(" OS & System Overview · {} ", snap.os.hostname)
+    };
+    let inner = modal_frame(f, popup, title, theme, hits);
+    if inner.width == 0 || inner.height < 5 {
+        return;
+    }
+
+    let btns = if zh {
+        [
+            ActionButton { key: "[c]", label: "CPU", key_color: theme.blue, action: UiAction::OpenCpu },
+            ActionButton { key: "[g]", label: "GPU", key_color: theme.teal, action: UiAction::OpenGpu },
+            ActionButton { key: "[f]", label: "内存", key_color: theme.blue, action: UiAction::OpenRam },
+            ActionButton { key: "[d]", label: "硬盘", key_color: theme.blue, action: UiAction::OpenDisk },
+            ActionButton { key: "[n]", label: "网络", key_color: theme.blue, action: UiAction::OpenNet },
+            ActionButton { key: "[Esc]", label: "返回", key_color: theme.blue, action: UiAction::CloseModal },
+        ]
+    } else {
+        [
+            ActionButton { key: "[c]", label: "CPU", key_color: theme.blue, action: UiAction::OpenCpu },
+            ActionButton { key: "[g]", label: "GPU", key_color: theme.teal, action: UiAction::OpenGpu },
+            ActionButton { key: "[f]", label: "RAM", key_color: theme.blue, action: UiAction::OpenRam },
+            ActionButton { key: "[d]", label: "Disk", key_color: theme.blue, action: UiAction::OpenDisk },
+            ActionButton { key: "[n]", label: "Net", key_color: theme.blue, action: UiAction::OpenNet },
+            ActionButton { key: "[Esc]", label: "Close", key_color: theme.blue, action: UiAction::CloseModal },
+        ]
+    };
+    let bar_h = button_bar_rows(inner.width, &btns).min((inner.height / 2).max(1));
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(bar_h)])
+        .split(inner);
+
+    let os = &snap.os;
+    let kv = |label_zh: &'static str, label_en: &'static str, val: String, val_color: Color| -> Line<'static> {
+        let lbl = if zh { label_zh } else { label_en };
+        Line::from(vec![
+            Span::styled(
+                format!("  {:<10}", lbl),
+                Style::default().fg(theme.text_muted),
+            ),
+            Span::styled(val, Style::default().fg(val_color)),
+        ])
+    };
+
+    let gpu_line = match snap.gpu.core_count {
+        Some(c) => format!("{} ({} Core)", snap.gpu.chip_name, c),
+        None => snap.gpu.chip_name.clone(),
+    };
+    let ram_line = format!(
+        "{} / {} ({})",
+        format_gib(snap.ram.used_bytes),
+        format_gib(snap.ram.total_bytes),
+        snap.ram.pressure.as_str()
+    );
+    let disk_line = format!(
+        "{} ({:.1} / {:.1} GB)",
+        snap.disk.volume_name,
+        snap.disk.used_bytes as f64 / 1_000_000_000.0,
+        snap.disk.total_bytes as f64 / 1_000_000_000.0
+    );
+    let net_line = format!("{} ({})", snap.net.local_ip, snap.net.primary_iface);
+    let boot_line = format!(
+        "{} ({} {})",
+        os.boot_time_str,
+        if zh { "已运行" } else { "Up" },
+        format_uptime(snap.cpu.uptime_secs)
+    );
+
+    let rows = vec![
+        Line::from(Span::styled(
+            if zh { "一、操作系统与内核" } else { "1. Operating System & Kernel" },
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        )),
+        kv("系统版本", "OS", format!("{} ({})", os.os_name, os.os_build), theme.text_primary),
+        kv("内核版本", "Kernel", os.kernel_version.clone(), theme.teal),
+        kv("系统架构", "Arch", os.arch.clone(), theme.text_primary),
+        kv("设备机型", "Model", os.model.clone(), theme.text_primary),
+        kv("主机名称", "Host", os.hostname.clone(), theme.blue),
+        Line::from(""),
+        Line::from(Span::styled(
+            if zh { "二、核心硬件摘要" } else { "2. Hardware Summary" },
+            Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+        )),
+        kv("处理器", "CPU", os.cpu_summary.clone(), theme.text_primary),
+        kv("图形卡", "GPU", gpu_line, theme.text_primary),
+        kv("物理内存", "RAM", ram_line, theme.blue),
+        kv("主磁盘", "Disk", disk_line, theme.text_primary),
+        kv("网络地址", "Network", net_line, theme.teal),
+        Line::from(""),
+        Line::from(Span::styled(
+            if zh { "三、会话环境与时间" } else { "3. Session & Time" },
+            Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
+        )),
+        kv("当前用户", "User", os.username.clone(), theme.text_primary),
+        kv("默认Shell", "Shell", os.shell.clone(), theme.text_muted),
+        kv("终端环境", "Terminal", os.terminal.clone(), theme.text_muted),
+        kv("开机时间", "Booted", boot_line, theme.text_primary),
+        kv("系统时区", "Timezone", os.timezone.clone(), theme.text_muted),
+        Line::from(""),
+        Line::from(Span::styled(
+            if zh { "四、参数说明" } else { "4. OS Parameter Guide" },
+            Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            if zh {
+                "  · 内核 (Kernel)：操作系统最底层核心（macOS 为 XNU/Darwin，Linux 服务器为 Linux 内核）。"
+            } else {
+                "  · Kernel: Core OS layer managing CPU, VM & drivers (Darwin/XNU on macOS, Linux kernel on servers)."
+            },
+            Style::default().fg(theme.text_muted),
+        )),
+        Line::from(Span::styled(
+            if zh {
+                "  · 架构 (Arch)：CPU 指令集架构（Apple Silicon / ARM64 服务器为 arm64/aarch64，传统 PC/云服务器为 x86_64）。"
+            } else {
+                "  · Arch: CPU ISA (arm64/aarch64 on Apple Silicon & ARM servers; x86_64 on Intel/AMD servers)."
+            },
+            Style::default().fg(theme.text_muted),
+        )),
+        Line::from(Span::styled(
+            if zh {
+                "  · 快捷命令：终端直接运行 `ramgc info` 或 `ramgc info --json` 可秒出本页信息。"
+            } else {
+                "  · CLI tip: Run `ramgc info` or `ramgc info --json` for instant OS & host telemetry."
+            },
+            Style::default().fg(theme.text_muted),
+        )),
+    ];
 
     f.render_widget(
         Paragraph::new(rows)

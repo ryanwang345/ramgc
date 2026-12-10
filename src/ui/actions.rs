@@ -96,12 +96,12 @@ pub enum UiAction {
     OpenRam,
     OpenDisk,
     OpenNet,
+    OpenSystem,
     OpenHelp,
     CycleTheme,
     ToggleLang,
     ToggleCompact,
     TogglePause,
-    ExportSnapshot,
     Quit,
     CloseModal,
 

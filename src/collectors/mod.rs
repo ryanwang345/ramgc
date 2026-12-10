@@ -1,4 +1,5 @@
 pub mod linux_parse;
+pub mod osinfo;
 
 #[cfg(target_os = "macos")]
 pub mod battery;
@@ -29,6 +30,7 @@ pub mod disk {
 }
 #[cfg(target_os = "linux")]
 pub mod ram {
+    #[allow(unused_imports)]
     pub use super::linux::{derive_app_group, inspect_process, RamCollector};
 }
 #[cfg(target_os = "linux")]
@@ -39,12 +41,14 @@ mod macos_collector {
     use crate::collectors::cpu::CpuCollector;
     use crate::collectors::disk::DiskCollector;
     use crate::collectors::gpu::GpuCollector;
-    use crate::collectors::iokit::sample_iohid_thermals;
+    use crate::collectors::iokit::{sample_iohid_thermals, ThermalSample};
     use crate::collectors::net::NetCollector;
+    use crate::collectors::osinfo::collect_os_info;
     use crate::collectors::ram::RamCollector;
     use crate::collectors::smc::SmcConnection;
     use crate::collectors::{battery, fan};
-    use crate::state::SystemSnapshot;
+    use crate::state::{BatteryMetrics, OsInfo, SystemSnapshot};
+    use std::time::{Duration, Instant};
 
     pub struct SystemCollector {
         cpu: CpuCollector,
@@ -53,6 +57,40 @@ mod macos_collector {
         pub ram: RamCollector,
         net: NetCollector,
         smc: Option<SmcConnection>,
+        smc_has_thermals: bool,
+        os: Option<OsInfo>,
+        cached_thermals: ThermalSample,
+        last_thermal_poll: Option<Instant>,
+        cached_battery: Option<BatteryMetrics>,
+        last_battery_poll: Option<Instant>,
+    }
+
+    fn read_smc_ssd_temp(smc: Option<&SmcConnection>) -> Option<f32> {
+        let smc = smc?;
+        for &k in &["TH0a", "TH0b", "TH0x", "TN0D", "TN0P"] {
+            if let Some(t) = smc.read_key_f32(k) {
+                if (10.0..=115.0).contains(&t) {
+                    return Some(t);
+                }
+            }
+        }
+        None
+    }
+
+    fn probe_smc_has_cpu_temp(smc: Option<&SmcConnection>) -> bool {
+        let Some(smc) = smc else {
+            return false;
+        };
+        for &k in &[
+            "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0T", "TC0P", "TC0D", "TC0E",
+        ] {
+            if let Some(t) = smc.read_key_f32(k) {
+                if (10.0..=115.0).contains(&t) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     impl SystemCollector {
@@ -67,6 +105,7 @@ mod macos_collector {
             let ram = RamCollector::with_protected(extra_protected);
             let net = NetCollector::new();
             let smc = SmcConnection::open();
+            let smc_has_thermals = probe_smc_has_cpu_temp(smc.as_ref());
 
             Self {
                 cpu,
@@ -75,18 +114,70 @@ mod macos_collector {
                 ram,
                 net,
                 smc,
+                smc_has_thermals,
+                os: None,
+                cached_thermals: ThermalSample::default(),
+                last_thermal_poll: None,
+                cached_battery: None,
+                last_battery_poll: None,
             }
         }
 
+        /// Use zero-allocation AppleSMC sensors whenever available, avoiding the ~2 MB
+        /// IOHIDEventSystemClient XPC overhead unless SMC keys are unavailable on this Mac.
+        fn poll_thermals(&mut self) -> ThermalSample {
+            if self.smc_has_thermals {
+                return ThermalSample {
+                    cpu_c: None,
+                    gpu_c: None,
+                    ssd_c: read_smc_ssd_temp(self.smc.as_ref()),
+                };
+            }
+            let stale = self
+                .last_thermal_poll
+                .map(|t| t.elapsed() >= Duration::from_secs(3))
+                .unwrap_or(true);
+            if stale {
+                self.cached_thermals = sample_iohid_thermals();
+                self.last_thermal_poll = Some(Instant::now());
+            }
+            self.cached_thermals
+        }
+
+        fn poll_battery(&mut self) -> Option<BatteryMetrics> {
+            let stale = self
+                .last_battery_poll
+                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                .unwrap_or(true);
+            if stale {
+                self.cached_battery = battery::sample_battery();
+                self.last_battery_poll = Some(Instant::now());
+            }
+            self.cached_battery.clone()
+        }
+
         pub fn sample(&mut self, refresh_processes: bool) -> SystemSnapshot {
-            let thermals = sample_iohid_thermals();
+            let thermals = self.poll_thermals();
             let cpu = self.cpu.sample(self.smc.as_ref(), thermals.cpu_c);
             let gpu = self.gpu.sample(self.smc.as_ref(), thermals.gpu_c);
             let disk = self.disk.sample(thermals.ssd_c);
             let ram = self.ram.sample_ram();
-            let battery = battery::sample_battery();
+            let battery = self.poll_battery();
             let fan = fan::sample_fans(self.smc.as_ref());
             let net = self.net.sample();
+
+            let os = self
+                .os
+                .get_or_insert_with(|| {
+                    let cpu_sum = match (cpu.p_core_count, cpu.e_core_count) {
+                        (Some(p), Some(e)) => {
+                            format!("{} ({} cores: {}P+{}E)", cpu.chip_name, cpu.core_count, p, e)
+                        }
+                        _ => format!("{} ({} cores)", cpu.chip_name, cpu.core_count),
+                    };
+                    collect_os_info(cpu_sum, ram.total_bytes, cpu.uptime_secs)
+                })
+                .clone();
 
             let (top_processes, listening_ports) = if refresh_processes {
                 self.ram.sample_processes_and_ports()
@@ -95,6 +186,7 @@ mod macos_collector {
             };
 
             SystemSnapshot {
+                os,
                 cpu,
                 gpu,
                 disk,
@@ -109,12 +201,12 @@ mod macos_collector {
 
         /// Update an existing snapshot in place — zero process scanning unless explicitly requested.
         pub fn update_in_place(&mut self, snap: &mut SystemSnapshot, refresh_processes: bool) {
-            let thermals = sample_iohid_thermals();
+            let thermals = self.poll_thermals();
             snap.cpu = self.cpu.sample(self.smc.as_ref(), thermals.cpu_c);
             snap.gpu = self.gpu.sample(self.smc.as_ref(), thermals.gpu_c);
             snap.disk = self.disk.sample(thermals.ssd_c);
             snap.ram = self.ram.sample_ram();
-            snap.battery = battery::sample_battery();
+            snap.battery = self.poll_battery();
             snap.fan = fan::sample_fans(self.smc.as_ref());
             snap.net = self.net.sample();
 

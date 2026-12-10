@@ -54,7 +54,7 @@ pub fn diagnose_health(snap: &SystemSnapshot, narrow: bool, lang: Lang) -> (Stri
                 (Lang::Zh, true) => format!("机身偏热 {:.0}°C · 点[c]查看", t),
                 (Lang::Zh, false) => format!("机身温度偏高 ({:.0}°C)，有程序在满载运行 · 点「处理器」查看", t),
                 (Lang::En, true) => format!("Running Hot {:.0}°C · [c]", t),
-                (Lang::En, false) => format!("Mac is running hot ({:.0}°C) · Click CPU or press [c] to inspect", t),
+                (Lang::En, false) => format!("System is running hot ({:.0}°C) · Click CPU or press [c] to inspect", t),
             };
             return (msg, HealthLevel::Hot, UiAction::OpenCpu);
         }
@@ -81,10 +81,10 @@ pub fn diagnose_health(snap: &SystemSnapshot, narrow: bool, lang: Lang) -> (Stri
     }
 
     let msg = match (lang, narrow) {
-        (Lang::Zh, true) => "运行流畅 · 点任意卡片看详情".to_string(),
-        (Lang::Zh, false) => "Mac 状态流畅 · 点「内存」清理占用，点 [?] 看新手说明".to_string(),
-        (Lang::En, true) => "Smooth · Tap any card".to_string(),
-        (Lang::En, false) => "Mac running smoothly · Click RAM to free memory, or [?] for Guide".to_string(),
+        (Lang::Zh, true) => "运行流畅".to_string(),
+        (Lang::Zh, false) => "系统运行流畅 · 点「内存」清理占用，点 [?] 看新手说明".to_string(),
+        (Lang::En, true) => "Smooth".to_string(),
+        (Lang::En, false) => "System running smoothly · Click RAM to free memory, or [?] for Guide".to_string(),
     };
     (msg, HealthLevel::Good, UiAction::OpenRam)
 }

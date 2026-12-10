@@ -1,4 +1,5 @@
 use crate::collectors::iokit::sysctl_val;
+use crate::collectors::osinfo::resolve_uid_name;
 use crate::collectors::ports::collect_pid_listening_ports;
 use crate::state::{
     ListeningPort, MemoryPressure, ProcessEntry, ProcessInspectInfo, RamMetrics,
@@ -9,7 +10,8 @@ use mach2::message::mach_msg_type_number_t;
 use mach2::port::mach_port_t;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void, CStr};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HOST_VM_INFO64: i32 = 4;
 const SSTOP: u32 = 4;
@@ -154,6 +156,9 @@ pub struct RamCollector {
     // Reusable scratch buffers to eliminate transient heap churn during scans
     pids_buf: Vec<i32>,
     fd_buf: Vec<libc::proc_fdinfo>,
+    uid_cache: HashMap<u32, String>,
+    cached_other_procs: Vec<ProcessEntry>,
+    last_other_poll: Option<Instant>,
     pub frozen_pids: HashSet<i32>,
 }
 
@@ -197,10 +202,33 @@ impl RamCollector {
             prev_vm_time: now,
             timebase_numer: tb.numer.max(1) as u64,
             timebase_denom: tb.denom.max(1) as u64,
-            pids_buf: Vec::with_capacity(512),
-            fd_buf: Vec::with_capacity(128),
+            pids_buf: Vec::new(),
+            fd_buf: Vec::new(),
+            uid_cache: HashMap::new(),
+            cached_other_procs: Vec::new(),
+            last_other_poll: None,
             frozen_pids: HashSet::new(),
         }
+    }
+
+    /// Release process/FD scan scratch buffers and delta maps back to the allocator
+    /// when the user closes the RAM / Ports modals.
+    pub fn release_scan_buffers(&mut self) {
+        self.pids_buf.clear();
+        self.pids_buf.shrink_to_fit();
+        self.fd_buf.clear();
+        self.fd_buf.shrink_to_fit();
+        self.uid_cache.clear();
+        self.uid_cache.shrink_to_fit();
+        self.cached_other_procs.clear();
+        self.cached_other_procs.shrink_to_fit();
+        self.last_other_poll = None;
+        self.prev_proc_cpu_ns.clear();
+        self.prev_proc_cpu_ns.shrink_to_fit();
+        self.prev_proc_io.clear();
+        self.prev_proc_io.shrink_to_fit();
+        self.baseline_proc_mem.clear();
+        self.baseline_proc_mem.shrink_to_fit();
     }
 
     pub fn sample_ram(&mut self) -> RamMetrics {
@@ -290,19 +318,19 @@ impl RamCollector {
             let Some(bsd) = read_bsd_info(pid) else {
                 continue;
             };
-            if bsd.pbi_uid != self.uid {
-                continue;
-            }
+            let is_other_user = self.uid != 0 && bsd.pbi_uid != self.uid;
             let Some(rusage) = read_rusage_v4(pid) else {
                 continue;
             };
             let phys_footprint = rusage.ri_phys_footprint;
 
-            let bound = collect_pid_listening_ports(pid, &mut self.fd_buf);
+            let bound = if is_other_user {
+                Vec::new()
+            } else {
+                collect_pid_listening_ports(pid, &mut self.fd_buf)
+            };
             let is_frozen = bsd.pbi_status == SSTOP || self.frozen_pids.contains(&pid);
-
-            let include_in_procs =
-                phys_footprint >= 4 * 1024 * 1024 || is_frozen || !bound.is_empty();
+            let include_in_procs = phys_footprint > 0 || is_frozen || !bound.is_empty();
             if !include_in_procs {
                 continue;
             }
@@ -352,6 +380,7 @@ impl RamCollector {
                 || path.starts_with("/sbin/");
 
             let is_protected = pid <= 100
+                || is_other_user
                 || is_macos_system_path
                 || self.protected_ancestors.contains(&pid)
                 || PROTECTED_NAMES
@@ -421,9 +450,11 @@ impl RamCollector {
                 });
             }
 
+            let user = resolve_uid_name(bsd.pbi_uid, &mut self.uid_cache);
             entries.push(ProcessEntry {
                 pid,
                 ppid: bsd.pbi_ppid as i32,
+                user,
                 name,
                 app_group,
                 phys_footprint,
@@ -441,13 +472,36 @@ impl RamCollector {
             });
         }
 
+        // On macOS, non-root `proc_pid_rusage` cannot read `root` or system-daemon processes.
+        // Supplement with a 2-second cached `/bin/ps` pass (only while RAM/Ports modal is open)
+        // so `root` and system users' RAM consumption is visible read-only.
+        if self.uid != 0 {
+            let need_other = self
+                .last_other_poll
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true);
+            if need_other {
+                self.cached_other_procs = sample_other_user_procs_via_ps(
+                    self.uid,
+                    &mut self.uid_cache,
+                    &mut self.baseline_proc_mem,
+                );
+                self.last_other_poll = Some(Instant::now());
+            }
+            let seen_pids: HashSet<i32> = entries.iter().map(|e| e.pid).collect();
+            for other in &self.cached_other_procs {
+                if !seen_pids.contains(&other.pid) {
+                    entries.push(other.clone());
+                }
+            }
+        }
+
         self.prev_proc_cpu_ns = next_cpu_map;
         self.prev_proc_io = next_io_map;
         self.baseline_proc_mem.retain(|p, _| alive_set.contains(p));
         self.frozen_pids.retain(|p| alive_set.contains(p));
 
         entries.sort_by(|a, b| b.phys_footprint.cmp(&a.phys_footprint));
-        entries.truncate(160);
 
         all_ports.sort_by(|a, b| a.port.cmp(&b.port).then_with(|| a.pid.cmp(&b.pid)));
         (entries, all_ports)
@@ -863,4 +917,103 @@ fn read_proc_cwd(pid: i32) -> Option<String> {
         }
     }
     None
+}
+
+/// Collect `root` and other system users' processes (`rss >= 4 MB`) via macOS `/bin/ps`,
+/// which can inspect cross-user RSS without requiring `sudo`.
+fn sample_other_user_procs_via_ps(
+    self_uid: u32,
+    uid_cache: &mut HashMap<u32, String>,
+    baseline_proc_mem: &mut HashMap<i32, u64>,
+) -> Vec<ProcessEntry> {
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,uid=,rss=,%cpu=,comm="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let Some((pid, ppid, uid, rss_kib, cpu_pct, comm)) = parse_ps_other_user_line(line) else {
+            continue;
+        };
+        if uid == self_uid || rss_kib == 0 {
+            continue;
+        }
+        let phys_footprint = rss_kib.saturating_mul(1024);
+        let baseline = *baseline_proc_mem.entry(pid).or_insert(phys_footprint);
+        let mem_delta_bytes = (phys_footprint as i64).saturating_sub(baseline as i64);
+        let user = resolve_uid_name(uid, uid_cache);
+        let name = comm.rsplit('/').next().unwrap_or(comm).to_string();
+        let app_group = derive_app_group(comm, &name);
+        let lower = name.to_ascii_lowercase();
+        let is_vm = VM_PROCESS_PATTERNS
+            .iter()
+            .any(|&p| matches_pattern(&lower, p));
+        let is_ai = AI_PROCESS_PATTERNS
+            .iter()
+            .any(|&p| matches_pattern(&lower, p));
+        entries.push(ProcessEntry {
+            pid,
+            ppid,
+            user,
+            name,
+            app_group,
+            phys_footprint,
+            cpu_pct,
+            disk_read_bps: 0.0,
+            disk_write_bps: 0.0,
+            mem_delta_bytes,
+            ports: Vec::new(),
+            is_dev: false,
+            is_ai,
+            is_vm,
+            is_orphan: false,
+            is_frozen: false,
+            is_protected: true,
+        });
+    }
+    entries
+}
+
+fn parse_ps_other_user_line(line: &str) -> Option<(i32, i32, u32, u64, f32, &str)> {
+    let rest = line.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut toks = rest.split_whitespace();
+    let pid: i32 = toks.next()?.parse().ok()?;
+    let ppid: i32 = toks.next()?.parse().ok()?;
+    let uid: u32 = toks.next()?.parse().ok()?;
+    let rss_kib: u64 = toks.next()?.parse().ok()?;
+    let cpu_str = toks.next()?;
+    let cpu_pct: f32 = cpu_str.parse().unwrap_or(0.0);
+    // Find where `comm` starts after the 5th numeric token
+    let comm_start = cpu_str.as_ptr() as usize - rest.as_ptr() as usize + cpu_str.len();
+    let comm = rest.get(comm_start..)?.trim();
+    if pid <= 0 || comm.is_empty() {
+        return None;
+    }
+    Some((pid, ppid, uid, rss_kib, cpu_pct, comm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_ps_other_user_line_root_and_spaces() {
+        let line = "  379     1     0  67504   1.2 /System/Library/Core Services/logd";
+        let (pid, ppid, uid, rss, cpu, comm) = parse_ps_other_user_line(line).unwrap();
+        assert_eq!(pid, 379);
+        assert_eq!(ppid, 1);
+        assert_eq!(uid, 0);
+        assert_eq!(rss, 67504);
+        assert!((cpu - 1.2).abs() < 0.01);
+        assert_eq!(comm, "/System/Library/Core Services/logd");
+    }
 }

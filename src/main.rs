@@ -124,6 +124,13 @@ enum Commands {
     /// Launch the interactive 2x3 terminal dashboard (default)
     Top,
 
+    /// Show OS version, kernel, architecture, host, hardware & session environment info
+    Info {
+        /// Output OS & system info as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Show detailed Apple Silicon GPU pipeline, unified memory, mGPU topology & parameter guide
     Gpu {
         /// Output GPU telemetry as JSON
@@ -265,6 +272,7 @@ fn main() {
     if let Some(ref cmd) = cli.command {
         match cmd {
             Commands::Top => run_tui_from_cli(&cli, &cfg),
+            Commands::Info { json } => cmd_info(*json),
             Commands::Gpu { json } => cmd_gpu(*json),
             Commands::Ports { json } => cmd_ports(*json),
             Commands::Ps {
@@ -356,6 +364,57 @@ fn run_tui_from_cli(cli: &Cli, cfg: &AppConfig) {
         eprintln!("TUI error: {}", e);
         std::process::exit(1);
     }
+}
+
+fn cmd_info(as_json: bool) {
+    let mut collector = SystemCollector::new();
+    let snap = collector.sample(false);
+    let os = &snap.os;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(os).unwrap_or_else(|_| "{}".to_string())
+        );
+        return;
+    }
+
+    println!("=== ramgc OS & System Info ({}) ===", os.hostname);
+    println!("OS       : {} ({})", os.os_name, os.os_build);
+    println!("Kernel   : {}", os.kernel_version);
+    println!("Arch     : {}", os.arch);
+    println!("Model    : {}", os.model);
+    println!("Host     : {}", os.hostname);
+    println!("CPU      : {}", os.cpu_summary);
+    println!(
+        "GPU      : {}{}",
+        snap.gpu.chip_name,
+        snap.gpu
+            .core_count
+            .map(|c| format!(" ({} Core)", c))
+            .unwrap_or_default()
+    );
+    println!(
+        "RAM      : {} total ({} used · {})",
+        format_gib(snap.ram.total_bytes),
+        format_gib(snap.ram.used_bytes),
+        snap.ram.pressure.as_str()
+    );
+    println!(
+        "Disk     : {} ({} / {})",
+        snap.disk.volume_name,
+        format_gb_decimal(snap.disk.used_bytes),
+        format_gb_decimal(snap.disk.total_bytes)
+    );
+    println!("Network  : {} ({})", snap.net.local_ip, snap.net.primary_iface);
+    println!("User     : {}  |  Shell: {}", os.username, os.shell);
+    println!("Terminal : {}", os.terminal);
+    println!(
+        "Booted   : {} (Up {})",
+        os.boot_time_str,
+        format_uptime(snap.cpu.uptime_secs)
+    );
+    println!("Timezone : {}", os.timezone);
 }
 
 fn cmd_guide() {
@@ -573,6 +632,7 @@ fn cmd_ps(
         use std::collections::HashMap;
         struct Agg {
             name: String,
+            user: String,
             count: usize,
             ram: u64,
             cpu: f32,
@@ -590,6 +650,7 @@ fn cmd_ps(
         for p in procs {
             let entry = map.entry(p.app_group.clone()).or_insert_with(|| Agg {
                 name: p.app_group.clone(),
+                user: p.user.clone(),
                 count: 0,
                 ram: 0,
                 cpu: 0.0,
@@ -604,6 +665,9 @@ fn cmd_ps(
                 is_frozen: false,
             });
             entry.count += 1;
+            if !p.user.is_empty() && entry.user != p.user && !entry.user.ends_with('+') {
+                entry.user.push('+');
+            }
             entry.ram = entry.ram.saturating_add(p.phys_footprint);
             entry.cpu += p.cpu_pct;
             entry.io_bps += p.disk_read_bps + p.disk_write_bps;
@@ -653,8 +717,8 @@ fn cmd_ps(
             _ => "CPU%",
         };
         println!(
-            "{:>5}  {:<26}  {:<14}  {:>8}  {:>8}  {}",
-            "PROCS", "APP GROUP", "PORTS", "RAM", extra_hdr, "TAGS"
+            "{:>5}  {:<10}  {:<24}  {:<14}  {:>8}  {:>8}  {}",
+            "PROCS", "USER", "APP GROUP", "PORTS", "RAM", extra_hdr, "TAGS"
         );
         for g in groups {
             let mut tags = Vec::new();
@@ -668,7 +732,8 @@ fn cmd_ps(
             } else {
                 format!("[{}]", tags.join(","))
             };
-            let name: String = g.name.chars().take(26).collect();
+            let name: String = g.name.chars().take(24).collect();
+            let user: String = g.user.chars().take(10).collect();
             let ports = format_ports_compact(&g.ports);
             let extra_val = match sort {
                 PsSort::Io => format!("{:>8}", format_rate_short(g.io_bps)),
@@ -676,8 +741,9 @@ fn cmd_ps(
                 _ => format!("{:>7.1}%", g.cpu),
             };
             println!(
-                "{:>4}p  {:<26}  {:<14}  {:>8}  {}  {}",
+                "{:>4}p  {:<10}  {:<24}  {:<14}  {:>8}  {}  {}",
                 g.count,
+                user,
                 name,
                 ports,
                 format_gib(g.ram),
@@ -729,8 +795,8 @@ fn cmd_ps(
         _ => "CPU%",
     };
     println!(
-        "{:>6}  {:<24}  {:<14}  {:>8}  {:>8}  {}",
-        "PID", "PROCESS", "PORTS", "RAM", extra_hdr, "TAGS"
+        "{:>6}  {:<10}  {:<22}  {:<14}  {:>8}  {:>8}  {}",
+        "PID", "USER", "PROCESS", "PORTS", "RAM", extra_hdr, "TAGS"
     );
     for p in procs {
         let mut tags = Vec::new();
@@ -756,7 +822,8 @@ fn cmd_ps(
         } else {
             format!("[{}]", tags.join(","))
         };
-        let name: String = p.name.chars().take(24).collect();
+        let user: String = p.user.chars().take(10).collect();
+        let name: String = p.name.chars().take(22).collect();
         let ports = format_ports_compact(&p.ports);
         let extra_val = match sort {
             PsSort::Io => format!("{:>8}", format_rate_short(p.disk_read_bps + p.disk_write_bps)),
@@ -764,8 +831,9 @@ fn cmd_ps(
             _ => format!("{:>7.1}%", p.cpu_pct),
         };
         println!(
-            "{:>6}  {:<24}  {:<14}  {:>8}  {}  {}",
+            "{:>6}  {:<10}  {:<22}  {:<14}  {:>8}  {}  {}",
             p.pid,
+            user,
             name,
             ports,
             format_gib(p.phys_footprint),
@@ -912,20 +980,18 @@ fn print_once(snap: &SystemSnapshot) {
         .map(|c| format!("{} Core", c))
         .unwrap_or_else(|| "Apple GPU".to_string());
 
-    let os_lbl = if cfg!(target_os = "macos") {
-        "macOS"
-    } else if cfg!(target_os = "linux") {
-        "Linux"
-    } else {
-        std::env::consts::OS
-    };
     println!(
-        "=== ramgc {} System Monitor (Up {} | Load {:.2} {:.2} {:.2}) ===",
-        os_lbl,
+        "=== ramgc {} · {} (Up {} | Load {:.2} {:.2} {:.2}) ===",
+        snap.os.os_name,
+        snap.os.hostname,
         format_uptime(snap.cpu.uptime_secs),
         snap.cpu.load_avg[0],
         snap.cpu.load_avg[1],
         snap.cpu.load_avg[2]
+    );
+    println!(
+        "OS   : {} ({}) | {} | {} | Model: {}",
+        snap.os.os_name, snap.os.os_build, snap.os.kernel_version, snap.os.arch, snap.os.model
     );
     println!(
         "CPU  : {} ({}) | Temp: {} [{}] | User {:.0}% | Sys {:.0}% | Idle {:.0}%",
@@ -1099,9 +1165,10 @@ fn print_once(snap: &SystemSnapshot) {
             format!(" {}", ports)
         };
         println!(
-            "  {:>6}  {:<24}  {:>8}  CPU {:>5.1}%{}{}",
+            "  {:>6}  {:<10}  {:<22}  {:>8}  CPU {:>5.1}%{}{}",
             p.pid,
-            p.name.chars().take(24).collect::<String>(),
+            p.user.chars().take(10).collect::<String>(),
+            p.name.chars().take(22).collect::<String>(),
             format_gib(p.phys_footprint),
             p.cpu_pct,
             port_col,
@@ -1575,6 +1642,7 @@ _ramgc() {{
     local -a commands
     commands=(
         'top:Launch interactive terminal dashboard'
+        'info:Show OS, kernel, architecture, host & hardware overview'
         'gpu:Apple Silicon GPU pipeline & topology telemetry'
         'ports:List current-user listening TCP ports'
         'ps:List processes by physical footprint, CPU, I/O, or RAM growth'
@@ -1613,7 +1681,7 @@ compdef _ramgc ramgc
     COMPREPLY=()
     cur="${{COMP_WORDS[COMP_CWORD]}}"
     prev="${{COMP_WORDS[COMP_CWORD-1]}}"
-    cmds="top gpu ports ps inspect free freeze resume record doctor config completions guide"
+    cmds="top info gpu ports ps inspect free freeze resume record doctor config completions guide"
     if [[ ${{COMP_CWORD}} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$cmds --once --json --status-bar --interval --theme --lang --compact --alert-ram --alert-temp --help --version" -- "$cur") )
         return 0
@@ -1632,6 +1700,7 @@ complete -F _ramgc_completions ramgc
         ShellKind::Fish => print!(
             r#"complete -c ramgc -f
 complete -c ramgc -n "__fish_use_subcommand" -a top -d "Launch interactive terminal dashboard"
+complete -c ramgc -n "__fish_use_subcommand" -a info -d "Show OS, kernel, arch & hardware overview"
 complete -c ramgc -n "__fish_use_subcommand" -a gpu -d "Apple Silicon GPU telemetry"
 complete -c ramgc -n "__fish_use_subcommand" -a ports -d "List listening TCP ports"
 complete -c ramgc -n "__fish_use_subcommand" -a ps -d "List processes by RAM/CPU/IO/Growth"

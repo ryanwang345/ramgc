@@ -115,7 +115,7 @@ impl CpuCollector {
                 _ => (0.0, 0.0, 100.0),
             };
 
-        let temp_c = iohid_cpu_temp.or_else(|| read_smc_cpu_temp(smc));
+        let temp_c = read_smc_cpu_temp(smc).or(iohid_cpu_temp);
         let thermal_state = detect_thermal_state(temp_c);
         let load_avg = read_load_avg();
         let uptime_secs = read_uptime_secs();

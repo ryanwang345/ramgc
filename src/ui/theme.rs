@@ -9,6 +9,35 @@ pub enum ThemeKind {
     Nord,
 }
 
+/// Detect whether the active terminal supports 24-bit TrueColor (`Color::Rgb`).
+/// macOS built-in `Terminal.app` (`Apple_Terminal`) and basic `xterm-256color` without
+/// `COLORTERM=truecolor` quantize `Rgb(r,g,b)` into a coarse 6x6x6 cube where subtle dark
+/// slate card backgrounds & borders lose contrast. Falling back to curated `Color::Indexed`
+/// 256-color grayscale + vivid accents keeps those terminals crisp and readable.
+fn supports_truecolor() -> bool {
+    if let Ok(tp) = std::env::var("TERM_PROGRAM") {
+        if tp == "Apple_Terminal" {
+            return false;
+        }
+        if matches!(
+            tp.as_str(),
+            "iTerm.app" | "WezTerm" | "vscode" | "ghostty" | "Alacritty" | "Hyper" | "WarpTerminal"
+        ) {
+            return true;
+        }
+    }
+    if let Ok(ct) = std::env::var("COLORTERM") {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("truecolor") || lower.contains("24bit") {
+            return true;
+        }
+    }
+    if std::env::var("KITTY_WINDOW_ID").is_ok() || std::env::var("WT_SESSION").is_ok() {
+        return true;
+    }
+    false
+}
+
 impl ThemeKind {
     pub fn next(self) -> Self {
         match self {
@@ -29,6 +58,106 @@ impl ThemeKind {
     }
 
     pub fn palette(self) -> Theme {
+        if !supports_truecolor() {
+            return self.palette_256();
+        }
+        self.palette_truecolor()
+    }
+
+    fn palette_256(self) -> Theme {
+        match self {
+            ThemeKind::Glass => Theme {
+                kind: self,
+                app_bg: Color::Reset,
+                card_bg: Color::Indexed(234),
+                modal_bg: Color::Indexed(236),
+                scrim_bg: Color::Indexed(232),
+                scrim_fg: Color::Indexed(240),
+                shadow_bg: Color::Indexed(232),
+                chart_bg: Color::Indexed(235),
+                border: Color::Indexed(240),
+                border_focus: Color::Indexed(75),
+                text_primary: Color::Indexed(255),
+                text_muted: Color::Indexed(247),
+                blue: Color::Indexed(75),
+                red: Color::Indexed(204),
+                teal: Color::Indexed(79),
+                amber: Color::Indexed(221),
+                green: Color::Indexed(114),
+                track: Color::Indexed(238),
+                gridline: Color::Indexed(238),
+                row_sel_bg: Color::Indexed(24),
+            },
+            ThemeKind::MacDark => Theme {
+                kind: self,
+                app_bg: Color::Indexed(233),
+                card_bg: Color::Indexed(235),
+                modal_bg: Color::Indexed(237),
+                scrim_bg: Color::Indexed(232),
+                scrim_fg: Color::Indexed(240),
+                shadow_bg: Color::Indexed(232),
+                chart_bg: Color::Indexed(236),
+                border: Color::Indexed(241),
+                border_focus: Color::Indexed(75),
+                text_primary: Color::Indexed(255),
+                text_muted: Color::Indexed(247),
+                blue: Color::Indexed(75),
+                red: Color::Indexed(204),
+                teal: Color::Indexed(79),
+                amber: Color::Indexed(221),
+                green: Color::Indexed(114),
+                track: Color::Indexed(239),
+                gridline: Color::Indexed(239),
+                row_sel_bg: Color::Indexed(24),
+            },
+            ThemeKind::TokyoNight => Theme {
+                kind: self,
+                app_bg: Color::Indexed(234),
+                card_bg: Color::Indexed(235),
+                modal_bg: Color::Indexed(237),
+                scrim_bg: Color::Indexed(233),
+                scrim_fg: Color::Indexed(241),
+                shadow_bg: Color::Indexed(232),
+                chart_bg: Color::Indexed(236),
+                border: Color::Indexed(60),
+                border_focus: Color::Indexed(111),
+                text_primary: Color::Indexed(253),
+                text_muted: Color::Indexed(103),
+                blue: Color::Indexed(111),
+                red: Color::Indexed(210),
+                teal: Color::Indexed(115),
+                amber: Color::Indexed(215),
+                green: Color::Indexed(149),
+                track: Color::Indexed(239),
+                gridline: Color::Indexed(239),
+                row_sel_bg: Color::Indexed(60),
+            },
+            ThemeKind::Nord => Theme {
+                kind: self,
+                app_bg: Color::Indexed(235),
+                card_bg: Color::Indexed(236),
+                modal_bg: Color::Indexed(238),
+                scrim_bg: Color::Indexed(234),
+                scrim_fg: Color::Indexed(242),
+                shadow_bg: Color::Indexed(233),
+                chart_bg: Color::Indexed(237),
+                border: Color::Indexed(60),
+                border_focus: Color::Indexed(116),
+                text_primary: Color::Indexed(254),
+                text_muted: Color::Indexed(248),
+                blue: Color::Indexed(110),
+                red: Color::Indexed(167),
+                teal: Color::Indexed(116),
+                amber: Color::Indexed(222),
+                green: Color::Indexed(150),
+                track: Color::Indexed(240),
+                gridline: Color::Indexed(240),
+                row_sel_bg: Color::Indexed(60),
+            },
+        }
+    }
+
+    fn palette_truecolor(self) -> Theme {
         match self {
             // Glass leaves the outer canvas transparent (Color::Reset) so macOS terminal
             // vibrancy/blur shines through natively at 0 KB extra memory cost.

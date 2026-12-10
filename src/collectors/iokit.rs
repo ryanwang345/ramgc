@@ -12,6 +12,7 @@ use core_foundation_sys::base::{kCFAllocatorDefault, CFAllocatorRef, CFTypeRef};
 use core_foundation_sys::dictionary::CFDictionaryGetValue;
 use core_foundation_sys::string::CFStringRef;
 use std::ffi::{c_char, c_void, CString};
+use std::sync::OnceLock;
 
 pub type mach_port_t = u32;
 pub type io_object_t = mach_port_t;
@@ -39,6 +40,12 @@ extern "C" {
         allocator: CFAllocatorRef,
         options: u32,
     ) -> kern_return_t;
+    pub fn IORegistryEntryCreateCFProperty(
+        entry: io_registry_entry_t,
+        key: CFStringRef,
+        allocator: CFAllocatorRef,
+        options: u32,
+    ) -> CFTypeRef;
     pub fn IOServiceOpen(
         service: io_service_t,
         owning_task: mach_port_t,
@@ -91,6 +98,55 @@ where
                 let dict: CFDictionary<CFString, CFType> =
                     CFDictionary::wrap_under_create_rule(props_ref as CFDictionaryRef);
                 f(&dict);
+            }
+            IOObjectRelease(entry);
+        }
+        IOObjectRelease(iter);
+    }
+}
+
+/// Fetch only a single named sub-dictionary property from matching IOKit services
+/// (e.g. `PerformanceStatistics`), avoiding deserializing the entire IORegistry tree on every tick.
+pub fn for_each_service_property_dict<F>(class_name: &str, prop_key: &str, mut f: F)
+where
+    F: FnMut(&CFDictionary<CFString, CFType>),
+{
+    let Ok(c_name) = CString::new(class_name) else {
+        return;
+    };
+    let cf_key = CFString::new(prop_key);
+    unsafe {
+        let matching = IOServiceMatching(c_name.as_ptr());
+        if matching.is_null() {
+            return;
+        }
+        let mut iter: io_iterator_t = 0;
+        let kr = IOServiceGetMatchingServices(
+            kIOMainPortDefault,
+            matching as CFDictionaryRef,
+            &mut iter,
+        );
+        if kr != KERN_SUCCESS {
+            return;
+        }
+        loop {
+            let entry = IOIteratorNext(iter);
+            if entry == 0 {
+                break;
+            }
+            let raw = IORegistryEntryCreateCFProperty(
+                entry,
+                cf_key.as_concrete_TypeRef(),
+                kCFAllocatorDefault,
+                0,
+            );
+            if !raw.is_null() {
+                let cf_val = CFType::wrap_under_create_rule(raw);
+                if let Some(sub) = cf_val.downcast::<CFDictionary>() {
+                    let typed: CFDictionary<CFString, CFType> =
+                        CFDictionary::wrap_under_get_rule(sub.as_concrete_TypeRef());
+                    f(&typed);
+                }
             }
             IOObjectRelease(entry);
         }
@@ -244,52 +300,51 @@ pub fn sample_iohid_thermals() -> ThermalSample {
     }
 }
 
+#[derive(Clone, Copy)]
+struct IoHidFns {
+    create: unsafe extern "C" fn(CFAllocatorRef) -> CFTypeRef,
+    set_matching: unsafe extern "C" fn(CFTypeRef, CFDictionaryRef),
+    copy_services: unsafe extern "C" fn(CFTypeRef) -> CFArrayRef,
+    copy_prop: unsafe extern "C" fn(CFTypeRef, CFStringRef) -> CFTypeRef,
+    copy_event: unsafe extern "C" fn(CFTypeRef, i64, i32, i64) -> CFTypeRef,
+    get_float: unsafe extern "C" fn(CFTypeRef, u32) -> f64,
+}
+
+fn iohid_fns() -> Option<IoHidFns> {
+    static FNS: OnceLock<Option<IoHidFns>> = OnceLock::new();
+    *FNS.get_or_init(|| unsafe {
+        unsafe fn sym<T>(name: &str) -> Option<T> {
+            let c = CString::new(name).ok()?;
+            let ptr = libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr());
+            if ptr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute_copy(&ptr))
+            }
+        }
+        Some(IoHidFns {
+            create: sym("IOHIDEventSystemClientCreate")?,
+            set_matching: sym("IOHIDEventSystemClientSetMatching")?,
+            copy_services: sym("IOHIDEventSystemClientCopyServices")?,
+            copy_prop: sym("IOHIDServiceClientCopyProperty")?,
+            copy_event: sym("IOHIDServiceClientCopyEvent")?,
+            get_float: sym("IOHIDEventGetFloatValue")?,
+        })
+    })
+}
+
 /// Shared dynamic Apple Silicon IOHID thermal sensor reader (no private framework link dependency).
 /// Calls `f(sensor_product_name, temp_celsius)` for each valid reading in 10..=115 °C.
 pub fn for_each_iohid_temp<F>(mut f: F)
 where
     F: FnMut(&str, f64),
 {
-    type FnCreate = unsafe extern "C" fn(CFAllocatorRef) -> CFTypeRef;
-    type FnSetMatching = unsafe extern "C" fn(CFTypeRef, CFDictionaryRef);
-    type FnCopyServices = unsafe extern "C" fn(CFTypeRef) -> CFArrayRef;
-    type FnCopyProp = unsafe extern "C" fn(CFTypeRef, CFStringRef) -> CFTypeRef;
-    type FnCopyEvent = unsafe extern "C" fn(CFTypeRef, i64, i32, i64) -> CFTypeRef;
-    type FnGetFloat = unsafe extern "C" fn(CFTypeRef, u32) -> f64;
-
-    unsafe fn sym<T>(name: &str) -> Option<T> {
-        let c = CString::new(name).ok()?;
-        let ptr = libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr());
-        if ptr.is_null() {
-            None
-        } else {
-            Some(std::mem::transmute_copy(&ptr))
-        }
-    }
+    let Some(fns) = iohid_fns() else {
+        return;
+    };
 
     unsafe {
-        let Some(create): Option<FnCreate> = sym("IOHIDEventSystemClientCreate") else {
-            return;
-        };
-        let Some(set_matching): Option<FnSetMatching> = sym("IOHIDEventSystemClientSetMatching")
-        else {
-            return;
-        };
-        let Some(copy_services): Option<FnCopyServices> = sym("IOHIDEventSystemClientCopyServices")
-        else {
-            return;
-        };
-        let Some(copy_prop): Option<FnCopyProp> = sym("IOHIDServiceClientCopyProperty") else {
-            return;
-        };
-        let Some(copy_event): Option<FnCopyEvent> = sym("IOHIDServiceClientCopyEvent") else {
-            return;
-        };
-        let Some(get_float): Option<FnGetFloat> = sym("IOHIDEventGetFloatValue") else {
-            return;
-        };
-
-        let client_raw = create(kCFAllocatorDefault);
+        let client_raw = (fns.create)(kCFAllocatorDefault);
         if client_raw.is_null() {
             return;
         }
@@ -305,9 +360,9 @@ where
                 CFNumber::from(5i32).as_CFType(),
             ),
         ]);
-        set_matching(client_raw, matching.as_concrete_TypeRef());
+        (fns.set_matching)(client_raw, matching.as_concrete_TypeRef());
 
-        let services_raw = copy_services(client_raw);
+        let services_raw = (fns.copy_services)(client_raw);
         if services_raw.is_null() {
             return;
         }
@@ -325,18 +380,18 @@ where
             if svc.is_null() {
                 continue;
             }
-            let event_raw = copy_event(svc, K_IOHID_EVENT_TYPE_TEMPERATURE, 0, 0);
+            let event_raw = (fns.copy_event)(svc, K_IOHID_EVENT_TYPE_TEMPERATURE, 0, 0);
             if event_raw.is_null() {
                 continue;
             }
             let _event = CFType::wrap_under_create_rule(event_raw);
-            let temp = get_float(event_raw, TEMPERATURE_FIELD);
+            let temp = (fns.get_float)(event_raw, TEMPERATURE_FIELD);
             if !(10.0..=115.0).contains(&temp) {
                 continue;
             }
 
             let mut name = String::new();
-            let prop_raw = copy_prop(svc, prod_key.as_concrete_TypeRef());
+            let prop_raw = (fns.copy_prop)(svc, prod_key.as_concrete_TypeRef());
             if !prop_raw.is_null() {
                 let prop = CFType::wrap_under_create_rule(prop_raw);
                 if let Some(s) = prop.downcast::<CFString>() {

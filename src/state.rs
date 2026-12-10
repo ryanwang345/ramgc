@@ -137,6 +137,7 @@ pub struct BatteryMetrics {
 pub struct ProcessEntry {
     pub pid: i32,
     pub ppid: i32,
+    pub user: String,
     pub name: String,
     pub app_group: String,
     pub phys_footprint: u64,
@@ -169,6 +170,7 @@ pub struct ProcessInspectInfo {
 #[derive(Debug, Clone)]
 pub struct ProcessGroup {
     pub name: String,
+    pub user: String,
     pub member_indices: Vec<usize>,
     pub pids: Vec<i32>,
     pub killable_pids: Vec<i32>,
@@ -234,7 +236,25 @@ pub struct DevJunkEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct OsInfo {
+    pub os_name: String,
+    pub os_build: String,
+    pub kernel_version: String,
+    pub arch: String,
+    pub hostname: String,
+    pub model: String,
+    pub username: String,
+    pub shell: String,
+    pub terminal: String,
+    pub cpu_summary: String,
+    pub total_ram_bytes: u64,
+    pub boot_time_str: String,
+    pub timezone: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SystemSnapshot {
+    pub os: OsInfo,
     pub cpu: CpuMetrics,
     pub gpu: GpuMetrics,
     pub disk: DiskMetrics,
@@ -278,8 +298,6 @@ pub struct TelemetryHistory {
     pub cpu: RingHistory<(f32, f32, f32)>,
     pub gpu: RingHistory<(f32, f32, f32)>,
     pub net: RingHistory<(f64, f64)>,
-    pub ram_pct: RingHistory<f32>,
-    pub disk_io: RingHistory<(f64, f64)>,
 }
 
 impl TelemetryHistory {
@@ -288,8 +306,6 @@ impl TelemetryHistory {
             cpu: RingHistory::new((0.0, 0.0, 0.0)),
             gpu: RingHistory::new((0.0, 0.0, 0.0)),
             net: RingHistory::new((0.0, 0.0)),
-            ram_pct: RingHistory::new(0.0),
-            disk_io: RingHistory::new((0.0, 0.0)),
         }
     }
 
@@ -303,14 +319,6 @@ impl TelemetryHistory {
         ));
         self.net
             .push((snap.net.down_bytes_per_sec, snap.net.up_bytes_per_sec));
-        let rp = if snap.ram.total_bytes > 0 {
-            (snap.ram.used_bytes as f64 / snap.ram.total_bytes as f64 * 100.0) as f32
-        } else {
-            0.0
-        };
-        self.ram_pct.push(rp);
-        self.disk_io
-            .push((snap.disk.read_bytes_per_sec, snap.disk.write_bytes_per_sec));
     }
 
     pub fn cpu_ordered(&self) -> [(f32, f32, f32); HISTORY_LEN] {

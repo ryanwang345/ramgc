@@ -15,8 +15,8 @@ use crate::ui::cards::{render_dashboard, FocusCard, ToastKind};
 use crate::ui::i18n::Lang;
 use crate::ui::modals::{
     render_cpu_modal, render_disk_modal, render_gpu_modal, render_help_modal, render_net_modal,
-    render_ram_modal, ConfirmSignalRequest, FreeUpBanner, RamInspectTarget, RamModalContext,
-    SortMode,
+    render_ram_modal, render_system_modal, ConfirmSignalRequest, FreeUpBanner, RamInspectTarget,
+    RamModalContext, SortMode,
 };
 use crate::ui::theme::ThemeKind;
 use crossterm::event::{
@@ -54,6 +54,7 @@ enum ActiveModal {
     RamFreeUp,
     DiskDetail,
     NetDetail,
+    SystemInfo,
     HelpGuide,
 }
 
@@ -105,11 +106,11 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
     let mut focus = FocusCard::None;
     let mut theme_kind = opts.theme;
     let mut lang = opts.lang;
-    let mut hits = HitMap::with_capacity(64);
+    let mut hits = HitMap::with_capacity(24);
 
-    // Zero-clone reusable index buffer for RAM Free Up table
-    let mut proc_indices: Vec<usize> = Vec::with_capacity(160);
-    let mut proc_groups: Vec<ProcessGroup> = Vec::with_capacity(64);
+    // Lazy zero-byte buffers until user actually opens RAM Free Up modal
+    let mut proc_indices: Vec<usize> = Vec::new();
+    let mut proc_groups: Vec<ProcessGroup> = Vec::new();
     let mut ram_table_state = TableState::default();
     let mut disk_table_state = TableState::default();
     let mut net_table_state = TableState::default();
@@ -117,6 +118,7 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
     let mut selected_proc: usize = 0;
     let mut selected_port: usize = 0;
     let mut cpu_scroll: u16 = 0;
+    let mut sys_scroll: u16 = 0;
     let mut help_scroll: u16 = 0;
     let mut checked_pids: HashSet<i32> = HashSet::new();
     let mut sort_mode = SortMode::Memory;
@@ -287,6 +289,9 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                             &mut hits,
                         );
                     }
+                    ActiveModal::SystemInfo => {
+                        render_system_modal(f, area, &snapshot, sys_scroll, lang, &theme, &mut hits);
+                    }
                     ActiveModal::HelpGuide => {
                         render_help_modal(f, area, help_scroll, lang, &theme, &mut hits);
                     }
@@ -352,7 +357,6 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                                 KeyCode::Char('m') => pending_action = Some(UiAction::ToggleCompact),
                                 KeyCode::Char('t') => pending_action = Some(UiAction::CycleTheme),
                                 KeyCode::Char('l') => pending_action = Some(UiAction::ToggleLang),
-                                KeyCode::Char('e') => pending_action = Some(UiAction::ExportSnapshot),
                                 KeyCode::Tab | KeyCode::Down | KeyCode::Right | KeyCode::Char('j') => {
                                     focus = focus.next()
                                 }
@@ -384,6 +388,9 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                                 KeyCode::Char('n') | KeyCode::Char('5') => {
                                     pending_action = Some(UiAction::OpenNet)
                                 }
+                                KeyCode::Char('o') | KeyCode::Char('7') => {
+                                    pending_action = Some(UiAction::OpenSystem)
+                                }
                                 KeyCode::Char('?') | KeyCode::Char('h') | KeyCode::Char('6') => {
                                     pending_action = Some(UiAction::OpenHelp)
                                 }
@@ -410,6 +417,26 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                                 }
                                 KeyCode::Char('c') => pending_action = Some(UiAction::OpenCpu),
                                 KeyCode::Char('f') => pending_action = Some(UiAction::OpenRam),
+                                _ => {}
+                            },
+                            ActiveModal::SystemInfo => match key.code {
+                                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') => {
+                                    pending_action = Some(UiAction::CloseModal)
+                                }
+                                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
+                                    sys_scroll = sys_scroll.saturating_sub(1);
+                                }
+                                KeyCode::Down | KeyCode::Char('j') => {
+                                    sys_scroll = (sys_scroll + 1).min(30);
+                                }
+                                KeyCode::PageUp => sys_scroll = sys_scroll.saturating_sub(6),
+                                KeyCode::PageDown => sys_scroll = (sys_scroll + 6).min(30),
+                                KeyCode::Char('c') => pending_action = Some(UiAction::OpenCpu),
+                                KeyCode::Char('g') => pending_action = Some(UiAction::OpenGpu),
+                                KeyCode::Char('f') => pending_action = Some(UiAction::OpenRam),
+                                KeyCode::Char('d') => pending_action = Some(UiAction::OpenDisk),
+                                KeyCode::Char('n') => pending_action = Some(UiAction::OpenNet),
+                                KeyCode::Char('l') => pending_action = Some(UiAction::ToggleLang),
                                 _ => {}
                             },
                             ActiveModal::HelpGuide => match key.code {
@@ -591,6 +618,10 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                             cpu_scroll = cpu_scroll.saturating_sub(2);
                             dirty = true;
                         }
+                        ActiveModal::SystemInfo => {
+                            sys_scroll = sys_scroll.saturating_sub(2);
+                            dirty = true;
+                        }
                         ActiveModal::HelpGuide => {
                             help_scroll = help_scroll.saturating_sub(2);
                             dirty = true;
@@ -613,6 +644,10 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                         ActiveModal::CpuDetail => {
                             let max_s = snapshot.cpu.per_core_pct.len().saturating_sub(1) as u16;
                             cpu_scroll = (cpu_scroll + 2).min(max_s);
+                            dirty = true;
+                        }
+                        ActiveModal::SystemInfo => {
+                            sys_scroll = (sys_scroll + 2).min(30);
                             dirty = true;
                         }
                         ActiveModal::HelpGuide => {
@@ -661,11 +696,33 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                         modal = ActiveModal::None;
                         filtering = false;
                         filter.clear();
+                        filter.shrink_to_fit();
                         filter_preset = ProcFilterPreset::All;
                         checked_pids.clear();
+                        checked_pids.shrink_to_fit();
                         ram_banner = None;
                         cpu_scroll = 0;
+                        sys_scroll = 0;
                         help_scroll = 0;
+                        // Reclaim all transient modal/scan memory immediately upon returning to Dashboard
+                        snapshot.top_processes.clear();
+                        snapshot.top_processes.shrink_to_fit();
+                        snapshot.listening_ports.clear();
+                        snapshot.listening_ports.shrink_to_fit();
+                        proc_indices.clear();
+                        proc_indices.shrink_to_fit();
+                        proc_groups.clear();
+                        proc_groups.shrink_to_fit();
+                        if !junk_scanning {
+                            dev_junk.clear();
+                            dev_junk.shrink_to_fit();
+                            junk_scanned = false;
+                        }
+                        collector.ram.release_scan_buffers();
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        unsafe {
+                            libc::malloc_trim(0);
+                        }
                     }
                 }
                 UiAction::ConfirmCancel => {
@@ -731,6 +788,10 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                     modal = ActiveModal::NetDetail;
                     selected_port = 0;
                 }
+                UiAction::OpenSystem => {
+                    sys_scroll = 0;
+                    modal = ActiveModal::SystemInfo;
+                }
                 UiAction::OpenHelp => {
                     help_scroll = 0;
                     modal = ActiveModal::HelpGuide;
@@ -745,26 +806,6 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                         ToastKind::Info,
                         Instant::now(),
                     ));
-                }
-                UiAction::ExportSnapshot => {
-                    collector.update_in_place(&mut snapshot, true);
-                    match export_snapshot_json(&snapshot) {
-                        Ok(path) => {
-                            let msg = if lang.is_zh() {
-                                format!("✓ 已导出诊断快照: {}", path)
-                            } else {
-                                format!("✓ Exported snapshot: {}", path)
-                            };
-                            toast = Some((msg, ToastKind::Success, Instant::now()));
-                        }
-                        Err(e) => {
-                            toast = Some((
-                                format!("Export failed: {}", e),
-                                ToastKind::Warn,
-                                Instant::now(),
-                            ));
-                        }
-                    }
                 }
                 UiAction::ToggleCompact => compact = !compact,
                 UiAction::TogglePause => paused = !paused,
@@ -1486,6 +1527,7 @@ fn fill_visible_proc_indices(
         if q.is_empty()
             || p.name.to_ascii_lowercase().contains(&q)
             || p.app_group.to_ascii_lowercase().contains(&q)
+            || p.user.to_ascii_lowercase().contains(&q)
             || p.pid.to_string().contains(&q)
             || p.ports.iter().any(|port| port.to_string().contains(&q))
         {
@@ -1552,6 +1594,13 @@ pub fn build_process_groups(
             let g = &mut out[gi];
             g.member_indices.push(idx);
             g.pids.push(p.pid);
+            if !p.user.is_empty() && g.user != p.user && !g.user.ends_with('+') {
+                if g.user.is_empty() {
+                    g.user = p.user.clone();
+                } else {
+                    g.user.push('+');
+                }
+            }
             if !p.is_protected {
                 g.killable_pids.push(p.pid);
                 g.is_protected = false;
@@ -1575,6 +1624,7 @@ pub fn build_process_groups(
             map.insert(key, gi);
             out.push(ProcessGroup {
                 name: p.app_group.clone(),
+                user: p.user.clone(),
                 member_indices: vec![idx],
                 pids: vec![p.pid],
                 killable_pids: if p.is_protected {
@@ -1619,44 +1669,6 @@ pub fn build_process_groups(
     }
 }
 
-fn export_snapshot_json(snap: &SystemSnapshot) -> Result<String, String> {
-    let ts = format_local_timestamp();
-    let filename = format!("ramgc-snapshot-{}.json", ts);
-    let path = if let Ok(home) = std::env::var("HOME") {
-        std::path::PathBuf::from(home).join(&filename)
-    } else {
-        std::path::PathBuf::from(&filename)
-    };
-    let json = serde_json::to_string_pretty(snap)
-        .map_err(|e| format!("JSON serialize error: {}", e))?;
-    std::fs::write(&path, json).map_err(|e| format!("Write failed: {}", e))?;
-    if let Ok(home) = std::env::var("HOME") {
-        if let Some(rest) = path.to_string_lossy().strip_prefix(&home) {
-            return Ok(format!("~{}", rest));
-        }
-    }
-    Ok(path.display().to_string())
-}
-
-fn format_local_timestamp() -> String {
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if !libc::localtime_r(&now, &mut tm).is_null() {
-            return format!(
-                "{:04}{:02}{:02}-{:02}{:02}{:02}",
-                tm.tm_year + 1900,
-                tm.tm_mon + 1,
-                tm.tm_mday,
-                tm.tm_hour,
-                tm.tm_min,
-                tm.tm_sec
-            );
-        }
-        format!("{}", now)
-    }
-}
-
 fn start_junk_scan(tx: &mpsc::Sender<Vec<DevJunkEntry>>, scanning: &mut bool) {
     *scanning = true;
     let tx_clone = tx.clone();
@@ -1671,13 +1683,28 @@ mod tests {
     use super::*;
     use crate::state::{
         BatteryMetrics, CpuMetrics, DiskMetrics, FanInfo, FanMetrics, GpuMetrics, ListeningPort,
-        MemoryPressure, NetInterfaceInfo, NetMetrics, ProcessEntry, RamMetrics, ThermalState,
-        VolumeInfo,
+        MemoryPressure, NetInterfaceInfo, NetMetrics, OsInfo, ProcessEntry, RamMetrics,
+        ThermalState, VolumeInfo,
     };
     use ratatui::backend::TestBackend;
 
     fn sample_snapshot() -> SystemSnapshot {
         SystemSnapshot {
+            os: OsInfo {
+                os_name: "macOS 27.3".to_string(),
+                os_build: "Build 26D50".to_string(),
+                kernel_version: "Darwin 26.3.0".to_string(),
+                arch: "arm64 (Apple Silicon)".to_string(),
+                hostname: "nova.local".to_string(),
+                model: "Mac16,10".to_string(),
+                username: "dev".to_string(),
+                shell: "/bin/zsh".to_string(),
+                terminal: "iTerm.app".to_string(),
+                cpu_summary: "Apple M3 Pro (12 cores: 6P+6E)".to_string(),
+                total_ram_bytes: 18 * 1024 * 1024 * 1024,
+                boot_time_str: "2026-12-07 06:00:00".to_string(),
+                timezone: "EST (UTC-05:00)".to_string(),
+            },
             cpu: CpuMetrics {
                 chip_name: "Apple M3 Pro".to_string(),
                 user_pct: 32.0,
@@ -1800,6 +1827,7 @@ mod tests {
                 ProcessEntry {
                     pid: 4821,
                     ppid: 1,
+                    user: "dev".to_string(),
                     name: "node".to_string(),
                     app_group: "node".to_string(),
                     phys_footprint: 2_600_000_000,
@@ -1818,6 +1846,7 @@ mod tests {
                 ProcessEntry {
                     pid: 5100,
                     ppid: 1,
+                    user: "dev".to_string(),
                     name: "ollama_llama_server".to_string(),
                     app_group: "Ollama".to_string(),
                     phys_footprint: 6_400_000_000,
@@ -1836,6 +1865,7 @@ mod tests {
                 ProcessEntry {
                     pid: 6201,
                     ppid: 1,
+                    user: "dev".to_string(),
                     name: "Google Chrome".to_string(),
                     app_group: "Google Chrome".to_string(),
                     phys_footprint: 900_000_000,
@@ -1854,6 +1884,7 @@ mod tests {
                 ProcessEntry {
                     pid: 6202,
                     ppid: 6201,
+                    user: "dev".to_string(),
                     name: "Google Chrome Helper (Renderer)".to_string(),
                     app_group: "Google Chrome".to_string(),
                     phys_footprint: 1_500_000_000,
@@ -1872,6 +1903,7 @@ mod tests {
                 ProcessEntry {
                     pid: 7001,
                     ppid: 1,
+                    user: "dev".to_string(),
                     name: "OrbStack Helper".to_string(),
                     app_group: "OrbStack".to_string(),
                     phys_footprint: 2_100_000_000,
@@ -1890,6 +1922,7 @@ mod tests {
                 ProcessEntry {
                     pid: 312,
                     ppid: 1,
+                    user: "_windowserver".to_string(),
                     name: "WindowServer".to_string(),
                     app_group: "WindowServer".to_string(),
                     phys_footprint: 1_100_000_000,
@@ -2153,6 +2186,11 @@ mod tests {
                 assert!(net_text.contains("[Esc]"), "Net modal clipped Esc at {}x{}", w, h);
 
                 terminal
+                    .draw(|f| render_system_modal(f, f.area(), &snap, 0, lang, &theme, &mut hits))
+                    .unwrap();
+                assert!(buffer_to_text(terminal.backend().buffer()).contains("[Esc]"));
+
+                terminal
                     .draw(|f| render_help_modal(f, f.area(), 0, lang, &theme, &mut hits))
                     .unwrap();
                 assert!(buffer_to_text(terminal.backend().buffer()).contains("[Esc]"));
@@ -2347,18 +2385,30 @@ mod tests {
             .unwrap();
         let dash = buffer_to_text(terminal.backend().buffer());
         for needle in [
+            "macOS 27.3",
+            "arm64",
+            "nova.local",
+            "2d 5h",
             "Apple M3 Pro",
             "18 核",
-            "2.14 1.88 1.62",
             "45m",
             "96%(112c)",
             "虚存",
             "充电中",
             "2个端口",
-            "[e]导出",
         ] {
             assert!(dash.contains(needle), "Mobile Dashboard missing '{}':\n{}", needle, dash);
         }
+        assert!(
+            !dash.contains("2.14 1.88 1.62")
+                && !dash.contains("负载")
+                && !dash.contains("Load")
+                && !dash.contains("[e]导出")
+                && !dash.contains("[e]Export")
+                && !dash.contains("[e]Snap"),
+            "Dashboard should not show Load or Export:\n{}",
+            dash
+        );
 
         // 2. Mobile RAM modal ZH parity — ALL 7 filter presets + 2-line rich rows (procs, CPU%, ports, RAM, tag)!
         let ram_ctx = RamModalContext {
@@ -2383,7 +2433,7 @@ mod tests {
         for chip in ["1·全部:6", "2·开发:2", "3·AI:1", "4·虚机:1", "5·残留:1", "6·休眠:0", "7·端口:2"] {
             assert!(ram_txt.contains(chip), "Mobile RAM modal dropped filter chip '{}':\n{}", chip, ram_txt);
         }
-        for needle in [":11434", ":3000,:5173", "38.5%", "14.3%", "2进程", "用途:", "解1/s", "[↵]详情"] {
+        for needle in [":11434", ":3000,:5173", "38.5%", "14.3%", "2进程", "dev", "用途:", "解1/s", "[↵]详情"] {
             assert!(ram_txt.contains(needle), "Mobile RAM modal missing desktop field '{}':\n{}", needle, ram_txt);
         }
 
@@ -2435,6 +2485,15 @@ mod tests {
         let net_txt = buffer_to_text(terminal.backend().buffer());
         for needle in ["UP", "127.0.0.1", "0.0.0.0", "LAN", "PID 4821", "[开发]", "参数说明", "绑定地址"] {
             assert!(net_txt.contains(needle), "Mobile Net modal missing '{}':\n{}", needle, net_txt);
+        }
+
+        // 8. Mobile OS Info modal parity
+        terminal
+            .draw(|f| render_system_modal(f, f.area(), &snap, 0, Lang::Zh, &theme, &mut hits))
+            .unwrap();
+        let sys_txt = buffer_to_text(terminal.backend().buffer());
+        for needle in ["macOS 27.3", "Darwin 26.3.0", "arm64", "Mac16,10", "nova.local", "EST"] {
+            assert!(sys_txt.contains(needle), "Mobile OS modal missing '{}':\n{}", needle, sys_txt);
         }
     }
 }
