@@ -136,7 +136,7 @@ const PROTECTED_NAMES: &[&str] = &[
     "fish",
     "tmux",
     "screen",
-    "ramgc",
+    "vitals",
 ];
 
 pub struct RamCollector {
@@ -562,7 +562,7 @@ impl RamCollector {
     /// Resume all tracked frozen processes (used inside live TUI session).
     pub fn resume_all_frozen(&mut self) -> usize {
         let mut pids: HashSet<i32> = self.frozen_pids.iter().copied().collect();
-        // Also pick up any stopped (SSTOP) current-user processes frozen by another ramgc invocation
+        // Also pick up any stopped (SSTOP) current-user processes frozen by another vitals invocation
         let mut scan_pids = Vec::new();
         list_all_pids_into(&mut scan_pids);
         for pid in scan_pids {

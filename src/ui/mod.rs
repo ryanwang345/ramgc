@@ -1126,7 +1126,7 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                         last_alert_notify = Some(Instant::now());
                         let _ = io::stdout().write_all(b"\x07");
                         let _ = io::stdout().flush();
-                        send_macos_notification("ramgc Alert", &alert_msg);
+                        send_macos_notification("vitals Alert", &alert_msg);
                     }
                 }
             }
@@ -1137,7 +1137,7 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
     drop(_guard);
     if frozen_left > 0 {
         eprintln!(
-            "Note: {} process(es) remain frozen (SIGSTOP). Run `ramgc resume --all` to resume.",
+            "Note: {} process(es) remain frozen (SIGSTOP). Run `vitals resume --all` to resume.",
             frozen_left
         );
     }
@@ -2052,7 +2052,7 @@ mod tests {
                         })
                         .unwrap();
                     let rendered = buffer_to_text(terminal.backend().buffer());
-                    assert!(rendered.contains("ramgc"), "missing header at {}x{}", w, h);
+                    assert!(rendered.contains("vitals"), "missing header at {}x{}", w, h);
                     if w >= 38 && h >= 14 {
                         assert!(
                             rendered.contains("[q]"),

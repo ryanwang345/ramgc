@@ -423,6 +423,8 @@ fn render_top_bar(
                 } else {
                     uptime
                 }
+            } else if w >= 96 {
+                format!("Uptime {}", uptime)
             } else {
                 format!("Up {}", uptime)
             };
@@ -483,19 +485,19 @@ fn render_top_bar(
 
     let left_line = if w < 36 {
         Line::from(Span::styled(
-            " ramgc",
+            " vitals",
             Style::default()
                 .fg(theme.blue)
                 .add_modifier(Modifier::BOLD),
         ))
     } else if w < 68 {
         let arch_suffix = format!(" | {}", short_arch);
-        let fixed_w = display_width(" ramgc | ") + display_width(&arch_suffix);
+        let fixed_w = display_width(" vitals | ") + display_width(&arch_suffix);
         if avail_left > fixed_w + 4 {
             let os_max = avail_left.saturating_sub(fixed_w);
             Line::from(vec![
                 Span::styled(
-                    " ramgc",
+                    " vitals",
                     Style::default()
                         .fg(theme.blue)
                         .add_modifier(Modifier::BOLD),
@@ -510,10 +512,10 @@ fn render_top_bar(
                 Span::styled(arch_suffix, Style::default().fg(theme.text_muted)),
             ])
         } else {
-            let os_max = avail_left.saturating_sub(display_width(" ramgc | "));
+            let os_max = avail_left.saturating_sub(display_width(" vitals | "));
             Line::from(vec![
                 Span::styled(
-                    " ramgc",
+                    " vitals",
                     Style::default()
                         .fg(theme.blue)
                         .add_modifier(Modifier::BOLD),
@@ -533,11 +535,11 @@ fn render_top_bar(
         } else {
             format!(" | {}", short_arch)
         };
-        let fixed_w = display_width(" ramgc | ") + display_width(&suffix);
+        let fixed_w = display_width(" vitals | ") + display_width(&suffix);
         let os_max = avail_left.saturating_sub(fixed_w).max(6);
         Line::from(vec![
             Span::styled(
-                " ramgc",
+                " vitals",
                 Style::default()
                     .fg(theme.blue)
                     .add_modifier(Modifier::BOLD),
@@ -1838,10 +1840,10 @@ fn render_compact_hud(
     hits: &mut HitMap,
 ) {
     let title = if area.width < 40 {
-        if lang.is_zh() { " ramgc 极简 ".to_string() } else { " ramgc ".to_string() }
+        if lang.is_zh() { " vitals 极简 ".to_string() } else { " vitals ".to_string() }
     } else {
         format!(
-            " ramgc · {} ",
+            " vitals · {} ",
             truncate_to_width(&snap.cpu.chip_name, area.width.saturating_sub(14))
         )
     };
@@ -2295,7 +2297,7 @@ fn render_cpu_card(
     let (l_u, l_s, l_i) = if lang.is_zh() {
         ("软件占用", "系统占用", "空闲")
     } else {
-        ("User", "System", "Idle")
+        ("User", "Sys", "Idle")
     };
     render_legend_row(f, legend_rows[0], theme.blue, l_u, snap.cpu.user_pct, theme);
     render_legend_row(f, legend_rows[1], theme.red, l_s, snap.cpu.system_pct, theme);
@@ -2525,7 +2527,7 @@ fn render_ram_card(
             .add_modifier(Modifier::BOLD),
     );
     let block = card_block(
-        if lang.is_zh() { "RAM 内存" } else { "RAM" },
+        if lang.is_zh() { "Mem 内存" } else { "Mem" },
         Some(badge),
         theme,
         focused,
@@ -2616,18 +2618,18 @@ fn render_ram_card(
     } else if snap.ram.swap_used_bytes > 0 {
         (
             if lang.is_zh() {
-                format!("虚拟内存 {}", format_gib_short(snap.ram.swap_used_bytes))
+                format!("Swp(虚存) {}", format_gib_short(snap.ram.swap_used_bytes))
             } else {
-                format!("Swap {}", format_gib_short(snap.ram.swap_used_bytes))
+                format!("Swp {}", format_gib_short(snap.ram.swap_used_bytes))
             },
             Style::default().fg(theme.text_muted),
         )
     } else {
         (
             if lang.is_zh() {
-                "虚拟内存 0M".to_string()
+                "Swp(虚存) 0M".to_string()
             } else {
-                "Swap 0M".to_string()
+                "Swp 0M".to_string()
             },
             Style::default().fg(theme.text_muted),
         )

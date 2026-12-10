@@ -1,5 +1,5 @@
 [package]
-name = "ramgc"
+name = "vitals"
 version = "0.1.0"
 edition = "2021"
 description = "Lightweight macOS & Linux terminal system monitor & developer RAM manager"

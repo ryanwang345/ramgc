@@ -74,7 +74,7 @@ enum ShellKind {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "ramgc",
+    name = "vitals",
     version,
     about = "Lightweight macOS & Linux terminal system monitor & developer RAM manager"
 )]
@@ -95,11 +95,11 @@ struct Cli {
     #[arg(short, long)]
     interval: Option<u64>,
 
-    /// Initial color theme for TUI mode (overrides ~/.config/ramgc/config.toml)
+    /// Initial color theme for TUI mode (overrides ~/.config/vitals/config.toml)
     #[arg(long, value_enum)]
     theme: Option<CliTheme>,
 
-    /// UI display language: zh or en (overrides ~/.config/ramgc/config.toml)
+    /// UI display language: zh or en (overrides ~/.config/vitals/config.toml)
     #[arg(long, value_enum)]
     lang: Option<CliLang>,
 
@@ -239,9 +239,9 @@ enum Commands {
     /// Run a fast SRE system health & security audit (thermals, RAM pressure, disks, hotspots, LAN ports)
     Doctor,
 
-    /// Inspect or initialize persistent configuration (~/.config/ramgc/config.toml)
+    /// Inspect or initialize persistent configuration (~/.config/vitals/config.toml)
     Config {
-        /// Write default configuration file to ~/.config/ramgc/config.toml
+        /// Write default configuration file to ~/.config/vitals/config.toml
         #[arg(long)]
         init: bool,
 
@@ -327,7 +327,7 @@ fn main() {
 
         if let Some(alert) = evaluate_alert(&snap, eff_alert_ram, eff_alert_temp) {
             eprintln!("ALERT: {}", alert);
-            send_macos_notification("ramgc Alert", &alert);
+            send_macos_notification("vitals Alert", &alert);
             std::thread::sleep(Duration::from_millis(80));
         }
 
@@ -379,7 +379,7 @@ fn cmd_info(as_json: bool) {
         return;
     }
 
-    println!("=== ramgc OS & System Info ({}) ===", os.hostname);
+    println!("=== vitals OS & System Info ({}) ===", os.hostname);
     println!("OS       : {} ({})", os.os_name, os.os_build);
     println!("Kernel   : {}", os.kernel_version);
     println!("Arch     : {}", os.arch);
@@ -418,7 +418,7 @@ fn cmd_info(as_json: bool) {
 }
 
 fn cmd_guide() {
-    println!("=== ramgc · Complete Parameter Guide (English) ===");
+    println!("=== vitals · Complete Parameter Guide (English) ===");
     println!("\n[CPU & System]");
     println!("  User / Sys / Idle  : App code % / XNU kernel syscall % / unused CPU % (host_processor_info)");
     println!("  P / E Cores        : Performance cores (heavy bursts) vs Efficiency cores (low-power background)");
@@ -504,7 +504,7 @@ fn cmd_gpu(as_json: bool) {
     };
 
     println!(
-        "=== ramgc GPU Telemetry (Up {} | Load {:.2} {:.2} {:.2}) ===",
+        "=== vitals GPU Telemetry (Up {} | Load {:.2} {:.2} {:.2}) ===",
         format_uptime(snap.cpu.uptime_secs),
         snap.cpu.load_avg[0],
         snap.cpu.load_avg[1],
@@ -615,6 +615,7 @@ fn cmd_ps(
     protected_names: &[String],
 ) {
     let mut collector = SystemCollector::with_protected(protected_names.to_vec());
+    let total_ram = collector.ram.sample_ram().total_bytes.max(1) as f64;
     let _ = collector.ram.sample_processes_and_ports();
     std::thread::sleep(Duration::from_millis(300));
     let (mut procs, _) = collector.ram.sample_processes_and_ports();
@@ -712,13 +713,13 @@ fn cmd_ps(
             return;
         }
         let extra_hdr = match sort {
-            PsSort::Io => "DISK I/O",
-            PsSort::Growth => "RAM Δ",
+            PsSort::Io => "I/O",
+            PsSort::Growth => "ΔRES",
             _ => "CPU%",
         };
         println!(
-            "{:>5}  {:<10}  {:<24}  {:<14}  {:>8}  {:>8}  {}",
-            "PROCS", "USER", "APP GROUP", "PORTS", "RAM", extra_hdr, "TAGS"
+            "{:>5}  {:<10}  {:>8}  {:>5}  {:>8}  {:<13}  {:<22}  {}",
+            "TASKS", "USER", "RES", "MEM%", extra_hdr, "PORTS", "COMMAND", "TAGS"
         );
         for g in groups {
             let mut tags = Vec::new();
@@ -732,22 +733,24 @@ fn cmd_ps(
             } else {
                 format!("[{}]", tags.join(","))
             };
-            let name: String = g.name.chars().take(24).collect();
+            let name: String = g.name.chars().take(22).collect();
             let user: String = g.user.chars().take(10).collect();
             let ports = format_ports_compact(&g.ports);
+            let mem_pct = (g.ram as f64 / total_ram) * 100.0;
             let extra_val = match sort {
                 PsSort::Io => format!("{:>8}", format_rate_short(g.io_bps)),
                 PsSort::Growth => format!("{:>8}", format_signed_bytes_short(g.mem_delta)),
                 _ => format!("{:>7.1}%", g.cpu),
             };
             println!(
-                "{:>4}p  {:<10}  {:<24}  {:<14}  {:>8}  {}  {}",
+                "{:>4}p  {:<10}  {:>8}  {:>4.1}%  {}  {:<13}  {:<22}  {}",
                 g.count,
                 user,
-                name,
-                ports,
                 format_gib(g.ram),
+                mem_pct,
                 extra_val,
+                ports,
+                name,
                 tag_s
             );
         }
@@ -790,13 +793,13 @@ fn cmd_ps(
     }
 
     let extra_hdr = match sort {
-        PsSort::Io => "DISK I/O",
-        PsSort::Growth => "RAM Δ",
+        PsSort::Io => "I/O",
+        PsSort::Growth => "ΔRES",
         _ => "CPU%",
     };
     println!(
-        "{:>6}  {:<10}  {:<22}  {:<14}  {:>8}  {:>8}  {}",
-        "PID", "USER", "PROCESS", "PORTS", "RAM", extra_hdr, "TAGS"
+        "{:>6}  {:<10}  {:>8}  {:>5}  {:>8}  {:<13}  {:<22}  {}",
+        "PID", "USER", "RES", "MEM%", extra_hdr, "PORTS", "COMMAND", "TAGS"
     );
     for p in procs {
         let mut tags = Vec::new();
@@ -825,19 +828,21 @@ fn cmd_ps(
         let user: String = p.user.chars().take(10).collect();
         let name: String = p.name.chars().take(22).collect();
         let ports = format_ports_compact(&p.ports);
+        let mem_pct = (p.phys_footprint as f64 / total_ram) * 100.0;
         let extra_val = match sort {
             PsSort::Io => format!("{:>8}", format_rate_short(p.disk_read_bps + p.disk_write_bps)),
             PsSort::Growth => format!("{:>8}", format_signed_bytes_short(p.mem_delta_bytes)),
             _ => format!("{:>7.1}%", p.cpu_pct),
         };
         println!(
-            "{:>6}  {:<10}  {:<22}  {:<14}  {:>8}  {}  {}",
+            "{:>6}  {:<10}  {:>8}  {:>4.1}%  {}  {:<13}  {:<22}  {}",
             p.pid,
             user,
-            name,
-            ports,
             format_gib(p.phys_footprint),
+            mem_pct,
             extra_val,
+            ports,
+            name,
             tag_s
         );
     }
@@ -905,7 +910,7 @@ fn cmd_free(pids: &[i32], force: bool, protected_names: &[String]) {
 fn cmd_freeze(pid: i32, protected_names: &[String]) {
     let mut collector = SystemCollector::with_protected(protected_names.to_vec());
     match collector.ram.send_signal(pid, libc::SIGSTOP) {
-        Ok(()) => println!("Frozen PID {} (SIGSTOP). Run `ramgc resume {}` to restore.", pid, pid),
+        Ok(()) => println!("Frozen PID {} (SIGSTOP). Run `vitals resume {}` to restore.", pid, pid),
         Err(e) => {
             eprintln!("Failed to freeze PID {}: {}", pid, e);
             std::process::exit(1);
@@ -921,7 +926,7 @@ fn cmd_resume(pid: Option<i32>, all: bool, protected_names: &[String]) {
         return;
     }
     let Some(target) = pid else {
-        eprintln!("Usage: ramgc resume <PID>  or  ramgc resume --all");
+        eprintln!("Usage: vitals resume <PID>  or  vitals resume --all");
         std::process::exit(2);
     };
     match collector.ram.send_signal(target, libc::SIGCONT) {
@@ -981,7 +986,7 @@ fn print_once(snap: &SystemSnapshot) {
         .unwrap_or_else(|| "Apple GPU".to_string());
 
     println!(
-        "=== ramgc {} · {} (Up {} | Load {:.2} {:.2} {:.2}) ===",
+        "=== vitals {} · {} (Up {} | Load {:.2} {:.2} {:.2}) ===",
         snap.os.os_name,
         snap.os.hostname,
         format_uptime(snap.cpu.uptime_secs),
@@ -1339,7 +1344,7 @@ fn cmd_record(duration_secs: u64, interval_ms: u64, format: RecordFormat, output
 
     let summary_dest = output.unwrap_or("stdout");
     eprintln!(
-        "\n=== ramgc record summary ({} samples over {:.1}s -> {}) ===",
+        "\n=== vitals record summary ({} samples over {:.1}s -> {}) ===",
         count,
         start.elapsed().as_secs_f64(),
         summary_dest
@@ -1374,7 +1379,7 @@ fn cmd_doctor(protected_names: &[String]) {
     let mut criticals = 0usize;
 
     println!(
-        "=== ramgc SRE System Health Audit ({} · Up {}) ===",
+        "=== vitals SRE System Health Audit ({} · Up {}) ===",
         snap.cpu.chip_name,
         format_uptime(snap.cpu.uptime_secs)
     );
@@ -1541,7 +1546,7 @@ fn cmd_doctor(protected_names: &[String]) {
     }
 
     // 5. Resource Hotspots (read-only diagnostics; user decides all actions)
-    println!("\nHotspots (read-only; use `ramgc inspect <PID>` or `ramgc free <PID>` to act):");
+    println!("\nHotspots (read-only; use `vitals inspect <PID>` or `vitals free <PID>` to act):");
     let mut by_ram = snap.top_processes.clone();
     by_ram.sort_by(|a, b| b.phys_footprint.cmp(&a.phys_footprint));
     print!("  Top RAM : ");
@@ -1603,13 +1608,13 @@ fn cmd_doctor(protected_names: &[String]) {
 fn cmd_config(init: bool, force: bool, cfg: &AppConfig) {
     let path_str = AppConfig::config_path()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "~/.config/ramgc/config.toml".to_string());
+        .unwrap_or_else(|| "~/.config/vitals/config.toml".to_string());
 
     if init {
         if let Some(p) = AppConfig::config_path() {
             if p.exists() && !force {
                 println!(
-                    "Config already exists at {} (use `ramgc config --init --force` to overwrite).",
+                    "Config already exists at {} (use `vitals config --init --force` to overwrite).",
                     p.display()
                 );
                 return;
@@ -1629,7 +1634,7 @@ fn cmd_config(init: bool, force: bool, cfg: &AppConfig) {
     println!(
         "# Path: {} ({})",
         path_str,
-        if exists { "loaded" } else { "using defaults; run `ramgc config --init` to create" }
+        if exists { "loaded" } else { "using defaults; run `vitals config --init` to create" }
     );
     print!("{}", cfg.to_toml_string());
 }
@@ -1637,8 +1642,8 @@ fn cmd_config(init: bool, force: bool, cfg: &AppConfig) {
 fn cmd_completions(shell: ShellKind) {
     match shell {
         ShellKind::Zsh => print!(
-            r#"#compdef ramgc
-_ramgc() {{
+            r#"#compdef vitals
+_vitals() {{
     local -a commands
     commands=(
         'top:Launch interactive terminal dashboard'
@@ -1652,7 +1657,7 @@ _ramgc() {{
         'resume:Resume (SIGCONT) a PID or --all frozen processes'
         'record:Record time-series telemetry (CSV/JSONL) with P95 summary'
         'doctor:Run SRE system health & LAN port audit'
-        'config:Inspect or initialize ~/.config/ramgc/config.toml'
+        'config:Inspect or initialize ~/.config/vitals/config.toml'
         'completions:Generate shell completion script'
         'guide:Print complete parameter glossary'
     )
@@ -1669,14 +1674,14 @@ _ramgc() {{
         '1:command:->cmds' \
         '*::arg:->args'
     case $state in
-        cmds) _describe -t commands 'ramgc command' commands ;;
+        cmds) _describe -t commands 'vitals command' commands ;;
     esac
 }}
-compdef _ramgc ramgc
+compdef _vitals vitals
 "#
         ),
         ShellKind::Bash => print!(
-            r#"_ramgc_completions() {{
+            r#"_vitals_completions() {{
     local cur prev cmds
     COMPREPLY=()
     cur="${{COMP_WORDS[COMP_CWORD]}}"
@@ -1694,28 +1699,28 @@ compdef _ramgc ramgc
         completions) COMPREPLY=( $(compgen -W "zsh bash fish" -- "$cur") ) ;;
     esac
 }}
-complete -F _ramgc_completions ramgc
+complete -F _vitals_completions vitals
 "#
         ),
         ShellKind::Fish => print!(
-            r#"complete -c ramgc -f
-complete -c ramgc -n "__fish_use_subcommand" -a top -d "Launch interactive terminal dashboard"
-complete -c ramgc -n "__fish_use_subcommand" -a info -d "Show OS, kernel, arch & hardware overview"
-complete -c ramgc -n "__fish_use_subcommand" -a gpu -d "Apple Silicon GPU telemetry"
-complete -c ramgc -n "__fish_use_subcommand" -a ports -d "List listening TCP ports"
-complete -c ramgc -n "__fish_use_subcommand" -a ps -d "List processes by RAM/CPU/IO/Growth"
-complete -c ramgc -n "__fish_use_subcommand" -a inspect -d "Deep inspect PID (threads, FDs, I/O, cmd)"
-complete -c ramgc -n "__fish_use_subcommand" -a free -d "Terminate user-specified PID(s)"
-complete -c ramgc -n "__fish_use_subcommand" -a freeze -d "Freeze PID with SIGSTOP"
-complete -c ramgc -n "__fish_use_subcommand" -a resume -d "Resume frozen PID(s)"
-complete -c ramgc -n "__fish_use_subcommand" -a record -d "Record CSV/JSONL telemetry with P95 summary"
-complete -c ramgc -n "__fish_use_subcommand" -a doctor -d "Run SRE health & security audit"
-complete -c ramgc -n "__fish_use_subcommand" -a config -d "Inspect or init config.toml"
-complete -c ramgc -n "__fish_use_subcommand" -a completions -d "Print shell completions"
-complete -c ramgc -n "__fish_use_subcommand" -a guide -d "Print parameter glossary"
-complete -c ramgc -n "__fish_seen_subcommand_from ps" -l sort -xa "mem cpu io growth"
-complete -c ramgc -n "__fish_seen_subcommand_from record" -l format -xa "csv jsonl"
-complete -c ramgc -n "__fish_seen_subcommand_from completions" -xa "zsh bash fish"
+            r#"complete -c vitals -f
+complete -c vitals -n "__fish_use_subcommand" -a top -d "Launch interactive terminal dashboard"
+complete -c vitals -n "__fish_use_subcommand" -a info -d "Show OS, kernel, arch & hardware overview"
+complete -c vitals -n "__fish_use_subcommand" -a gpu -d "Apple Silicon GPU telemetry"
+complete -c vitals -n "__fish_use_subcommand" -a ports -d "List listening TCP ports"
+complete -c vitals -n "__fish_use_subcommand" -a ps -d "List processes by RAM/CPU/IO/Growth"
+complete -c vitals -n "__fish_use_subcommand" -a inspect -d "Deep inspect PID (threads, FDs, I/O, cmd)"
+complete -c vitals -n "__fish_use_subcommand" -a free -d "Terminate user-specified PID(s)"
+complete -c vitals -n "__fish_use_subcommand" -a freeze -d "Freeze PID with SIGSTOP"
+complete -c vitals -n "__fish_use_subcommand" -a resume -d "Resume frozen PID(s)"
+complete -c vitals -n "__fish_use_subcommand" -a record -d "Record CSV/JSONL telemetry with P95 summary"
+complete -c vitals -n "__fish_use_subcommand" -a doctor -d "Run SRE health & security audit"
+complete -c vitals -n "__fish_use_subcommand" -a config -d "Inspect or init config.toml"
+complete -c vitals -n "__fish_use_subcommand" -a completions -d "Print shell completions"
+complete -c vitals -n "__fish_use_subcommand" -a guide -d "Print parameter glossary"
+complete -c vitals -n "__fish_seen_subcommand_from ps" -l sort -xa "mem cpu io growth"
+complete -c vitals -n "__fish_seen_subcommand_from record" -l format -xa "csv jsonl"
+complete -c vitals -n "__fish_seen_subcommand_from completions" -xa "zsh bash fish"
 "#
         ),
     }

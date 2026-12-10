@@ -38,7 +38,7 @@ const PROTECTED_SERVER_NAMES: &[&str] = &[
     "systemd", "init", "sshd", "dbus-daemon", "journald", "systemd-journald", "systemd-udevd",
     "systemd-logind", "systemd-networkd", "systemd-resolved", "NetworkManager", "cron", "crond",
     "rsyslogd", "polkitd", "login", "agetty", "getty", "bash", "zsh", "fish", "sh", "dash",
-    "tmux", "screen", "sudo", "su", "ramgc",
+    "tmux", "screen", "sudo", "su", "vitals",
 ];
 
 pub struct SystemCollector {

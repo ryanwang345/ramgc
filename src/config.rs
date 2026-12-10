@@ -2,7 +2,7 @@ use crate::ui::i18n::Lang;
 use crate::ui::theme::ThemeKind;
 use std::path::PathBuf;
 
-/// Persistent user configuration stored at `~/.config/ramgc/config.toml` (zero extra crates).
+/// Persistent user configuration stored at `~/.config/vitals/config.toml` (zero extra crates).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub theme: ThemeKind,
@@ -31,7 +31,7 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn config_path() -> Option<PathBuf> {
         let home = std::env::var("HOME").ok()?;
-        Some(PathBuf::from(home).join(".config/ramgc/config.toml"))
+        Some(PathBuf::from(home).join(".config/vitals/config.toml"))
     }
 
     pub fn load() -> Self {
@@ -69,7 +69,7 @@ impl AppConfig {
             Lang::En => "en",
         };
         let mut out = String::new();
-        out.push_str("# ramgc configuration (~/.config/ramgc/config.toml)\n");
+        out.push_str("# vitals configuration (~/.config/vitals/config.toml)\n");
         out.push_str(&format!("theme = \"{}\"\n", theme_s));
         out.push_str(&format!("lang = \"{}\"\n", lang_s));
         out.push_str(&format!("interval_ms = {}\n", self.interval_ms));
