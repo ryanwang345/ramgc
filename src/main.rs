@@ -263,6 +263,12 @@ enum Commands {
 
     /// Print complete English parameter annotations for all metrics (CPU, GPU, RAM, Disk, Fan, Net)
     Guide,
+
+    /// Inspect or control physical fan speed (auto, boost, or 20..100%; writing requires sudo)
+    Fan {
+        /// Mode: "auto", "boost", or target percentage (20..=100). Omit to inspect current fans.
+        mode: Option<String>,
+    },
 }
 
 fn main() {
@@ -311,6 +317,7 @@ fn main() {
             Commands::Config { init, force, .. } => cmd_config(*init, *force, &cfg),
             Commands::Completions { shell } => cmd_completions(*shell),
             Commands::Guide => cmd_guide(),
+            Commands::Fan { mode } => cmd_fan(mode.as_deref()),
         }
         return;
     }
@@ -363,6 +370,65 @@ fn run_tui_from_cli(cli: &Cli, cfg: &AppConfig) {
     if let Err(e) = ui::run_tui(opts) {
         eprintln!("TUI error: {}", e);
         std::process::exit(1);
+    }
+}
+
+fn cmd_fan(mode_arg: Option<&str>) {
+    let mut collector = SystemCollector::new();
+    let snap = collector.sample(false);
+
+    let Some(arg) = mode_arg else {
+        if snap.fan.fans.is_empty() {
+            println!("No physical fan detected (fanless Mac or VM).");
+            return;
+        }
+        println!("=== vitals Fan & Cooling Status ===");
+        for fan in &snap.fan.fans {
+            let min_r = fan.min_rpm.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "-".to_string());
+            let max_r = fan.max_rpm.map(|v| format!("{:.0}", v)).unwrap_or_else(|| "-".to_string());
+            let tgt_r = fan.target_rpm.map(|v| format!(" (target {:.0})", v)).unwrap_or_default();
+            let md = if fan.manual_mode { "Manual" } else { "Auto" };
+            println!(
+                "  Fan {}: {:.0} RPM{} | Range {}..{} RPM | Mode: {}",
+                fan.index + 1,
+                fan.rpm,
+                tgt_r,
+                min_r,
+                max_r,
+                md
+            );
+        }
+        println!("\nUsage: sudo vitals fan boost  |  sudo vitals fan 75  |  sudo vitals fan auto");
+        return;
+    };
+
+    let target_mode = match arg.to_ascii_lowercase().as_str() {
+        "auto" => state::FanControlMode::Auto,
+        "boost" | "max" | "full" => state::FanControlMode::Boost,
+        "smart" => state::FanControlMode::Smart,
+        other => {
+            if let Ok(pct) = other.trim_end_matches('%').parse::<u8>() {
+                state::FanControlMode::Manual(pct.clamp(20, 100))
+            } else {
+                eprintln!("Invalid fan mode '{}'. Use: auto, boost, smart, or 20..100", arg);
+                std::process::exit(1);
+            }
+        }
+    };
+
+    match collector.apply_fan_control(&snap, target_mode) {
+        Ok(msg) => {
+            println!("✓ {}", msg);
+            if !matches!(target_mode, state::FanControlMode::Auto) {
+                // Keep CLI fan setting active after process exits until user runs `sudo vitals fan auto`
+                std::mem::forget(collector);
+                println!("Run `sudo vitals fan auto` when done to hand control back to the OS.");
+            }
+        }
+        Err(e) => {
+            eprintln!("✗ {}", e);
+            std::process::exit(1);
+        }
     }
 }
 

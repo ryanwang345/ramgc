@@ -198,11 +198,37 @@ pub struct ListeningPort {
     pub is_protected: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum FanControlMode {
+    Auto,
+    Smart,
+    Boost,
+    Manual(u8),
+}
+
+impl FanControlMode {
+    pub fn label(self, zh: bool) -> String {
+        match (self, zh) {
+            (Self::Auto, true) => "系统自动".to_string(),
+            (Self::Auto, false) => "Auto".to_string(),
+            (Self::Smart, true) => "智能温控".to_string(),
+            (Self::Smart, false) => "Smart".to_string(),
+            (Self::Boost, true) => "一键强冷".to_string(),
+            (Self::Boost, false) => "Boost".to_string(),
+            (Self::Manual(pct), true) => format!("手动 {}%", pct),
+            (Self::Manual(pct), false) => format!("Manual {}%", pct),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FanInfo {
     pub index: usize,
     pub rpm: f32,
+    pub min_rpm: Option<f32>,
     pub max_rpm: Option<f32>,
+    pub target_rpm: Option<f32>,
+    pub manual_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

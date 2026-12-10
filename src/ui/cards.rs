@@ -251,7 +251,7 @@ fn render_health_banner(
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            msg,
+            msg.as_str(),
             Style::default()
                 .fg(if level == HealthLevel::Good {
                     theme.text_muted
@@ -306,11 +306,36 @@ fn render_health_banner(
         hits.push(area, action);
     } else {
         let right_len = display_width(&right_text).min(area.width / 2);
+        let avail_left = area.width.saturating_sub(right_len + 4);
+        let safe_left = if narrow && level == HealthLevel::Good {
+            left_line
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} ", icon),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate_to_width(&msg, avail_left),
+                    Style::default()
+                        .fg(if level == HealthLevel::Good {
+                            theme.text_muted
+                        } else {
+                            color
+                        })
+                        .add_modifier(if level == HealthLevel::Good {
+                            Modifier::empty()
+                        } else {
+                            Modifier::BOLD
+                        }),
+                ),
+            ])
+        };
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(1), Constraint::Length(right_len)])
             .split(area);
-        f.render_widget(Paragraph::new(left_line), cols[0]);
+        f.render_widget(Paragraph::new(safe_left), cols[0]);
         f.render_widget(
             Paragraph::new(Span::styled(right_text, right_style)).alignment(Alignment::Right),
             cols[1],
@@ -1595,7 +1620,7 @@ fn render_mobile_fan_card(
     tick_count: u64,
     hits: &mut HitMap,
 ) {
-    hits.push(area, UiAction::OpenCpu);
+    hits.push(area, UiAction::OpenFan);
     let badge = if let Some(bat) = &snap.battery {
         let w = bat
             .power_watts
@@ -2656,19 +2681,33 @@ fn render_fan_card(
     tick_count: u64,
     hits: &mut HitMap,
 ) {
-    hits.push(area, UiAction::OpenCpu);
+    hits.push(area, UiAction::OpenFan);
     let badge = if snap.fan.fans.is_empty() {
         None
     } else {
         let spinning = snap.fan.fans.iter().any(|fn_i| fn_i.rpm > 10.0);
+        let manual = snap.fan.fans.iter().any(|fn_i| fn_i.manual_mode);
         let icon = if spinning {
             FAN_SPINNER[(tick_count as usize) % FAN_SPINNER.len()]
         } else {
             "○"
         };
+        let cta = if lang.is_zh() {
+            if manual { "手动 · 调速>" } else { "调速>" }
+        } else if manual {
+            "Manual · Control>"
+        } else {
+            "Control>"
+        };
         Some(Span::styled(
-            format!(" {} ", icon),
-            Style::default().fg(if spinning { theme.teal } else { theme.text_muted }),
+            format!(" {} {} ", icon, cta),
+            Style::default().fg(if manual {
+                theme.amber
+            } else if spinning {
+                theme.teal
+            } else {
+                theme.blue
+            }),
         ))
     };
     let block = card_block(

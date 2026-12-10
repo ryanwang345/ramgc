@@ -89,6 +89,18 @@ impl ProcFilterPreset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortMode {
+    Memory,
+    Cpu,
+    DiskIo,
+    Growth,
+    PidOrTasks,
+    User,
+    Command,
+    Ports,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAction {
     // Global / Main Dashboard
     OpenCpu,
@@ -96,6 +108,7 @@ pub enum UiAction {
     OpenRam,
     OpenDisk,
     OpenNet,
+    OpenFan,
     OpenSystem,
     OpenHelp,
     CycleTheme,
@@ -117,6 +130,7 @@ pub enum UiAction {
     RamResume,
     RamResumeAll,
     RamToggleSort,
+    RamSortBy(SortMode),
     RamToggleGroup,
     RamSetPreset(ProcFilterPreset),
     RamStartFilter,
@@ -133,6 +147,14 @@ pub enum UiAction {
     NetTermPort,
     NetRefresh,
     NetSelectPort(usize),
+
+    // Smart Fan & Cooling Control Modal
+    FanSetAuto,
+    FanSetSmart,
+    FanSetBoost,
+    FanSetManual,
+    FanStepUp,
+    FanStepDown,
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -1,11 +1,11 @@
 use crate::state::{
     format_gib, format_gib_short, format_minutes, format_ports_compact, format_rate_short,
-    format_signed_bytes_short, format_uptime, DevJunkEntry, ProcessGroup, ProcessInspectInfo,
-    SystemSnapshot, ThermalState,
+    format_signed_bytes_short, format_uptime, DevJunkEntry, FanControlMode, ProcessGroup,
+    ProcessInspectInfo, SystemSnapshot, ThermalState,
 };
 use crate::ui::actions::{
     button_bar_rows, display_width, render_button_bar, truncate_to_width, ActionButton, HitMap,
-    ProcFilterPreset, UiAction,
+    ProcFilterPreset, SortMode, UiAction,
 };
 use crate::ui::cards::ToastKind;
 use crate::ui::i18n::{explain_process, preset_label, Lang};
@@ -19,14 +19,6 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 use std::collections::HashSet;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortMode {
-    Memory,
-    Cpu,
-    DiskIo,
-    Growth,
-}
 
 #[derive(Debug, Clone)]
 pub struct FreeUpBanner {
@@ -1263,6 +1255,7 @@ pub struct RamModalContext<'a> {
     pub preset: ProcFilterPreset,
     pub checked_pids: &'a HashSet<i32>,
     pub sort_mode: SortMode,
+    pub sort_asc: bool,
     pub filter: &'a str,
     pub filtering: bool,
     pub banner: Option<&'a FreeUpBanner>,
@@ -1504,24 +1497,42 @@ pub fn render_ram_modal(
     } else {
         "Proc"
     };
-    let sort_lbl = match (zh, narrow, ctx.sort_mode) {
-        (true, true, SortMode::Memory) => "按内存",
-        (true, true, SortMode::Cpu) => "按CPU",
-        (true, true, SortMode::DiskIo) => "按读写",
-        (true, true, SortMode::Growth) => "按增长",
-        (true, false, SortMode::Memory) => "按内存排序",
-        (true, false, SortMode::Cpu) => "按CPU排序",
-        (true, false, SortMode::DiskIo) => "按磁盘I/O",
-        (true, false, SortMode::Growth) => "按内存增长",
-        (false, true, SortMode::Memory) => "Mem",
+    let arrow = if ctx.sort_asc { "▲" } else { "▼" };
+    let sort_base = match (zh, narrow, ctx.sort_mode) {
+        (true, true, SortMode::Memory) => "RES",
+        (true, true, SortMode::Cpu) => "CPU%",
+        (true, true, SortMode::DiskIo) => "I/O",
+        (true, true, SortMode::Growth) => "ΔRES",
+        (true, true, SortMode::PidOrTasks) => if ctx.group_mode { "Tasks" } else { "PID" },
+        (true, true, SortMode::User) => "USER",
+        (true, true, SortMode::Command) => "Cmd",
+        (true, true, SortMode::Ports) => "PORTS",
+        (true, false, SortMode::Memory) => "按RES",
+        (true, false, SortMode::Cpu) => "按CPU%",
+        (true, false, SortMode::DiskIo) => "按I/O",
+        (true, false, SortMode::Growth) => "按ΔRES",
+        (true, false, SortMode::PidOrTasks) => if ctx.group_mode { "按Tasks" } else { "按PID" },
+        (true, false, SortMode::User) => "按USER",
+        (true, false, SortMode::Command) => "按Command",
+        (true, false, SortMode::Ports) => "按PORTS",
+        (false, true, SortMode::Memory) => "RES",
         (false, true, SortMode::Cpu) => "CPU",
         (false, true, SortMode::DiskIo) => "I/O",
-        (false, true, SortMode::Growth) => "ΔRAM",
-        (false, false, SortMode::Memory) => "Sort: Memory",
+        (false, true, SortMode::Growth) => "ΔRES",
+        (false, true, SortMode::PidOrTasks) => if ctx.group_mode { "Tasks" } else { "PID" },
+        (false, true, SortMode::User) => "USER",
+        (false, true, SortMode::Command) => "Cmd",
+        (false, true, SortMode::Ports) => "Port",
+        (false, false, SortMode::Memory) => "Sort: RES",
         (false, false, SortMode::Cpu) => "Sort: CPU%",
-        (false, false, SortMode::DiskIo) => "Sort: Disk I/O",
-        (false, false, SortMode::Growth) => "Sort: RAM Δ",
+        (false, false, SortMode::DiskIo) => "Sort: I/O",
+        (false, false, SortMode::Growth) => "Sort: ΔRES",
+        (false, false, SortMode::PidOrTasks) => if ctx.group_mode { "Sort: Tasks" } else { "Sort: PID" },
+        (false, false, SortMode::User) => "Sort: USER",
+        (false, false, SortMode::Command) => "Sort: Command",
+        (false, false, SortMode::Ports) => "Sort: PORTS",
     };
+    let sort_lbl = format!("{}{}", sort_base, arrow);
 
     let checked_bytes: u64 = snap
         .top_processes
@@ -1658,7 +1669,7 @@ pub fn render_ram_modal(
         ]
     };
     let bar_rows = button_bar_rows(inner.width, &btns).min((inner.height / 2).max(2));
-    let summary_h = if inner.width < 66 { 2 } else { 1 };
+    let summary_h = if inner.width < 90 { 2 } else { 1 };
     let chips_h = filter_chips_rows(inner.width, snap, narrow, lang).min(if inner.height < 16 { 1 } else { 3 });
     let banner_h = if inner.height < 22 { 1 } else { 3 };
     let info_h = if inner.height >= 20 { 2 } else { 1 };
@@ -1685,7 +1696,7 @@ pub fn render_ram_modal(
         theme.green
     };
 
-    if inner.width < 66 {
+    if inner.width < 90 {
         let s1 = Line::from(vec![
             Span::styled("Mem ", Style::default().fg(theme.text_muted)),
             Span::styled(
@@ -2060,11 +2071,13 @@ pub fn render_ram_modal(
             ctx.groups,
             ctx.checked_pids,
             ctx.sort_mode,
+            ctx.sort_asc,
             table_state,
             narrow,
             medium,
             lang,
             theme,
+            hits,
         );
     } else {
         render_ram_flat_table(
@@ -2074,11 +2087,13 @@ pub fn render_ram_modal(
             ctx.proc_indices,
             ctx.checked_pids,
             ctx.sort_mode,
+            ctx.sort_asc,
             table_state,
             narrow,
             medium,
             lang,
             theme,
+            hits,
         );
     }
 
@@ -2395,6 +2410,53 @@ fn user_style(user: &str, theme: &Theme) -> Style {
     }
 }
 
+fn sort_hdr_cell(label: &str, active: bool, sort_asc: bool, theme: &Theme) -> Cell<'static> {
+    if active {
+        let arrow = if sort_asc { "▲" } else { "▼" };
+        Cell::from(format!("{}{}", label, arrow)).style(
+            Style::default()
+                .fg(theme.blue)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Cell::from(label.to_string()).style(
+            Style::default()
+                .fg(theme.text_muted)
+                .add_modifier(Modifier::BOLD),
+        )
+    }
+}
+
+/// Register clickable column-header hitboxes aligned with ratatui's `Table` column layout.
+fn register_table_header_hits(
+    table_area: Rect,
+    highlight_sym_w: u16,
+    col_spacing: u16,
+    constraints: &[Constraint],
+    actions: &[Option<UiAction>],
+    hits: &mut HitMap,
+) {
+    if table_area.height == 0 || table_area.width <= highlight_sym_w {
+        return;
+    }
+    let hdr_rect = Rect::new(
+        table_area.x + highlight_sym_w,
+        table_area.y,
+        table_area.width - highlight_sym_w,
+        1,
+    );
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .spacing(col_spacing)
+        .constraints(constraints)
+        .split(hdr_rect);
+    for (col_rect, act) in cols.iter().zip(actions.iter()) {
+        if let Some(a) = act {
+            hits.push(*col_rect, *a);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_ram_flat_table(
     f: &mut Frame,
@@ -2403,14 +2465,21 @@ fn render_ram_flat_table(
     proc_indices: &[usize],
     checked_pids: &HashSet<i32>,
     sort_mode: SortMode,
+    sort_asc: bool,
     table_state: &mut TableState,
     narrow: bool,
     medium: bool,
     lang: Lang,
     theme: &Theme,
+    hits: &mut HitMap,
 ) {
     let zh = lang.is_zh();
     let total_ram = snap.ram.total_bytes.max(1) as f64;
+    let metric_sort = match sort_mode {
+        SortMode::DiskIo => SortMode::DiskIo,
+        SortMode::Growth => SortMode::Growth,
+        _ => SortMode::Cpu,
+    };
     if narrow {
         let sub_hdr = match (zh, sort_mode) {
             (true, SortMode::DiskIo) => "进程·USER / PID·I/O·端口",
@@ -2420,16 +2489,21 @@ fn render_ram_flat_table(
             (false, SortMode::Growth) => "Command·USER / PID·ΔRES",
             (false, _) => "Command·USER / PID·CPU%",
         };
-        let header = Row::new(if zh {
-            vec!["选", sub_hdr, "RES/类"]
-        } else {
-            vec!["Sel", sub_hdr, "RES/MEM%"]
-        })
-        .style(
-            Style::default()
-                .fg(theme.text_muted)
-                .add_modifier(Modifier::BOLD),
-        );
+        let header = Row::new(vec![
+            sort_hdr_cell(if zh { "选" } else { "Sel" }, false, sort_asc, theme),
+            sort_hdr_cell(
+                sub_hdr,
+                matches!(sort_mode, SortMode::Command | SortMode::User | SortMode::PidOrTasks),
+                sort_asc,
+                theme,
+            ),
+            sort_hdr_cell(
+                if zh { "RES/类" } else { "RES/%" },
+                sort_mode == SortMode::Memory,
+                sort_asc,
+                theme,
+            ),
+        ]);
         let rows: Vec<Row> = proc_indices
             .iter()
             .map(|&idx| {
@@ -2525,14 +2599,24 @@ fn render_ram_flat_table(
             })
             .collect();
 
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(3),
-                Constraint::Min(14),
-                Constraint::Length(7),
+        let constraints = [
+            Constraint::Length(3),
+            Constraint::Min(14),
+            Constraint::Length(7),
+        ];
+        register_table_header_hits(
+            table_area,
+            1,
+            1,
+            &constraints,
+            &[
+                Some(UiAction::RamSelectAllVisible),
+                Some(UiAction::RamSortBy(SortMode::Command)),
+                Some(UiAction::RamSortBy(SortMode::Memory)),
             ],
-        )
+            hits,
+        );
+        let table = Table::new(rows, constraints)
         .header(header)
         .column_spacing(1)
         .row_highlight_style(
@@ -2544,23 +2628,22 @@ fn render_ram_flat_table(
         f.render_stateful_widget(table, table_area, table_state);
     } else if medium {
         let metric_hdr = match (zh, sort_mode) {
-            (true, SortMode::DiskIo) => "磁盘I/O",
-            (true, SortMode::Growth) => "内存Δ",
+            (true, SortMode::DiskIo) => "I/O",
+            (true, SortMode::Growth) => "ΔRES",
             (true, _) => "CPU%",
             (false, SortMode::DiskIo) => "I/O",
-            (false, SortMode::Growth) => "ΔRAM",
+            (false, SortMode::Growth) => "ΔRES",
             (false, _) => "CPU%",
         };
-        let header = Row::new(if zh {
-            vec!["选", "PID", "USER", "Command", "RES", "MEM%", metric_hdr]
-        } else {
-            vec!["Sel", "PID", "USER", "Command", "RES", "MEM%", metric_hdr]
-        })
-        .style(
-            Style::default()
-                .fg(theme.text_muted)
-                .add_modifier(Modifier::BOLD),
-        )
+        let header = Row::new(vec![
+            sort_hdr_cell(if zh { "选" } else { "Sel" }, false, sort_asc, theme),
+            sort_hdr_cell("PID", sort_mode == SortMode::PidOrTasks, sort_asc, theme),
+            sort_hdr_cell("USER", sort_mode == SortMode::User, sort_asc, theme),
+            sort_hdr_cell("Command", sort_mode == SortMode::Command, sort_asc, theme),
+            sort_hdr_cell("RES", sort_mode == SortMode::Memory, sort_asc, theme),
+            sort_hdr_cell("MEM%", sort_mode == SortMode::Memory, sort_asc, theme),
+            sort_hdr_cell(metric_hdr, sort_mode == metric_sort, sort_asc, theme),
+        ])
         .bottom_margin(1);
         let rows: Vec<Row> = proc_indices
             .iter()
@@ -2612,18 +2695,32 @@ fn render_ram_flat_table(
             })
             .collect();
 
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(4),
-                Constraint::Length(6),
-                Constraint::Length(9),
-                Constraint::Min(12),
-                Constraint::Length(7),
-                Constraint::Length(6),
-                Constraint::Length(7),
+        let constraints = [
+            Constraint::Length(4),
+            Constraint::Length(6),
+            Constraint::Length(9),
+            Constraint::Min(12),
+            Constraint::Length(7),
+            Constraint::Length(6),
+            Constraint::Length(7),
+        ];
+        register_table_header_hits(
+            table_area,
+            2,
+            1,
+            &constraints,
+            &[
+                Some(UiAction::RamSelectAllVisible),
+                Some(UiAction::RamSortBy(SortMode::PidOrTasks)),
+                Some(UiAction::RamSortBy(SortMode::User)),
+                Some(UiAction::RamSortBy(SortMode::Command)),
+                Some(UiAction::RamSortBy(SortMode::Memory)),
+                Some(UiAction::RamSortBy(SortMode::Memory)),
+                Some(UiAction::RamSortBy(metric_sort)),
             ],
-        )
+            hits,
+        );
+        let table = Table::new(rows, constraints)
         .header(header)
         .row_highlight_style(
             Style::default()
@@ -2641,16 +2738,17 @@ fn render_ram_flat_table(
             (false, SortMode::Growth) => "ΔRES",
             (false, _) => "CPU%",
         };
-        let header = Row::new(if zh {
-            vec!["选", "PID", "USER", "Command", "PORTS", "RES", "MEM%", metric_hdr, "标签"]
-        } else {
-            vec!["Sel", "PID", "USER", "Command", "PORTS", "RES", "MEM%", metric_hdr, "Tags"]
-        })
-        .style(
-            Style::default()
-                .fg(theme.text_muted)
-                .add_modifier(Modifier::BOLD),
-        )
+        let header = Row::new(vec![
+            sort_hdr_cell(if zh { "选" } else { "Sel" }, false, sort_asc, theme),
+            sort_hdr_cell("PID", sort_mode == SortMode::PidOrTasks, sort_asc, theme),
+            sort_hdr_cell("USER", sort_mode == SortMode::User, sort_asc, theme),
+            sort_hdr_cell("Command", sort_mode == SortMode::Command, sort_asc, theme),
+            sort_hdr_cell("PORTS", sort_mode == SortMode::Ports, sort_asc, theme),
+            sort_hdr_cell("RES", sort_mode == SortMode::Memory, sort_asc, theme),
+            sort_hdr_cell("MEM%", sort_mode == SortMode::Memory, sort_asc, theme),
+            sort_hdr_cell(metric_hdr, sort_mode == metric_sort, sort_asc, theme),
+            sort_hdr_cell(if zh { "标签" } else { "Tags" }, false, sort_asc, theme),
+        ])
         .bottom_margin(1);
 
         let rows: Vec<Row> = proc_indices
@@ -2724,20 +2822,36 @@ fn render_ram_flat_table(
             })
             .collect();
 
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(4),
-                Constraint::Length(6),
-                Constraint::Length(10),
-                Constraint::Min(14),
-                Constraint::Length(12),
-                Constraint::Length(8),
-                Constraint::Length(6),
-                Constraint::Length(8),
-                Constraint::Length(12),
+        let constraints = [
+            Constraint::Length(4),
+            Constraint::Length(6),
+            Constraint::Length(10),
+            Constraint::Min(14),
+            Constraint::Length(12),
+            Constraint::Length(8),
+            Constraint::Length(6),
+            Constraint::Length(8),
+            Constraint::Length(12),
+        ];
+        register_table_header_hits(
+            table_area,
+            2,
+            1,
+            &constraints,
+            &[
+                Some(UiAction::RamSelectAllVisible),
+                Some(UiAction::RamSortBy(SortMode::PidOrTasks)),
+                Some(UiAction::RamSortBy(SortMode::User)),
+                Some(UiAction::RamSortBy(SortMode::Command)),
+                Some(UiAction::RamSortBy(SortMode::Ports)),
+                Some(UiAction::RamSortBy(SortMode::Memory)),
+                Some(UiAction::RamSortBy(SortMode::Memory)),
+                Some(UiAction::RamSortBy(metric_sort)),
+                None,
             ],
-        )
+            hits,
+        );
+        let table = Table::new(rows, constraints)
         .header(header)
         .row_highlight_style(
             Style::default()
@@ -2757,14 +2871,21 @@ fn render_ram_group_table(
     groups: &[ProcessGroup],
     checked_pids: &HashSet<i32>,
     sort_mode: SortMode,
+    sort_asc: bool,
     table_state: &mut TableState,
     narrow: bool,
     medium: bool,
     lang: Lang,
     theme: &Theme,
+    hits: &mut HitMap,
 ) {
     let zh = lang.is_zh();
     let total_ram = total_ram_bytes.max(1) as f64;
+    let metric_sort = match sort_mode {
+        SortMode::DiskIo => SortMode::DiskIo,
+        SortMode::Growth => SortMode::Growth,
+        _ => SortMode::Cpu,
+    };
     let group_sel_cell = |g: &ProcessGroup| -> Cell<'static> {
         if g.is_protected || g.killable_pids.is_empty() {
             Cell::from(" · ").style(Style::default().fg(theme.text_muted))
@@ -2795,16 +2916,21 @@ fn render_ram_group_table(
             (false, SortMode::Growth) => "Command·USER / Tasks·ΔRES",
             (false, _) => "Command·USER / Tasks·CPU%",
         };
-        let header = Row::new(if zh {
-            vec!["选", sub_hdr, "RES/类"]
-        } else {
-            vec!["Sel", sub_hdr, "RES/MEM%"]
-        })
-        .style(
-            Style::default()
-                .fg(theme.text_muted)
-                .add_modifier(Modifier::BOLD),
-        );
+        let header = Row::new(vec![
+            sort_hdr_cell(if zh { "选" } else { "Sel" }, false, sort_asc, theme),
+            sort_hdr_cell(
+                sub_hdr,
+                matches!(sort_mode, SortMode::Command | SortMode::User | SortMode::PidOrTasks),
+                sort_asc,
+                theme,
+            ),
+            sort_hdr_cell(
+                if zh { "RES/类" } else { "RES/%" },
+                sort_mode == SortMode::Memory,
+                sort_asc,
+                theme,
+            ),
+        ]);
         let rows: Vec<Row> = groups
             .iter()
             .map(|g| {
@@ -2896,14 +3022,24 @@ fn render_ram_group_table(
             })
             .collect();
 
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(3),
-                Constraint::Min(14),
-                Constraint::Length(7),
+        let constraints = [
+            Constraint::Length(3),
+            Constraint::Min(14),
+            Constraint::Length(7),
+        ];
+        register_table_header_hits(
+            table_area,
+            1,
+            1,
+            &constraints,
+            &[
+                Some(UiAction::RamSelectAllVisible),
+                Some(UiAction::RamSortBy(SortMode::Command)),
+                Some(UiAction::RamSortBy(SortMode::Memory)),
             ],
-        )
+            hits,
+        );
+        let table = Table::new(rows, constraints)
         .header(header)
         .column_spacing(1)
         .row_highlight_style(
@@ -2915,23 +3051,22 @@ fn render_ram_group_table(
         f.render_stateful_widget(table, table_area, table_state);
     } else if medium {
         let metric_hdr = match (zh, sort_mode) {
-            (true, SortMode::DiskIo) => "磁盘I/O",
-            (true, SortMode::Growth) => "内存Δ",
+            (true, SortMode::DiskIo) => "I/O",
+            (true, SortMode::Growth) => "ΔRES",
             (true, _) => "CPU%",
             (false, SortMode::DiskIo) => "I/O",
-            (false, SortMode::Growth) => "ΔRAM",
+            (false, SortMode::Growth) => "ΔRES",
             (false, _) => "CPU%",
         };
-        let header = Row::new(if zh {
-            vec!["选", "Tasks", "USER", "Command", "RES", "MEM%", metric_hdr]
-        } else {
-            vec!["Sel", "Tasks", "USER", "Command", "RES", "MEM%", metric_hdr]
-        })
-        .style(
-            Style::default()
-                .fg(theme.text_muted)
-                .add_modifier(Modifier::BOLD),
-        )
+        let header = Row::new(vec![
+            sort_hdr_cell(if zh { "选" } else { "Sel" }, false, sort_asc, theme),
+            sort_hdr_cell("Tasks", sort_mode == SortMode::PidOrTasks, sort_asc, theme),
+            sort_hdr_cell("USER", sort_mode == SortMode::User, sort_asc, theme),
+            sort_hdr_cell("Command", sort_mode == SortMode::Command, sort_asc, theme),
+            sort_hdr_cell("RES", sort_mode == SortMode::Memory, sort_asc, theme),
+            sort_hdr_cell("MEM%", sort_mode == SortMode::Memory, sort_asc, theme),
+            sort_hdr_cell(metric_hdr, sort_mode == metric_sort, sort_asc, theme),
+        ])
         .bottom_margin(1);
         let rows: Vec<Row> = groups
             .iter()
@@ -2970,18 +3105,32 @@ fn render_ram_group_table(
                 ])
             })
             .collect();
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(4),
-                Constraint::Length(6),
-                Constraint::Length(9),
-                Constraint::Min(12),
-                Constraint::Length(7),
-                Constraint::Length(6),
-                Constraint::Length(7),
+        let constraints = [
+            Constraint::Length(4),
+            Constraint::Length(6),
+            Constraint::Length(9),
+            Constraint::Min(12),
+            Constraint::Length(7),
+            Constraint::Length(6),
+            Constraint::Length(7),
+        ];
+        register_table_header_hits(
+            table_area,
+            2,
+            1,
+            &constraints,
+            &[
+                Some(UiAction::RamSelectAllVisible),
+                Some(UiAction::RamSortBy(SortMode::PidOrTasks)),
+                Some(UiAction::RamSortBy(SortMode::User)),
+                Some(UiAction::RamSortBy(SortMode::Command)),
+                Some(UiAction::RamSortBy(SortMode::Memory)),
+                Some(UiAction::RamSortBy(SortMode::Memory)),
+                Some(UiAction::RamSortBy(metric_sort)),
             ],
-        )
+            hits,
+        );
+        let table = Table::new(rows, constraints)
         .header(header)
         .row_highlight_style(
             Style::default()
@@ -2999,16 +3148,17 @@ fn render_ram_group_table(
             (false, SortMode::Growth) => "ΔRES",
             (false, _) => "CPU%",
         };
-        let header = Row::new(if zh {
-            vec!["选", "Tasks", "USER", "Command", "PORTS", "RES", "MEM%", metric_hdr, "标签"]
-        } else {
-            vec!["Sel", "Tasks", "USER", "Command", "PORTS", "RES", "MEM%", metric_hdr, "Tags"]
-        })
-        .style(
-            Style::default()
-                .fg(theme.text_muted)
-                .add_modifier(Modifier::BOLD),
-        )
+        let header = Row::new(vec![
+            sort_hdr_cell(if zh { "选" } else { "Sel" }, false, sort_asc, theme),
+            sort_hdr_cell("Tasks", sort_mode == SortMode::PidOrTasks, sort_asc, theme),
+            sort_hdr_cell("USER", sort_mode == SortMode::User, sort_asc, theme),
+            sort_hdr_cell("Command", sort_mode == SortMode::Command, sort_asc, theme),
+            sort_hdr_cell("PORTS", sort_mode == SortMode::Ports, sort_asc, theme),
+            sort_hdr_cell("RES", sort_mode == SortMode::Memory, sort_asc, theme),
+            sort_hdr_cell("MEM%", sort_mode == SortMode::Memory, sort_asc, theme),
+            sort_hdr_cell(metric_hdr, sort_mode == metric_sort, sort_asc, theme),
+            sort_hdr_cell(if zh { "标签" } else { "Tags" }, false, sort_asc, theme),
+        ])
         .bottom_margin(1);
         let rows: Vec<Row> = groups
             .iter()
@@ -3070,20 +3220,36 @@ fn render_ram_group_table(
                 ])
             })
             .collect();
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(4),
-                Constraint::Length(6),
-                Constraint::Length(10),
-                Constraint::Min(14),
-                Constraint::Length(12),
-                Constraint::Length(8),
-                Constraint::Length(6),
-                Constraint::Length(8),
-                Constraint::Length(12),
+        let constraints = [
+            Constraint::Length(4),
+            Constraint::Length(6),
+            Constraint::Length(10),
+            Constraint::Min(14),
+            Constraint::Length(12),
+            Constraint::Length(8),
+            Constraint::Length(6),
+            Constraint::Length(8),
+            Constraint::Length(12),
+        ];
+        register_table_header_hits(
+            table_area,
+            2,
+            1,
+            &constraints,
+            &[
+                Some(UiAction::RamSelectAllVisible),
+                Some(UiAction::RamSortBy(SortMode::PidOrTasks)),
+                Some(UiAction::RamSortBy(SortMode::User)),
+                Some(UiAction::RamSortBy(SortMode::Command)),
+                Some(UiAction::RamSortBy(SortMode::Ports)),
+                Some(UiAction::RamSortBy(SortMode::Memory)),
+                Some(UiAction::RamSortBy(SortMode::Memory)),
+                Some(UiAction::RamSortBy(metric_sort)),
+                None,
             ],
-        )
+            hits,
+        );
+        let table = Table::new(rows, constraints)
         .header(header)
         .row_highlight_style(
             Style::default()
@@ -4976,4 +5142,275 @@ pub fn render_system_modal(
         chunks[0],
     );
     render_button_bar(f, chunks[1], &btns, theme.text_muted, hits);
+}
+
+/// Interactive Smart Fan & Cooling Control modal (`[v]` or click FAN card):
+/// Supports Auto, Smart thermal curve, 100% Boost, and 10%-step Manual speed adjustment,
+/// with automatic thermal safety (>=92°C) and auto-restore to system control on exit.
+#[allow(clippy::too_many_arguments)]
+pub fn render_fan_modal(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    fan_mode: FanControlMode,
+    fan_status: Option<(&str, ToastKind)>,
+    lang: Lang,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    let zh = lang.is_zh();
+    let popup = modal_rect(84, 78, area);
+    let narrow = popup.width < 60;
+    let title = if zh {
+        if narrow {
+            format!(" 智能风扇 · {} ", fan_mode.label(true))
+        } else {
+            format!(" 智能风扇与散热控制 · 当前模式: {} ", fan_mode.label(true))
+        }
+    } else if narrow {
+        format!(" Fan · {} ", fan_mode.label(false))
+    } else {
+        format!(" Smart Fan & Cooling Control · Mode: {} ", fan_mode.label(false))
+    };
+    let inner = modal_frame(f, popup, title, theme, hits);
+    if inner.width == 0 || inner.height < 6 {
+        return;
+    }
+
+    let btns = if zh {
+        [
+            ActionButton { key: "[1]", label: "系统自动", key_color: theme.green, action: UiAction::FanSetAuto },
+            ActionButton { key: "[2]", label: "智能温控", key_color: theme.teal, action: UiAction::FanSetSmart },
+            ActionButton { key: "[3]", label: "一键强冷", key_color: theme.red, action: UiAction::FanSetBoost },
+            ActionButton { key: "[4]", label: "手动", key_color: theme.amber, action: UiAction::FanSetManual },
+            ActionButton { key: "[-]", label: "-10%", key_color: theme.blue, action: UiAction::FanStepDown },
+            ActionButton { key: "[+]", label: "+10%", key_color: theme.blue, action: UiAction::FanStepUp },
+            ActionButton { key: "[Esc]", label: "返回", key_color: theme.blue, action: UiAction::CloseModal },
+        ]
+    } else {
+        [
+            ActionButton { key: "[1]", label: "Auto", key_color: theme.green, action: UiAction::FanSetAuto },
+            ActionButton { key: "[2]", label: "Smart", key_color: theme.teal, action: UiAction::FanSetSmart },
+            ActionButton { key: "[3]", label: "Boost", key_color: theme.red, action: UiAction::FanSetBoost },
+            ActionButton { key: "[4]", label: "Manual", key_color: theme.amber, action: UiAction::FanSetManual },
+            ActionButton { key: "[-]", label: "-10%", key_color: theme.blue, action: UiAction::FanStepDown },
+            ActionButton { key: "[+]", label: "+10%", key_color: theme.blue, action: UiAction::FanStepUp },
+            ActionButton { key: "[Esc]", label: "Close", key_color: theme.blue, action: UiAction::CloseModal },
+        ]
+    };
+    let bar_h = button_bar_rows(inner.width, &btns).min((inner.height / 2).max(1));
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2), // Temps & thermal state
+            Constraint::Min(5),    // Fans + gauge bars
+            Constraint::Length(3), // Smart curve & permission status
+            Constraint::Length(bar_h),
+        ])
+        .split(inner);
+
+    // 1. Live thermal summary
+    let fmt_t = |o: Option<f32>| -> String {
+        o.map(|t| format!("{:.1}°C", t))
+            .unwrap_or_else(|| "N/A".to_string())
+    };
+    let max_t = match (snap.cpu.temp_c, snap.gpu.temp_c) {
+        (Some(c), Some(g)) => Some(c.max(g)),
+        (Some(c), None) => Some(c),
+        (None, Some(g)) => Some(g),
+        (None, None) => None,
+    };
+    let max_t_col = max_t.map(|t| theme.temp_color(t)).unwrap_or(theme.text_muted);
+    let therm_line = Line::from(vec![
+        Span::styled("CPU ", Style::default().fg(theme.text_muted)),
+        Span::styled(
+            fmt_t(snap.cpu.temp_c),
+            Style::default()
+                .fg(snap.cpu.temp_c.map(|t| theme.temp_color(t)).unwrap_or(theme.text_muted))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ·  GPU ", Style::default().fg(theme.text_muted)),
+        Span::styled(
+            fmt_t(snap.gpu.temp_c),
+            Style::default()
+                .fg(snap.gpu.temp_c.map(|t| theme.temp_color(t)).unwrap_or(theme.text_muted))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ·  SSD ", Style::default().fg(theme.text_muted)),
+        Span::styled(fmt_t(snap.disk.ssd_temp_c), Style::default().fg(theme.text_primary)),
+    ]);
+    let mode_line = Line::from(vec![
+        Span::styled(
+            if zh { "当前散热模式: " } else { "Active Mode: " },
+            Style::default().fg(theme.text_muted),
+        ),
+        Span::styled(
+            fan_mode.label(zh),
+            Style::default()
+                .fg(match fan_mode {
+                    FanControlMode::Auto => theme.green,
+                    FanControlMode::Smart => theme.teal,
+                    FanControlMode::Boost => theme.red,
+                    FanControlMode::Manual(_) => theme.amber,
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if zh {
+                format!("  ·  散热状态: {}", snap.cpu.thermal_state.as_str())
+            } else {
+                format!("  ·  Thermal: {}", snap.cpu.thermal_state.as_str())
+            },
+            Style::default().fg(max_t_col),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(vec![therm_line, mode_line]), chunks[0]);
+
+    // 2. Physical fans & live RPM bars
+    let fan_block = Block::default()
+        .title(Span::styled(
+            if zh { " 物理风扇状态 " } else { " Physical Fans " },
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.card_bg))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let fan_inner = fan_block.inner(chunks[1]);
+    f.render_widget(fan_block, chunks[1]);
+
+    if snap.fan.fans.is_empty() {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                if zh {
+                    "未检测到物理风扇（无风扇机型或虚拟机环境）"
+                } else {
+                    "No physical fan detected (fanless Mac or VM)"
+                },
+                Style::default().fg(theme.text_muted),
+            ))
+            .alignment(Alignment::Center),
+            fan_inner,
+        );
+    } else {
+        let mut constraints = Vec::new();
+        for _ in &snap.fan.fans {
+            constraints.push(Constraint::Length(1));
+            constraints.push(Constraint::Length(1));
+        }
+        constraints.push(Constraint::Min(0));
+        let frows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(constraints)
+            .split(fan_inner);
+
+        for (i, fan) in snap.fan.fans.iter().enumerate() {
+            let r_label = frows[i * 2];
+            let r_bar = frows[i * 2 + 1];
+            let max_r = fan.max_rpm.unwrap_or(5500.0).max(1000.0);
+            let min_r = fan.min_rpm.unwrap_or(0.0);
+            let ratio = (fan.rpm as f64 / max_r as f64).clamp(0.0, 1.0);
+            let pct = (ratio * 100.0) as f32;
+            let tg = fan
+                .target_rpm
+                .map(|t| {
+                    if zh {
+                        format!(" · 目标 {:.0}", t)
+                    } else {
+                        format!(" · Tgt {:.0}", t)
+                    }
+                })
+                .unwrap_or_default();
+            let left_s = if zh {
+                format!("风扇 {}  {:.0} RPM{}", fan.index + 1, fan.rpm, tg)
+            } else {
+                format!("Fan {}  {:.0} RPM{}", fan.index + 1, fan.rpm, tg)
+            };
+            let right_s = if narrow {
+                format!("{:.0}%", pct)
+            } else {
+                format!("{:.0}% ({:.0}~{:.0} RPM)", pct, min_r, max_r)
+            };
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(10), Constraint::Length(display_width(&right_s))])
+                .split(r_label);
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    left_s,
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                cols[0],
+            );
+            f.render_widget(
+                Paragraph::new(Span::styled(right_s, Style::default().fg(theme.teal)))
+                    .alignment(Alignment::Right),
+                cols[1],
+            );
+            f.render_widget(
+                SegmentedBar {
+                    segments: &[(
+                        ratio,
+                        if fan.manual_mode {
+                            theme.amber
+                        } else {
+                            theme.teal
+                        },
+                    )],
+                    track: theme.track,
+                },
+                r_bar,
+            );
+        }
+    }
+
+    // 3. Smart curve explanation + permission / status feedback
+    let is_root = unsafe { libc::geteuid() == 0 };
+    let status_line = if let Some((msg, kind)) = fan_status {
+        let col = match kind {
+            ToastKind::Success => theme.green,
+            ToastKind::Warn => theme.amber,
+            ToastKind::Info => theme.blue,
+        };
+        Line::from(Span::styled(
+            msg,
+            Style::default().fg(col).add_modifier(Modifier::BOLD),
+        ))
+    } else if !is_root {
+        Line::from(Span::styled(
+            if zh {
+                "提示: 写入硬件风扇转速需管理员权限，请用 `sudo vitals` 启动（退出时自动恢复系统控制）"
+            } else {
+                "Note: Writing SMC/PWM fan speed requires root — run `sudo vitals` (auto-restores Auto on exit)"
+            },
+            Style::default().fg(theme.amber),
+        ))
+    } else {
+        Line::from(Span::styled(
+            if zh {
+                "✓ 已具备管理员权限，可直接点击下方模式或按 [1-4] / [-/+] 实时调节转速"
+            } else {
+                "✓ Root privileges active — click a mode below or press [1-4] / [-/+] to adjust fan RPM"
+            },
+            Style::default().fg(theme.green),
+        ))
+    };
+    let curve_line = Line::from(Span::styled(
+        if zh {
+            "智能温控曲线: <48°C→25% · 48~80°C 线性加速 · ≥80°C→100% 满速 · ≥92°C 硬件强制满速保护"
+        } else {
+            "Smart Curve: <48°C→25% · 48-80°C linear ramp · ≥80°C→100% max · ≥92°C safety override"
+        },
+        Style::default().fg(theme.text_muted),
+    ));
+    f.render_widget(
+        Paragraph::new(vec![status_line, curve_line]).wrap(Wrap { trim: true }),
+        chunks[2],
+    );
+
+    render_button_bar(f, chunks[3], &btns, theme.text_muted, hits);
 }

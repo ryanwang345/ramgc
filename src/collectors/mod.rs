@@ -47,7 +47,7 @@ mod macos_collector {
     use crate::collectors::ram::RamCollector;
     use crate::collectors::smc::SmcConnection;
     use crate::collectors::{battery, fan};
-    use crate::state::{BatteryMetrics, OsInfo, SystemSnapshot};
+    use crate::state::{BatteryMetrics, FanControlMode, OsInfo, SystemSnapshot};
     use std::time::{Duration, Instant};
 
     pub struct SystemCollector {
@@ -63,6 +63,7 @@ mod macos_collector {
         last_thermal_poll: Option<Instant>,
         cached_battery: Option<BatteryMetrics>,
         last_battery_poll: Option<Instant>,
+        fan_override_count: usize,
     }
 
     fn read_smc_ssd_temp(smc: Option<&SmcConnection>) -> Option<f32> {
@@ -120,6 +121,36 @@ mod macos_collector {
                 last_thermal_poll: None,
                 cached_battery: None,
                 last_battery_poll: None,
+                fan_override_count: 0,
+            }
+        }
+
+        pub fn apply_fan_control(
+            &mut self,
+            snap: &SystemSnapshot,
+            mode: FanControlMode,
+        ) -> Result<String, String> {
+            let max_temp = match (snap.cpu.temp_c, snap.gpu.temp_c) {
+                (Some(c), Some(g)) => Some(c.max(g)),
+                (Some(c), None) => Some(c),
+                (None, Some(g)) => Some(g),
+                (None, None) => None,
+            };
+            let res = fan::apply_fan_control(self.smc.as_ref(), &snap.fan.fans, mode, max_temp);
+            if res.is_ok() {
+                self.fan_override_count = if matches!(mode, FanControlMode::Auto) {
+                    0
+                } else {
+                    snap.fan.fans.len()
+                };
+            }
+            res
+        }
+
+        pub fn restore_fans_auto(&mut self) {
+            if self.fan_override_count > 0 {
+                fan::restore_fans_auto(self.smc.as_ref(), self.fan_override_count);
+                self.fan_override_count = 0;
             }
         }
 
@@ -215,6 +246,12 @@ mod macos_collector {
                 snap.top_processes = procs;
                 snap.listening_ports = ports;
             }
+        }
+    }
+
+    impl Drop for SystemCollector {
+        fn drop(&mut self) {
+            self.restore_fans_auto();
         }
     }
 }

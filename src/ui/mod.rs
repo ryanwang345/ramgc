@@ -9,14 +9,16 @@ use crate::collectors::disk::scan_dev_junk;
 use crate::collectors::ram::inspect_process;
 use crate::collectors::SystemCollector;
 use crate::config::AppConfig;
-use crate::state::{format_gib, DevJunkEntry, ProcessGroup, SystemSnapshot, TelemetryHistory};
-use crate::ui::actions::{HitMap, ProcFilterPreset, UiAction};
+use crate::state::{
+    format_gib, DevJunkEntry, FanControlMode, ProcessGroup, SystemSnapshot, TelemetryHistory,
+};
+use crate::ui::actions::{HitMap, ProcFilterPreset, SortMode, UiAction};
 use crate::ui::cards::{render_dashboard, FocusCard, ToastKind};
 use crate::ui::i18n::Lang;
 use crate::ui::modals::{
-    render_cpu_modal, render_disk_modal, render_gpu_modal, render_help_modal, render_net_modal,
-    render_ram_modal, render_system_modal, ConfirmSignalRequest, FreeUpBanner, RamInspectTarget,
-    RamModalContext, SortMode,
+    render_cpu_modal, render_disk_modal, render_fan_modal, render_gpu_modal, render_help_modal,
+    render_net_modal, render_ram_modal, render_system_modal, ConfirmSignalRequest, FreeUpBanner,
+    RamInspectTarget, RamModalContext,
 };
 use crate::ui::theme::ThemeKind;
 use crossterm::event::{
@@ -54,6 +56,7 @@ enum ActiveModal {
     RamFreeUp,
     DiskDetail,
     NetDetail,
+    FanControl,
     SystemInfo,
     HelpGuide,
 }
@@ -122,6 +125,7 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
     let mut help_scroll: u16 = 0;
     let mut checked_pids: HashSet<i32> = HashSet::new();
     let mut sort_mode = SortMode::Memory;
+    let mut sort_asc = false;
     // Default to App Group Mode so beginners recognize familiar apps (Chrome, VS Code, Ollama)
     let mut group_mode = true;
     let mut filter_preset = ProcFilterPreset::All;
@@ -131,6 +135,9 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
     let mut filtering = false;
     let mut toast: Option<(String, ToastKind, Instant)> = None;
     let mut ram_banner: Option<FreeUpBanner> = None;
+    let mut fan_mode = FanControlMode::Auto;
+    let mut fan_manual_pct: u8 = 70;
+    let mut fan_status: Option<(String, ToastKind)> = None;
     let mut session_freed_bytes: u64 = 0;
     let mut last_alert_notify: Option<Instant> = None;
 
@@ -164,11 +171,12 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                 &snapshot,
                 filter_preset,
                 sort_mode,
+                sort_asc,
                 &filter,
                 &mut proc_indices,
             );
             if group_mode {
-                build_process_groups(&snapshot, &proc_indices, sort_mode, &mut proc_groups);
+                build_process_groups(&snapshot, &proc_indices, sort_mode, sort_asc, &mut proc_groups);
             } else {
                 proc_groups.clear();
             }
@@ -246,6 +254,7 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                             preset: filter_preset,
                             checked_pids: &checked_pids,
                             sort_mode,
+                            sort_asc,
                             filter: &filter,
                             filtering,
                             banner: ram_banner.as_ref(),
@@ -286,6 +295,19 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                             lang,
                             &theme,
                             toast_ref,
+                            &mut hits,
+                        );
+                    }
+                    ActiveModal::FanControl => {
+                        let fs_ref = fan_status.as_ref().map(|(s, k)| (s.as_str(), *k));
+                        render_fan_modal(
+                            f,
+                            area,
+                            &snapshot,
+                            fan_mode,
+                            fs_ref,
+                            lang,
+                            &theme,
                             &mut hits,
                         );
                     }
@@ -365,7 +387,8 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                                 }
                                 KeyCode::Enter => {
                                     pending_action = match focus {
-                                        FocusCard::Cpu | FocusCard::Fan => Some(UiAction::OpenCpu),
+                                        FocusCard::Cpu => Some(UiAction::OpenCpu),
+                                        FocusCard::Fan => Some(UiAction::OpenFan),
                                         FocusCard::Gpu => Some(UiAction::OpenGpu),
                                         FocusCard::Ram => Some(UiAction::OpenRam),
                                         FocusCard::Disk => Some(UiAction::OpenDisk),
@@ -387,6 +410,9 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                                 }
                                 KeyCode::Char('n') | KeyCode::Char('5') => {
                                     pending_action = Some(UiAction::OpenNet)
+                                }
+                                KeyCode::Char('v') => {
+                                    pending_action = Some(UiAction::OpenFan)
                                 }
                                 KeyCode::Char('o') | KeyCode::Char('7') => {
                                     pending_action = Some(UiAction::OpenSystem)
@@ -603,6 +629,30 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                             KeyCode::Char('k') => pending_action = Some(UiAction::NetTermPort),
                             _ => {}
                         },
+                        ActiveModal::FanControl => match key.code {
+                            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') => {
+                                pending_action = Some(UiAction::CloseModal)
+                            }
+                            KeyCode::Char('1') | KeyCode::Char('a') => {
+                                pending_action = Some(UiAction::FanSetAuto)
+                            }
+                            KeyCode::Char('2') | KeyCode::Char('s') => {
+                                pending_action = Some(UiAction::FanSetSmart)
+                            }
+                            KeyCode::Char('3') | KeyCode::Char('b') => {
+                                pending_action = Some(UiAction::FanSetBoost)
+                            }
+                            KeyCode::Char('4') | KeyCode::Char('m') => {
+                                pending_action = Some(UiAction::FanSetManual)
+                            }
+                            KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Right | KeyCode::Up => {
+                                pending_action = Some(UiAction::FanStepUp)
+                            }
+                            KeyCode::Char('-') | KeyCode::Char('_') | KeyCode::Left | KeyCode::Down => {
+                                pending_action = Some(UiAction::FanStepDown)
+                            }
+                            _ => {}
+                        },
                     }
                     }
                 }
@@ -788,6 +838,81 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                     modal = ActiveModal::NetDetail;
                     selected_port = 0;
                 }
+                UiAction::OpenFan => {
+                    fan_status = None;
+                    modal = ActiveModal::FanControl;
+                }
+                UiAction::FanSetAuto => {
+                    match collector.apply_fan_control(&snapshot, FanControlMode::Auto) {
+                        Ok(msg) => {
+                            fan_mode = FanControlMode::Auto;
+                            fan_status = Some((format!("✓ {}", msg), ToastKind::Success));
+                        }
+                        Err(e) => {
+                            fan_status = Some((e, ToastKind::Warn));
+                        }
+                    }
+                }
+                UiAction::FanSetSmart => {
+                    match collector.apply_fan_control(&snapshot, FanControlMode::Smart) {
+                        Ok(msg) => {
+                            fan_mode = FanControlMode::Smart;
+                            fan_status = Some((format!("✓ {}", msg), ToastKind::Success));
+                        }
+                        Err(e) => {
+                            fan_status = Some((e, ToastKind::Warn));
+                        }
+                    }
+                }
+                UiAction::FanSetBoost => {
+                    match collector.apply_fan_control(&snapshot, FanControlMode::Boost) {
+                        Ok(msg) => {
+                            fan_mode = FanControlMode::Boost;
+                            fan_status = Some((format!("✓ {}", msg), ToastKind::Success));
+                        }
+                        Err(e) => {
+                            fan_status = Some((e, ToastKind::Warn));
+                        }
+                    }
+                }
+                UiAction::FanSetManual => {
+                    let target = FanControlMode::Manual(fan_manual_pct);
+                    match collector.apply_fan_control(&snapshot, target) {
+                        Ok(msg) => {
+                            fan_mode = target;
+                            fan_status = Some((format!("✓ {}", msg), ToastKind::Success));
+                        }
+                        Err(e) => {
+                            fan_status = Some((e, ToastKind::Warn));
+                        }
+                    }
+                }
+                UiAction::FanStepUp => {
+                    fan_manual_pct = (fan_manual_pct.saturating_add(10)).min(100);
+                    let target = FanControlMode::Manual(fan_manual_pct);
+                    match collector.apply_fan_control(&snapshot, target) {
+                        Ok(msg) => {
+                            fan_mode = target;
+                            fan_status = Some((format!("✓ {}", msg), ToastKind::Success));
+                        }
+                        Err(e) => {
+                            fan_status = Some((e, ToastKind::Warn));
+                        }
+                    }
+                }
+                UiAction::FanStepDown => {
+                    fan_manual_pct = fan_manual_pct.saturating_sub(10).max(20);
+                    let target = FanControlMode::Manual(fan_manual_pct);
+                    match collector.apply_fan_control(&snapshot, target) {
+                        Ok(msg) => {
+                            fan_mode = target;
+                            fan_status = Some((format!("✓ {}", msg), ToastKind::Success));
+                        }
+                        Err(e) => {
+                            fan_status = Some((e, ToastKind::Warn));
+                        }
+                    }
+                }
                 UiAction::OpenSystem => {
                     sys_scroll = 0;
                     modal = ActiveModal::SystemInfo;
@@ -918,8 +1043,26 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                         SortMode::Memory => SortMode::Cpu,
                         SortMode::Cpu => SortMode::DiskIo,
                         SortMode::DiskIo => SortMode::Growth,
-                        SortMode::Growth => SortMode::Memory,
+                        SortMode::Growth => SortMode::PidOrTasks,
+                        SortMode::PidOrTasks => SortMode::User,
+                        SortMode::User => SortMode::Command,
+                        SortMode::Command => SortMode::Ports,
+                        SortMode::Ports => SortMode::Memory,
                     };
+                    sort_asc = matches!(sort_mode, SortMode::User | SortMode::Command | SortMode::Ports);
+                    selected_proc = 0;
+                }
+                UiAction::RamSortBy(target) => {
+                    if sort_mode == target {
+                        sort_asc = !sort_asc;
+                    } else {
+                        sort_mode = target;
+                        sort_asc = matches!(
+                            target,
+                            SortMode::User | SortMode::Command | SortMode::Ports
+                        );
+                    }
+                    selected_proc = 0;
                 }
                 UiAction::RamStartFilter => filtering = true,
                 UiAction::RamTerm => {
@@ -1113,6 +1256,14 @@ pub fn run_tui(opts: TuiOptions) -> io::Result<()> {
                 let refresh_procs =
                     matches!(modal, ActiveModal::RamFreeUp | ActiveModal::NetDetail);
                 collector.update_in_place(&mut snapshot, refresh_procs);
+                // Keep Smart thermal curve & >=92°C safety override updated live every tick
+                if !matches!(fan_mode, FanControlMode::Auto) {
+                    if let Ok(msg) = collector.apply_fan_control(&snapshot, fan_mode) {
+                        if modal == ActiveModal::FanControl {
+                            fan_status = Some((format!("✓ {}", msg), ToastKind::Success));
+                        }
+                    }
+                }
                 history.push(&snapshot);
                 dirty = true;
 
@@ -1515,6 +1666,7 @@ fn fill_visible_proc_indices(
     snap: &SystemSnapshot,
     preset: ProcFilterPreset,
     sort_mode: SortMode,
+    sort_asc: bool,
     filter: &str,
     out: &mut Vec<usize>,
 ) {
@@ -1535,45 +1687,39 @@ fn fill_visible_proc_indices(
         }
     }
 
-    match sort_mode {
-        SortMode::Memory => out.sort_by(|&a, &b| {
-            snap.top_processes[b]
-                .phys_footprint
-                .cmp(&snap.top_processes[a].phys_footprint)
-        }),
-        SortMode::Cpu => out.sort_by(|&a, &b| {
-            snap.top_processes[b]
+    out.sort_by(|&a, &b| {
+        let pa = &snap.top_processes[a];
+        let pb = &snap.top_processes[b];
+        let ord = match sort_mode {
+            SortMode::Memory => pa.phys_footprint.cmp(&pb.phys_footprint),
+            SortMode::Cpu => pa
                 .cpu_pct
-                .partial_cmp(&snap.top_processes[a].cpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    snap.top_processes[b]
-                        .phys_footprint
-                        .cmp(&snap.top_processes[a].phys_footprint)
-                })
-        }),
-        SortMode::DiskIo => out.sort_by(|&a, &b| {
-            let io_a = snap.top_processes[a].disk_read_bps + snap.top_processes[a].disk_write_bps;
-            let io_b = snap.top_processes[b].disk_read_bps + snap.top_processes[b].disk_write_bps;
-            io_b.partial_cmp(&io_a)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    snap.top_processes[b]
-                        .phys_footprint
-                        .cmp(&snap.top_processes[a].phys_footprint)
-                })
-        }),
-        SortMode::Growth => out.sort_by(|&a, &b| {
-            snap.top_processes[b]
-                .mem_delta_bytes
-                .cmp(&snap.top_processes[a].mem_delta_bytes)
-                .then_with(|| {
-                    snap.top_processes[b]
-                        .phys_footprint
-                        .cmp(&snap.top_processes[a].phys_footprint)
-                })
-        }),
-    }
+                .partial_cmp(&pb.cpu_pct)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            SortMode::DiskIo => {
+                let io_a = pa.disk_read_bps + pa.disk_write_bps;
+                let io_b = pb.disk_read_bps + pb.disk_write_bps;
+                io_a.partial_cmp(&io_b).unwrap_or(std::cmp::Ordering::Equal)
+            }
+            SortMode::Growth => pa.mem_delta_bytes.cmp(&pb.mem_delta_bytes),
+            SortMode::PidOrTasks => pa.pid.cmp(&pb.pid),
+            SortMode::User => pa
+                .user
+                .to_ascii_lowercase()
+                .cmp(&pb.user.to_ascii_lowercase()),
+            SortMode::Command => pa
+                .name
+                .to_ascii_lowercase()
+                .cmp(&pb.name.to_ascii_lowercase()),
+            SortMode::Ports => {
+                let port_a = pa.ports.first().copied().unwrap_or(u16::MAX);
+                let port_b = pb.ports.first().copied().unwrap_or(u16::MAX);
+                port_a.cmp(&port_b)
+            }
+        };
+        let directed = if sort_asc { ord } else { ord.reverse() };
+        directed.then_with(|| pb.phys_footprint.cmp(&pa.phys_footprint))
+    });
 }
 
 /// Aggregate visible processes into macOS App Family groups (e.g. Chrome + all Renderer/GPU helpers).
@@ -1581,6 +1727,7 @@ pub fn build_process_groups(
     snap: &SystemSnapshot,
     proc_indices: &[usize],
     sort_mode: SortMode,
+    sort_asc: bool,
     out: &mut Vec<ProcessGroup>,
 ) {
     out.clear();
@@ -1647,26 +1794,36 @@ pub fn build_process_groups(
         }
     }
 
-    match sort_mode {
-        SortMode::Memory => out.sort_by(|a, b| b.total_footprint.cmp(&a.total_footprint)),
-        SortMode::Cpu => out.sort_by(|a, b| {
-            b.total_cpu_pct
-                .partial_cmp(&a.total_cpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.total_footprint.cmp(&a.total_footprint))
-        }),
-        SortMode::DiskIo => out.sort_by(|a, b| {
-            b.total_disk_io_bps
-                .partial_cmp(&a.total_disk_io_bps)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.total_footprint.cmp(&a.total_footprint))
-        }),
-        SortMode::Growth => out.sort_by(|a, b| {
-            b.total_mem_delta_bytes
-                .cmp(&a.total_mem_delta_bytes)
-                .then_with(|| b.total_footprint.cmp(&a.total_footprint))
-        }),
-    }
+    out.sort_by(|a, b| {
+        let ord = match sort_mode {
+            SortMode::Memory => a.total_footprint.cmp(&b.total_footprint),
+            SortMode::Cpu => a
+                .total_cpu_pct
+                .partial_cmp(&b.total_cpu_pct)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            SortMode::DiskIo => a
+                .total_disk_io_bps
+                .partial_cmp(&b.total_disk_io_bps)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            SortMode::Growth => a.total_mem_delta_bytes.cmp(&b.total_mem_delta_bytes),
+            SortMode::PidOrTasks => a.pids.len().cmp(&b.pids.len()),
+            SortMode::User => a
+                .user
+                .to_ascii_lowercase()
+                .cmp(&b.user.to_ascii_lowercase()),
+            SortMode::Command => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase()),
+            SortMode::Ports => {
+                let port_a = a.ports.first().copied().unwrap_or(u16::MAX);
+                let port_b = b.ports.first().copied().unwrap_or(u16::MAX);
+                port_a.cmp(&port_b)
+            }
+        };
+        let directed = if sort_asc { ord } else { ord.reverse() };
+        directed.then_with(|| b.total_footprint.cmp(&a.total_footprint))
+    });
 }
 
 fn start_junk_scan(tx: &mpsc::Sender<Vec<DevJunkEntry>>, scanning: &mut bool) {
@@ -1798,7 +1955,10 @@ mod tests {
                 fans: vec![FanInfo {
                     index: 0,
                     rpm: 2150.0,
+                    min_rpm: Some(1200.0),
                     max_rpm: Some(5500.0),
+                    target_rpm: Some(2200.0),
+                    manual_mode: false,
                 }],
             },
             net: NetMetrics {
@@ -1991,9 +2151,9 @@ mod tests {
             size_bytes: 1_500_000_000,
         }];
         let mut proc_indices = Vec::new();
-        fill_visible_proc_indices(&snap, ProcFilterPreset::All, SortMode::Memory, "", &mut proc_indices);
+        fill_visible_proc_indices(&snap, ProcFilterPreset::All, SortMode::Memory, false, "", &mut proc_indices);
         let mut proc_groups = Vec::new();
-        build_process_groups(&snap, &proc_indices, SortMode::Memory, &mut proc_groups);
+        build_process_groups(&snap, &proc_indices, SortMode::Memory, false, &mut proc_groups);
         let checked = HashSet::from([4821]);
         let inspect_sample = RamInspectTarget::Process {
             pid: 4821,
@@ -2085,6 +2245,7 @@ mod tests {
                         preset: ProcFilterPreset::All,
                         checked_pids: &checked,
                         sort_mode: SortMode::Memory,
+                        sort_asc: false,
                         filter: "",
                         filtering: false,
                         banner: None,
@@ -2120,6 +2281,7 @@ mod tests {
                     preset: ProcFilterPreset::All,
                     checked_pids: &checked,
                     sort_mode: SortMode::Memory,
+                    sort_asc: false,
                     filter: "",
                     filtering: false,
                     banner: None,
@@ -2216,18 +2378,18 @@ mod tests {
 
         // Verify AI & VM filter presets
         let mut idx = Vec::new();
-        fill_visible_proc_indices(&snap, ProcFilterPreset::Ai, SortMode::Memory, "", &mut idx);
+        fill_visible_proc_indices(&snap, ProcFilterPreset::Ai, SortMode::Memory, false, "", &mut idx);
         assert_eq!(idx.len(), 1);
         assert_eq!(snap.top_processes[idx[0]].name, "ollama_llama_server");
 
-        fill_visible_proc_indices(&snap, ProcFilterPreset::Vm, SortMode::Memory, "", &mut idx);
+        fill_visible_proc_indices(&snap, ProcFilterPreset::Vm, SortMode::Memory, false, "", &mut idx);
         assert_eq!(idx.len(), 1);
         assert_eq!(snap.top_processes[idx[0]].name, "OrbStack Helper");
 
         // Verify Chrome grouping merges both Chrome processes
-        fill_visible_proc_indices(&snap, ProcFilterPreset::All, SortMode::Memory, "", &mut idx);
+        fill_visible_proc_indices(&snap, ProcFilterPreset::All, SortMode::Memory, false, "", &mut idx);
         let mut groups = Vec::new();
-        build_process_groups(&snap, &idx, SortMode::Memory, &mut groups);
+        build_process_groups(&snap, &idx, SortMode::Memory, false, &mut groups);
         let chrome = groups.iter().find(|g| g.name == "Google Chrome").unwrap();
         assert_eq!(chrome.pids.len(), 2);
         assert_eq!(chrome.total_footprint, 2_400_000_000);
@@ -2240,17 +2402,26 @@ mod tests {
         assert_ne!(info.cmdline, "-");
         assert!(info.thread_count.unwrap_or(0) >= 1);
 
-        // Verify 4-way sorting (Memory, Cpu, DiskIo, Growth) on flat & grouped views
-        fill_visible_proc_indices(&snap, ProcFilterPreset::All, SortMode::DiskIo, "", &mut idx);
+        // Verify multi-column sorting (DiskIo, Growth, PidOrTasks, User, Command, asc/desc)
+        fill_visible_proc_indices(&snap, ProcFilterPreset::All, SortMode::DiskIo, false, "", &mut idx);
         assert_eq!(snap.top_processes[idx[0]].name, "OrbStack Helper");
-        build_process_groups(&snap, &idx, SortMode::DiskIo, &mut groups);
+        build_process_groups(&snap, &idx, SortMode::DiskIo, false, &mut groups);
         assert_eq!(groups[0].name, "OrbStack");
 
-        fill_visible_proc_indices(&snap, ProcFilterPreset::All, SortMode::Growth, "", &mut idx);
+        fill_visible_proc_indices(&snap, ProcFilterPreset::All, SortMode::Growth, false, "", &mut idx);
         assert_eq!(snap.top_processes[idx[0]].name, "Google Chrome Helper (Renderer)");
-        build_process_groups(&snap, &idx, SortMode::Growth, &mut groups);
+        build_process_groups(&snap, &idx, SortMode::Growth, false, &mut groups);
         assert_eq!(groups[0].name, "Google Chrome");
         assert_eq!(groups[0].total_mem_delta_bytes, 220_000_000);
+
+        build_process_groups(&snap, &idx, SortMode::PidOrTasks, false, &mut groups);
+        assert_eq!(groups[0].name, "Google Chrome"); // 2 tasks > 1 task
+
+        build_process_groups(&snap, &idx, SortMode::User, true, &mut groups);
+        assert_eq!(groups[0].user, "_windowserver"); // '_' sorts before 'd'
+
+        build_process_groups(&snap, &idx, SortMode::Command, true, &mut groups);
+        assert_eq!(groups[0].name, "Google Chrome"); // 'G' first alphabetically
     }
 
     #[test]
@@ -2270,9 +2441,9 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
 
         let mut proc_indices = Vec::new();
-        fill_visible_proc_indices(&snap, ProcFilterPreset::All, SortMode::Memory, "", &mut proc_indices);
+        fill_visible_proc_indices(&snap, ProcFilterPreset::All, SortMode::Memory, false, "", &mut proc_indices);
         let mut proc_groups = Vec::new();
-        build_process_groups(&snap, &proc_indices, SortMode::Memory, &mut proc_groups);
+        build_process_groups(&snap, &proc_indices, SortMode::Memory, false, &mut proc_groups);
         let checked = HashSet::from([4821]);
         let mut ram_ts = TableState::default().with_selected(Some(0));
 
@@ -2283,6 +2454,7 @@ mod tests {
             preset: ProcFilterPreset::All,
             checked_pids: &checked,
             sort_mode: SortMode::Memory,
+            sort_asc: false,
             filter: "",
             filtering: false,
             banner: None,
@@ -2348,9 +2520,9 @@ mod tests {
             size_bytes: 1_500_000_000,
         }];
         let mut proc_indices = Vec::new();
-        fill_visible_proc_indices(&snap, ProcFilterPreset::All, SortMode::Memory, "", &mut proc_indices);
+        fill_visible_proc_indices(&snap, ProcFilterPreset::All, SortMode::Memory, false, "", &mut proc_indices);
         let mut proc_groups = Vec::new();
-        build_process_groups(&snap, &proc_indices, SortMode::Memory, &mut proc_groups);
+        build_process_groups(&snap, &proc_indices, SortMode::Memory, false, &mut proc_groups);
         let checked = HashSet::new();
         let inspect_sample = RamInspectTarget::Process {
             pid: 4821,
@@ -2418,6 +2590,7 @@ mod tests {
             preset: ProcFilterPreset::All,
             checked_pids: &checked,
             sort_mode: SortMode::Memory,
+            sort_asc: false,
             filter: "",
             filtering: false,
             banner: None,

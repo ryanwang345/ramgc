@@ -6,8 +6,8 @@ use crate::collectors::linux_parse::{
 };
 use crate::collectors::osinfo::{collect_os_info, resolve_uid_name};
 use crate::state::{
-    BatteryMetrics, CpuMetrics, DevJunkEntry, DiskMetrics, FanInfo, FanMetrics, GpuMetrics,
-    ListeningPort, MemoryPressure, NetInterfaceInfo, NetMetrics, OsInfo, ProcessEntry,
+    BatteryMetrics, CpuMetrics, DevJunkEntry, DiskMetrics, FanControlMode, FanInfo, FanMetrics,
+    GpuMetrics, ListeningPort, MemoryPressure, NetInterfaceInfo, NetMetrics, OsInfo, ProcessEntry,
     ProcessInspectInfo, RamMetrics, SystemSnapshot, ThermalState, VolumeInfo,
 };
 use std::collections::{HashMap, HashSet};
@@ -50,6 +50,7 @@ pub struct SystemCollector {
     os: Option<OsInfo>,
     cached_battery: Option<BatteryMetrics>,
     last_battery_poll: Option<Instant>,
+    fan_override_active: bool,
 }
 
 impl SystemCollector {
@@ -67,6 +68,32 @@ impl SystemCollector {
             os: None,
             cached_battery: None,
             last_battery_poll: None,
+            fan_override_active: false,
+        }
+    }
+
+    pub fn apply_fan_control(
+        &mut self,
+        snap: &SystemSnapshot,
+        mode: FanControlMode,
+    ) -> Result<String, String> {
+        let max_temp = match (snap.cpu.temp_c, snap.gpu.temp_c) {
+            (Some(c), Some(g)) => Some(c.max(g)),
+            (Some(c), None) => Some(c),
+            (None, Some(g)) => Some(g),
+            (None, None) => None,
+        };
+        let res = apply_linux_fan_control(mode, max_temp);
+        if res.is_ok() {
+            self.fan_override_active = !matches!(mode, FanControlMode::Auto);
+        }
+        res
+    }
+
+    pub fn restore_fans_auto(&mut self) {
+        if self.fan_override_active {
+            let _ = apply_linux_fan_control(FanControlMode::Auto, None);
+            self.fan_override_active = false;
         }
     }
 
@@ -133,6 +160,12 @@ impl SystemCollector {
             snap.top_processes = procs;
             snap.listening_ports = ports;
         }
+    }
+}
+
+impl Drop for SystemCollector {
+    fn drop(&mut self) {
+        self.restore_fans_auto();
     }
 }
 
@@ -694,14 +727,25 @@ fn sample_linux_fans() -> FanMetrics {
             if let Ok(raw) = fs::read_to_string(&input_p) {
                 if let Ok(rpm) = raw.trim().parse::<f32>() {
                     if (0.0..20_000.0).contains(&rpm) {
+                        let min_rpm = fs::read_to_string(p.join(format!("fan{}_min", n)))
+                            .ok()
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .filter(|&v| v >= 0.0 && v < 20_000.0);
                         let max_rpm = fs::read_to_string(p.join(format!("fan{}_max", n)))
                             .ok()
                             .and_then(|s| s.trim().parse::<f32>().ok())
                             .filter(|&v| v > 100.0 && v < 20_000.0);
+                        let manual_mode = fs::read_to_string(p.join(format!("pwm{}_enable", n)))
+                            .ok()
+                            .map(|s| s.trim() == "1")
+                            .unwrap_or(false);
                         fans.push(FanInfo {
                             index: fans.len(),
                             rpm,
+                            min_rpm,
                             max_rpm,
+                            target_rpm: None,
+                            manual_mode,
                         });
                     }
                 }
@@ -709,6 +753,64 @@ fn sample_linux_fans() -> FanMetrics {
         }
     }
     FanMetrics { fans }
+}
+
+fn linux_smart_curve_pct(max_temp_c: Option<f32>) -> u8 {
+    let Some(t) = max_temp_c else {
+        return 45;
+    };
+    if t <= 48.0 {
+        25
+    } else if t >= 80.0 {
+        100
+    } else {
+        let frac = (t - 48.0) / (80.0 - 48.0);
+        (25.0 + frac * 75.0).round().clamp(25.0, 100.0) as u8
+    }
+}
+
+fn apply_linux_fan_control(mode: FanControlMode, max_temp_c: Option<f32>) -> Result<String, String> {
+    let Ok(entries) = fs::read_dir("/sys/class/hwmon") else {
+        return Err("No /sys/class/hwmon fan controllers found".to_string());
+    };
+    let mut pwm_paths = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        for n in 1..=4usize {
+            let pwm = p.join(format!("pwm{}", n));
+            let en = p.join(format!("pwm{}_enable", n));
+            if pwm.exists() && en.exists() {
+                pwm_paths.push((en, pwm));
+            }
+        }
+    }
+    if pwm_paths.is_empty() {
+        return Err("No controllable PWM fan found (VM or unsupported hwmon)".to_string());
+    }
+    if matches!(mode, FanControlMode::Auto) {
+        for (en, _) in &pwm_paths {
+            fs::write(en, "2").map_err(|_| "Root required — run `sudo vitals` to control fan speed".to_string())?;
+        }
+        return Ok("Restored Linux Auto PWM fan control".to_string());
+    }
+    let thermal_override = max_temp_c.map(|t| t >= 92.0).unwrap_or(false);
+    let pct = if thermal_override {
+        100u8
+    } else {
+        match mode {
+            FanControlMode::Auto => 0,
+            FanControlMode::Smart => linux_smart_curve_pct(max_temp_c),
+            FanControlMode::Boost => 100,
+            FanControlMode::Manual(p) => p.clamp(20, 100),
+        }
+    };
+    let pwm_val = ((pct as f32 / 100.0) * 255.0).round() as u8;
+    for (en, pwm) in &pwm_paths {
+        fs::write(en, "1").map_err(|_| "Root required — run `sudo vitals` to control fan speed".to_string())?;
+        fs::write(pwm, format!("{}\n", pwm_val))
+            .map_err(|_| "Root required — run `sudo vitals` to control fan speed".to_string())?;
+    }
+    Ok(format!("{} -> {}% (PWM {}/255)", mode.label(false), pct, pwm_val))
 }
 
 pub struct RamCollector {
