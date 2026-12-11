@@ -1,3 +1,4 @@
+use crate::collectors::smart_curve_pct;
 use crate::collectors::smc::SmcConnection;
 use crate::state::{FanControlMode, FanInfo, FanMetrics};
 
@@ -49,23 +50,6 @@ pub fn sample_fans(smc: Option<&SmcConnection>) -> FanMetrics {
         }
     }
     FanMetrics { fans }
-}
-
-/// Compute smart cooling target percentage (0..=100) from current max silicon temperature.
-/// More proactive than macOS's silent-biased default curve so gaming/compiling stays cool.
-pub fn smart_curve_pct(max_temp_c: Option<f32>) -> u8 {
-    let Some(t) = max_temp_c else {
-        return 45;
-    };
-    if t <= 48.0 {
-        25
-    } else if t >= 80.0 {
-        100
-    } else {
-        // Smooth linear ramp 25% -> 100% across 48°C..80°C
-        let frac = (t - 48.0) / (80.0 - 48.0);
-        (25.0 + frac * 75.0).round().clamp(25.0, 100.0) as u8
-    }
 }
 
 /// Apply the requested fan control mode to all detected macOS fans via AppleSMC.

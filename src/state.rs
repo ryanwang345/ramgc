@@ -1,3 +1,6 @@
+//! Platform-agnostic telemetry data structures, fixed-capacity ring buffers,
+//! and human-readable unit formatters shared by CLI, collectors, and TUI.
+
 use serde::Serialize;
 
 pub const HISTORY_LEN: usize = 60;

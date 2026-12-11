@@ -1,5 +1,28 @@
+//! OS-specific telemetry collectors behind a unified [`SystemCollector`] facade.
+//!
+//! - **macOS**: native `IOKit`, `AppleSMC`, `Mach` host stats, and `libproc` (zero external shells
+//!   except a 2s-cached `/bin/ps` for cross-user `root` process visibility without `sudo`).
+//! - **Linux**: pure `/proc` and `/sys` readers (`linux/` + pure parsers in `linux_parse.rs`).
+
 pub mod linux_parse;
 pub mod osinfo;
+
+/// Shared smart-cooling thermal curve (percentage `25..=100` from max silicon °C).
+/// Single source of truth used by both macOS AppleSMC and Linux `hwmon` PWM fan controllers.
+pub fn smart_curve_pct(max_temp_c: Option<f32>) -> u8 {
+    let Some(t) = max_temp_c else {
+        return 45;
+    };
+    if t <= 48.0 {
+        25
+    } else if t >= 80.0 {
+        100
+    } else {
+        // Smooth linear ramp 25% -> 100% across 48°C..80°C
+        let frac = (t - 48.0) / (80.0 - 48.0);
+        (25.0 + frac * 75.0).round().clamp(25.0, 100.0) as u8
+    }
+}
 
 #[cfg(target_os = "macos")]
 pub mod battery;
