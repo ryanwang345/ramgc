@@ -936,17 +936,31 @@ impl TuiApp {
             }
             UiAction::OpenFan => {
                 self.fan.status = None;
+                if !matches!(self.fan.mode, FanControlMode::Manual(_)) {
+                    self.fan.manual_pct = self.current_fan_pct();
+                }
                 self.modal = ActiveModal::FanControl;
             }
             UiAction::FanSetAuto => self.set_fan_mode(FanControlMode::Auto),
             UiAction::FanSetSmart => self.set_fan_mode(FanControlMode::Smart),
             UiAction::FanSetBoost => self.set_fan_mode(FanControlMode::Boost),
-            UiAction::FanSetManual => self.set_fan_mode(FanControlMode::Manual(self.fan.manual_pct)),
+            UiAction::FanSetManual => {
+                if !matches!(self.fan.mode, FanControlMode::Manual(_)) {
+                    self.fan.manual_pct = self.current_fan_pct();
+                }
+                self.set_fan_mode(FanControlMode::Manual(self.fan.manual_pct));
+            }
             UiAction::FanStepUp => {
+                if !matches!(self.fan.mode, FanControlMode::Manual(_)) {
+                    self.fan.manual_pct = self.current_fan_pct();
+                }
                 self.fan.manual_pct = self.fan.manual_pct.saturating_add(10).min(100);
                 self.set_fan_mode(FanControlMode::Manual(self.fan.manual_pct));
             }
             UiAction::FanStepDown => {
+                if !matches!(self.fan.mode, FanControlMode::Manual(_)) {
+                    self.fan.manual_pct = self.current_fan_pct();
+                }
                 self.fan.manual_pct = self.fan.manual_pct.saturating_sub(10).max(20);
                 self.set_fan_mode(FanControlMode::Manual(self.fan.manual_pct));
             }
@@ -1146,6 +1160,18 @@ impl TuiApp {
                 libc::malloc_trim(0);
             }
         }
+    }
+
+    fn current_fan_pct(&self) -> u8 {
+        self.snapshot
+            .fan
+            .fans
+            .first()
+            .map(|f| {
+                let max_r = f.max_rpm.unwrap_or(5500.0).max(1.0);
+                ((f.rpm / max_r) * 100.0).round().clamp(20.0, 100.0) as u8
+            })
+            .unwrap_or(30)
     }
 
     fn set_fan_mode(&mut self, target: FanControlMode) {

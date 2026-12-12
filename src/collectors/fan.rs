@@ -104,7 +104,8 @@ pub fn apply_fan_control(
     for fan in fans {
         let min_r = fan.min_rpm.unwrap_or(1000.0).max(800.0);
         let max_r = fan.max_rpm.unwrap_or(5500.0).max(min_r + 500.0);
-        let target_rpm = min_r + (max_r - min_r) * (target_pct as f32 / 100.0);
+        // Scale against max_rpm so requested % matches displayed (rpm / max_rpm) 1:1
+        let target_rpm = (max_r * (target_pct as f32 / 100.0)).clamp(min_r, max_r);
         let md_lo = format!("F{}md", fan.index);
         let md_hi = format!("F{}Md", fan.index);
         let tg_key = format!("F{}Tg", fan.index);
