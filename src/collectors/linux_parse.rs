@@ -514,8 +514,8 @@ pub fn parse_proc_mounts(raw: &str) -> Vec<(String, String, String)> {
     out
 }
 
-/// Parse `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits`
-pub fn parse_nvidia_smi_csv(raw: &str) -> Option<(String, f32, u64, u64, Option<f32>)> {
+/// Parse `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu[,power.draw] --format=csv,noheader,nounits`
+pub fn parse_nvidia_smi_csv(raw: &str) -> Option<(String, f32, u64, u64, Option<f32>, Option<f32>)> {
     let line = raw.lines().find(|l| !l.trim().is_empty())?;
     let cols: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
     if cols.len() < 5 {
@@ -526,12 +526,17 @@ pub fn parse_nvidia_smi_csv(raw: &str) -> Option<(String, f32, u64, u64, Option<
     let mem_used_mb = cols[2].parse::<u64>().unwrap_or(0);
     let mem_total_mb = cols[3].parse::<u64>().unwrap_or(0);
     let temp = cols[4].parse::<f32>().ok().filter(|&t| t > 0.0 && t < 130.0);
+    let power_w = cols
+        .get(5)
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|&w| (0.0..2000.0).contains(&w));
     Some((
         name,
         util,
         mem_used_mb.saturating_mul(1024 * 1024),
         mem_total_mb.saturating_mul(1024 * 1024),
         temp,
+        power_w,
     ))
 }
 
@@ -632,13 +637,14 @@ overlay /var/lib/docker/overlay2/abc/merged overlay rw 0 0
         assert_eq!(socks[1].bind_addr, "0.0.0.0");
         assert_eq!(socks[1].port, 80);
 
-        let smi = "NVIDIA H100 80GB HBM3, 74, 42100, 81559, 61\n";
-        let (name, util, used, tot, temp) = parse_nvidia_smi_csv(smi).unwrap();
+        let smi = "NVIDIA H100 80GB HBM3, 74, 42100, 81559, 61, 315.4\n";
+        let (name, util, used, tot, temp, pwr) = parse_nvidia_smi_csv(smi).unwrap();
         assert_eq!(name, "NVIDIA H100 80GB HBM3");
         assert_eq!(util, 74.0);
         assert_eq!(used, 42100 * 1024 * 1024);
         assert_eq!(tot, 81559 * 1024 * 1024);
         assert_eq!(temp, Some(61.0));
+        assert_eq!(pwr, Some(315.4));
     }
 
     #[test]

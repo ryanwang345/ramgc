@@ -2,7 +2,8 @@
 
 use super::chrome::battery_meta_str;
 use super::{
-    gpu_fallback_badge, render_split_line, render_split_line_widget, FocusCard, FAN_SPINNER,
+    gpu_fallback_badge, render_split_line, render_split_line_right_spans, render_split_line_widget,
+    FocusCard, FAN_SPINNER,
 };
 use crate::state::{
     format_gb_decimal, format_gib_short, format_rate, format_rate_short, SystemSnapshot,
@@ -181,19 +182,39 @@ fn render_mobile_cpu_card(
         .map(|&(u, s, _)| u + s)
         .fold(0.0f32, f32::max)
         .max(snap.cpu.user_pct + snap.cpu.system_pct);
+    let pwr_badge = if area.width >= 38 {
+        snap.cpu
+            .power_watts
+            .map(|w| format!(" · {:.1}W", w))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let (badge_text, badge_color) = match snap.cpu.temp_c {
         Some(t) => {
             if lang.is_zh() {
-                (format!(" 峰{:.0}% · {:.1}°C ", peak.round(), t), theme.temp_color(t))
+                (
+                    format!(" 峰{:.0}%{} · {:.1}°C ", peak.round(), pwr_badge, t),
+                    theme.temp_color(t),
+                )
             } else {
-                (format!(" Pk {:.0}% · {:.1}°C ", peak.round(), t), theme.temp_color(t))
+                (
+                    format!(" Pk {:.0}%{} · {:.1}°C ", peak.round(), pwr_badge, t),
+                    theme.temp_color(t),
+                )
             }
         }
         None => {
             if lang.is_zh() {
-                (format!(" 峰{:.0}% · {}核 ", peak.round(), snap.cpu.core_count), theme.blue)
+                (
+                    format!(" 峰{:.0}%{} · {}核 ", peak.round(), pwr_badge, snap.cpu.core_count),
+                    theme.blue,
+                )
             } else {
-                (format!(" Pk {:.0}% · {}C ", peak.round(), snap.cpu.core_count), theme.blue)
+                (
+                    format!(" Pk {:.0}%{} · {}C ", peak.round(), pwr_badge, snap.cpu.core_count),
+                    theme.blue,
+                )
             }
         }
     };
@@ -230,13 +251,33 @@ fn render_mobile_cpu_card(
             Some(t) => (format!("{:.1}°C", t), theme.temp_color(t)),
             None => (format!("{}C", snap.cpu.core_count), theme.blue),
         };
-        render_split_line(
+        let mut cpu_right_spans = Vec::with_capacity(3);
+        let mut cpu_right_w = 0u16;
+        if let Some(w) = snap.cpu.power_watts {
+            if chunks[0].width >= 26 {
+                let p_txt = format!("{:.1}W", w);
+                cpu_right_w += display_width(&p_txt) + 3;
+                cpu_right_spans.push(Span::styled(
+                    p_txt,
+                    Style::default()
+                        .fg(theme.amber)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                cpu_right_spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
+            }
+        }
+        cpu_right_w += display_width(&temp_text);
+        cpu_right_spans.push(Span::styled(
+            temp_text,
+            Style::default().fg(temp_color).add_modifier(Modifier::BOLD),
+        ));
+        render_split_line_right_spans(
             f,
             chunks[0],
             &snap.cpu.chip_name,
             Style::default().fg(theme.text_primary),
-            &temp_text,
-            Style::default().fg(temp_color).add_modifier(Modifier::BOLD),
+            Line::from(cpu_right_spans),
+            cpu_right_w,
         );
         f.render_widget(
             StackedAreaChart {
@@ -377,19 +418,27 @@ fn render_mobile_gpu_card(
         .map(|&(d, _, _)| d)
         .fold(0.0f32, f32::max)
         .max(snap.gpu.device_pct);
+    let gpu_pwr_badge = if area.width >= 38 {
+        snap.gpu
+            .power_watts
+            .map(|w| format!(" · {:.1}W", w))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let badge_text = match snap.gpu.temp_c {
         Some(t) => {
             if lang.is_zh() {
-                format!(" 峰{:.0}% · {:.0}°C ", peak.round(), t)
+                format!(" 峰{:.0}%{} · {:.0}°C ", peak.round(), gpu_pwr_badge, t)
             } else {
-                format!(" Pk {:.0}% · {:.0}°C ", peak.round(), t)
+                format!(" Pk {:.0}%{} · {:.0}°C ", peak.round(), gpu_pwr_badge, t)
             }
         }
         None => {
             if lang.is_zh() {
-                format!(" 峰{:.0}% ", peak.round())
+                format!(" 峰{:.0}%{} ", peak.round(), gpu_pwr_badge)
             } else {
-                format!(" Pk {:.0}% ", peak.round())
+                format!(" Pk {:.0}%{} ", peak.round(), gpu_pwr_badge)
             }
         }
     };
@@ -420,33 +469,65 @@ fn render_mobile_gpu_card(
                 Constraint::Length(1),
             ])
             .split(inner);
-        let core_text = match (snap.gpu.core_count, snap.gpu.temp_c) {
-            (Some(c), Some(t)) => {
-                if lang.is_zh() {
-                    format!("{} 核 · {:.0}°C", c, t)
-                } else {
-                    format!("{} Core · {:.0}°C", c, t)
-                }
+        let mut gpu_parts: Vec<(String, Style)> = Vec::with_capacity(3);
+        if let Some(c) = snap.gpu.core_count {
+            let c_txt = if lang.is_zh() {
+                format!("{} 核", c)
+            } else if chunks[0].width < 32 {
+                format!("{}C", c)
+            } else {
+                format!("{} Core", c)
+            };
+            gpu_parts.push((
+                c_txt,
+                Style::default()
+                    .fg(theme.text_primary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if let Some(w) = snap.gpu.power_watts {
+            if chunks[0].width >= 28 {
+                gpu_parts.push((
+                    format!("{:.1}W", w),
+                    Style::default()
+                        .fg(theme.amber)
+                        .add_modifier(Modifier::BOLD),
+                ));
             }
-            (Some(c), None) => {
-                if lang.is_zh() {
-                    format!("{} 核", c)
-                } else {
-                    format!("{} Core", c)
-                }
+        }
+        if let Some(t) = snap.gpu.temp_c {
+            gpu_parts.push((
+                format!("{:.0}°C", t),
+                Style::default()
+                    .fg(theme.temp_color(t))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if gpu_parts.is_empty() {
+            gpu_parts.push((
+                gpu_fallback_badge(snap, lang),
+                Style::default()
+                    .fg(theme.text_primary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        let mut gpu_right_spans = Vec::with_capacity(gpu_parts.len() * 2);
+        let mut gpu_right_w = 0u16;
+        for (idx, (txt, st)) in gpu_parts.into_iter().enumerate() {
+            if idx > 0 {
+                gpu_right_w += 3;
+                gpu_right_spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
             }
-            (None, Some(t)) => format!("{:.0}°C", t),
-            (None, None) => gpu_fallback_badge(snap, lang),
-        };
-        render_split_line(
+            gpu_right_w += display_width(&txt);
+            gpu_right_spans.push(Span::styled(txt, st));
+        }
+        render_split_line_right_spans(
             f,
             chunks[0],
             &snap.gpu.chip_name,
             Style::default().fg(theme.text_primary),
-            &core_text,
-            Style::default()
-                .fg(theme.text_primary)
-                .add_modifier(Modifier::BOLD),
+            Line::from(gpu_right_spans),
+            gpu_right_w,
         );
         f.render_widget(
             StackedAreaChart {
@@ -1048,9 +1129,11 @@ fn render_mobile_fan_card(
     hits: &mut HitMap,
 ) {
     hits.push(area, UiAction::OpenFan);
+    let total_w = snap
+        .system_power_watts
+        .or_else(|| snap.battery.as_ref().and_then(|b| b.power_watts));
     let badge = if let Some(bat) = &snap.battery {
-        let w = bat
-            .power_watts
+        let w = total_w
             .map(|pw| format!(" {:.1}W", pw))
             .unwrap_or_default();
         Some(Span::styled(
@@ -1058,7 +1141,12 @@ fn render_mobile_fan_card(
             Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
         ))
     } else {
-        None
+        total_w.map(|pw| {
+            Span::styled(
+                format!(" {:.1}W ", pw),
+                Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+            )
+        })
     };
     let title = if lang.is_zh() { "风扇/电源" } else { "FAN/PWR" };
     let block = mobile_card_block(title, badge, area.width, theme, focused);
@@ -1069,10 +1157,8 @@ fn render_mobile_fan_card(
     }
 
     if snap.fan.fans.is_empty() {
-        let right = snap
-            .battery
-            .as_ref()
-            .and_then(|b| b.power_watts.map(|w| format!("{:.1}W", w)))
+        let right = total_w
+            .map(|w| format!("{:.1}W", w))
             .unwrap_or_else(|| if lang.is_zh() { "插电中".to_string() } else { "AC".to_string() });
         render_split_line(
             f,
@@ -1150,7 +1236,7 @@ fn render_mobile_fan_card(
                 ]);
                 f.render_widget(Paragraph::new(line), rows[2]);
             } else if let Some(bat) = &snap.battery {
-                if let Some(w) = bat.power_watts {
+                if let Some(w) = total_w {
                     let state = if bat.is_charging {
                         if lang.is_zh() { "充电中" } else { "Charging" }
                     } else if bat.external_connected {
@@ -1182,6 +1268,24 @@ fn render_mobile_fan_card(
                         );
                     }
                 }
+            } else if let Some(w) = total_w {
+                let line = Line::from(vec![
+                    Span::styled(
+                        if lang.is_zh() { "整机功耗 " } else { "Total Power " },
+                        Style::default().fg(theme.text_muted),
+                    ),
+                    Span::styled(
+                        format!("{:.1}W", w),
+                        Style::default()
+                            .fg(theme.amber)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        if lang.is_zh() { " (交流电)" } else { " (AC)" },
+                        Style::default().fg(theme.text_muted),
+                    ),
+                ]);
+                f.render_widget(Paragraph::new(line), rows[2]);
             }
         } else {
             let rpm_str = if snap.fan.fans.len() > 1 {
@@ -1203,12 +1307,8 @@ fn render_mobile_fan_card(
                         .add_modifier(Modifier::BOLD),
                 ),
             ]);
-            let right = if let Some(bat) = &snap.battery {
-                if let Some(w) = bat.power_watts {
-                    format!("{:.0}% · {:.1}W", pct, w)
-                } else {
-                    format!("{:.0}%", pct)
-                }
+            let right = if let Some(w) = total_w {
+                format!("{:.0}% · {:.1}W", pct, w)
             } else {
                 format!("{:.0}%", pct)
             };

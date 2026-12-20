@@ -19,6 +19,9 @@ pub(super) struct LinuxCpuCollector {
     chip_name: String,
     prev_agg: LinuxCpuTicks,
     prev_cores: Vec<LinuxCpuTicks>,
+    prev_rapl_uj: Option<u64>,
+    prev_rapl_time: Instant,
+    cached_power_w: Option<f32>,
 }
 
 impl LinuxCpuCollector {
@@ -30,10 +33,14 @@ impl LinuxCpuCollector {
         let (prev_agg, prev_cores) = fs::read_to_string("/proc/stat")
             .map(|s| parse_proc_stat(&s))
             .unwrap_or_default();
+        let prev_rapl_uj = read_linux_rapl_energy_uj();
         Self {
             chip_name,
             prev_agg,
             prev_cores,
+            prev_rapl_uj,
+            prev_rapl_time: Instant::now(),
+            cached_power_w: None,
         }
     }
 
@@ -62,6 +69,7 @@ impl LinuxCpuCollector {
             .map(|s| parse_uptime(&s))
             .unwrap_or(0);
         let temp_c = read_linux_cpu_temp();
+        let power_watts = self.sample_power_watts();
         let thermal_state = match temp_c {
             Some(t) if t >= 92.0 => ThermalState::Critical,
             Some(t) if t >= 82.0 => ThermalState::Serious,
@@ -75,6 +83,7 @@ impl LinuxCpuCollector {
             system_pct,
             idle_pct,
             temp_c,
+            power_watts,
             thermal_state,
             core_count,
             p_core_count: None,
@@ -84,6 +93,120 @@ impl LinuxCpuCollector {
             uptime_secs,
         }
     }
+}
+
+impl LinuxCpuCollector {
+    fn sample_power_watts(&mut self) -> Option<f32> {
+        let dt = self.prev_rapl_time.elapsed().as_secs_f64();
+        if dt < 0.08 {
+            return self.cached_power_w.or_else(read_linux_cpu_hwmon_power);
+        }
+        if let Some(cur_uj) = read_linux_rapl_energy_uj() {
+            let w = match self.prev_rapl_uj {
+                Some(prev_uj) if cur_uj >= prev_uj => {
+                    let watts = ((cur_uj - prev_uj) as f64 / 1_000_000.0 / dt) as f32;
+                    (0.0..=1500.0).contains(&watts).then_some(watts)
+                }
+                _ => None,
+            };
+            self.prev_rapl_uj = Some(cur_uj);
+            self.prev_rapl_time = Instant::now();
+            if w.is_some() {
+                self.cached_power_w = w;
+                return w;
+            }
+        }
+        let hwmon_w = read_linux_cpu_hwmon_power();
+        self.cached_power_w = hwmon_w;
+        hwmon_w
+    }
+}
+
+fn read_linux_rapl_energy_uj() -> Option<u64> {
+    let entries = fs::read_dir("/sys/class/powercap").ok()?;
+    let mut sum_uj = 0u64;
+    let mut found = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("intel-rapl:") || name.matches(':').count() != 1 {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(entry.path().join("energy_uj")) {
+            if let Ok(uj) = raw.trim().parse::<u64>() {
+                sum_uj = sum_uj.saturating_add(uj);
+                found = true;
+            }
+        }
+    }
+    found.then_some(sum_uj)
+}
+
+fn read_linux_hwmon_microwatts(dir: &Path) -> Option<f32> {
+    for fname in ["power1_average", "power1_input"] {
+        if let Ok(raw) = fs::read_to_string(dir.join(fname)) {
+            if let Ok(uw) = raw.trim().parse::<f64>() {
+                let w = (uw / 1_000_000.0) as f32;
+                if (0.01..=2000.0).contains(&w) {
+                    return Some(w);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_linux_cpu_hwmon_power() -> Option<f32> {
+    let entries = fs::read_dir("/sys/class/hwmon").ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = fs::read_to_string(p.join("name"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if name.contains("zenpower")
+            || name.contains("amd_energy")
+            || name.contains("k10temp")
+            || name.contains("coretemp")
+            || name.contains("cpu_thermal")
+            || name.contains("soc_thermal")
+        {
+            if let Some(w) = read_linux_hwmon_microwatts(&p) {
+                return Some(w);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn read_linux_system_power(
+    battery: Option<&BatteryMetrics>,
+    cpu_w: Option<f32>,
+    gpu_w: Option<f32>,
+) -> Option<f32> {
+    let floor = cpu_w.unwrap_or(0.0) + gpu_w.unwrap_or(0.0);
+    if let Some(w) = battery.and_then(|b| b.power_watts) {
+        return Some(w.max(floor));
+    }
+    if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = fs::read_to_string(p.join("name"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if name.contains("power_meter")
+                || name.contains("acpi_power")
+                || name.contains("ibmpex")
+                || name.contains("ina2")
+                || name.contains("ltc29")
+            {
+                if let Some(w) = read_linux_hwmon_microwatts(&p) {
+                    return Some(w.max(floor));
+                }
+            }
+        }
+    }
+    (floor > 0.0).then_some(floor)
 }
 
 fn read_linux_cpu_temp() -> Option<f32> {
@@ -165,6 +288,7 @@ impl LinuxGpuCollector {
                 render_pct: 0.0,
                 tiler_pct: 0.0,
                 temp_c: None,
+                power_watts: None,
                 in_use_mem_bytes: 0,
                 alloc_mem_bytes: 0,
                 pb_size_bytes: 0,
@@ -186,20 +310,23 @@ impl LinuxGpuCollector {
                 self.last_nvidia_poll = Some(Instant::now());
                 if let Ok(out) = std::process::Command::new("nvidia-smi")
                     .args([
-                        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
                         "--format=csv,noheader,nounits",
                     ])
                     .output()
                 {
                     if out.status.success() {
                         let s = String::from_utf8_lossy(&out.stdout);
-                        if let Some((name, util, used, total, temp)) = parse_nvidia_smi_csv(&s) {
+                        if let Some((name, util, used, total, temp, power_w)) =
+                            parse_nvidia_smi_csv(&s)
+                        {
                             self.cached.chip_name = name;
                             self.cached.device_pct = util;
                             self.cached.render_pct = util;
                             self.cached.in_use_mem_bytes = used;
                             self.cached.alloc_mem_bytes = total;
                             self.cached.temp_c = temp;
+                            self.cached.power_watts = power_w;
                         }
                     }
                 }
@@ -225,6 +352,14 @@ impl LinuxGpuCollector {
                         }
                         if let Ok(tot) = fs::read_to_string(dev.join("mem_info_vram_total")) {
                             self.cached.alloc_mem_bytes = tot.trim().parse().unwrap_or(0);
+                        }
+                        if let Ok(hwmons) = fs::read_dir(dev.join("hwmon")) {
+                            for hw in hwmons.flatten() {
+                                if let Some(w) = read_linux_hwmon_microwatts(&hw.path()) {
+                                    self.cached.power_watts = Some(w);
+                                    break;
+                                }
+                            }
                         }
                         break;
                     }

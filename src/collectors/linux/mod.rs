@@ -12,8 +12,8 @@ pub use ram::{derive_app_group, inspect_process, scan_dev_junk, RamCollector};
 use crate::collectors::osinfo::collect_os_info;
 use crate::state::{BatteryMetrics, FanControlMode, OsInfo, SystemSnapshot};
 use metrics::{
-    apply_linux_fan_control, sample_linux_battery, sample_linux_fans, LinuxCpuCollector,
-    LinuxDiskCollector, LinuxGpuCollector, LinuxNetCollector,
+    apply_linux_fan_control, read_linux_system_power, sample_linux_battery, sample_linux_fans,
+    LinuxCpuCollector, LinuxDiskCollector, LinuxGpuCollector, LinuxNetCollector,
 };
 use std::time::{Duration, Instant};
 
@@ -91,6 +91,8 @@ impl SystemCollector {
         let disk = self.disk.sample();
         let ram = self.ram.sample_ram();
         let battery = self.poll_battery();
+        let system_power_watts =
+            read_linux_system_power(battery.as_ref(), cpu.power_watts, gpu.power_watts);
         let fan = sample_linux_fans();
         let net = self.net.sample();
 
@@ -115,6 +117,7 @@ impl SystemCollector {
             disk,
             ram,
             battery,
+            system_power_watts,
             fan,
             net,
             top_processes,
@@ -128,6 +131,11 @@ impl SystemCollector {
         snap.disk = self.disk.sample();
         snap.ram = self.ram.sample_ram();
         snap.battery = self.poll_battery();
+        snap.system_power_watts = read_linux_system_power(
+            snap.battery.as_ref(),
+            snap.cpu.power_watts,
+            snap.gpu.power_watts,
+        );
         snap.fan = sample_linux_fans();
         snap.net = self.net.sample();
 

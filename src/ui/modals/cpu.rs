@@ -62,12 +62,19 @@ pub fn render_cpu_modal(
     };
     let bar_h = button_bar_rows(inner.width, &btns).min((inner.height / 3).max(1));
     let has_bat = snap.battery.is_some();
-    let bat_h = if !has_bat {
-        0
-    } else if narrow {
-        if inner.height >= 16 { 5 } else { 4 }
+    let has_pwr = snap.system_power_watts.is_some()
+        || snap.cpu.power_watts.is_some()
+        || snap.gpu.power_watts.is_some();
+    let bat_h = if has_bat {
+        if narrow {
+            if inner.height >= 16 { 5 } else { 4 }
+        } else {
+            4
+        }
+    } else if has_pwr {
+        if narrow { 4 } else { 3 }
     } else {
-        4
+        0
     };
     let show_guide = if narrow { inner.height >= 24 } else { inner.height >= 18 };
     let guide_h = if !show_guide {
@@ -112,28 +119,37 @@ pub fn render_cpu_modal(
     };
 
     if narrow {
-        let l1 = Line::from(vec![
-            Span::styled(
-                pe_info,
+        let sep = if chunks[0].width >= 38 { " · " } else { " " };
+        let mut l1_spans = vec![Span::styled(
+            pe_info,
+            Style::default()
+                .fg(theme.text_primary)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if let Some(w) = snap.cpu.power_watts {
+            l1_spans.push(Span::styled(sep, Style::default().fg(theme.text_muted)));
+            l1_spans.push(Span::styled(
+                format!("{:.1}W", w),
                 Style::default()
-                    .fg(theme.text_primary)
+                    .fg(theme.amber)
                     .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" · ", Style::default().fg(theme.text_muted)),
-            Span::styled(
-                temp_str,
-                Style::default()
-                    .fg(temp_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ", Style::default().fg(theme.text_muted)),
-            Span::styled(
-                therm_lbl,
-                Style::default()
-                    .fg(therm_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]);
+            ));
+        }
+        l1_spans.push(Span::styled(sep, Style::default().fg(theme.text_muted)));
+        l1_spans.push(Span::styled(
+            temp_str,
+            Style::default()
+                .fg(temp_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+        l1_spans.push(Span::styled(" ", Style::default().fg(theme.text_muted)));
+        l1_spans.push(Span::styled(
+            therm_lbl,
+            Style::default()
+                .fg(therm_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+        let l1 = Line::from(l1_spans);
         let l2 = Line::from(vec![
             Span::styled(
                 if zh { "负载 " } else { "Load " },
@@ -157,13 +173,25 @@ pub fn render_cpu_modal(
         ]);
         f.render_widget(Paragraph::new(vec![l1, l2]), chunks[0]);
     } else {
-        let hdr = Line::from(vec![
-            Span::styled(
-                pe_info,
+        let mut hdr_spans = vec![Span::styled(
+            pe_info,
+            Style::default()
+                .fg(theme.text_primary)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if let Some(w) = snap.cpu.power_watts {
+            hdr_spans.push(Span::styled(
+                if zh { "  │  功耗 " } else { "  │  Power " },
+                Style::default().fg(theme.text_muted),
+            ));
+            hdr_spans.push(Span::styled(
+                format!("{:.1}W", w),
                 Style::default()
-                    .fg(theme.text_primary)
+                    .fg(theme.amber)
                     .add_modifier(Modifier::BOLD),
-            ),
+            ));
+        }
+        hdr_spans.extend([
             Span::styled(
                 if zh { "  │  温度 " } else { "  │  Temp " },
                 Style::default().fg(theme.text_muted),
@@ -203,6 +231,7 @@ pub fn render_cpu_modal(
                 Style::default().fg(theme.text_muted),
             ),
         ]);
+        let hdr = Line::from(hdr_spans);
         f.render_widget(Paragraph::new(hdr), chunks[0]);
     }
 
@@ -340,10 +369,21 @@ pub fn render_cpu_modal(
             } else {
                 "Battery"
             };
-            let sys_w = bat
-                .power_watts
+            let total_opt = snap.system_power_watts.or(bat.power_watts);
+            let sys_w = total_opt
                 .map(|w| format!("{:.1}W", w))
                 .unwrap_or_else(|| "N/A".to_string());
+            let breakdown = match (total_opt, snap.cpu.power_watts, snap.gpu.power_watts) {
+                (Some(tw), Some(cw), Some(gw)) if !narrow => {
+                    let other = (tw - cw - gw).max(0.0);
+                    if zh {
+                        format!(" (CPU {:.1}W · GPU {:.1}W · 其它 {:.1}W)", cw, gw, other)
+                    } else {
+                        format!(" (CPU {:.1}W · GPU {:.1}W · Other {:.1}W)", cw, gw, other)
+                    }
+                }
+                _ => String::new(),
+            };
             let adp_w = bat
                 .adapter_watts
                 .map(|w| {
@@ -408,13 +448,14 @@ pub fn render_cpu_modal(
                             .fg(theme.green)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(if zh { "  │  功耗: " } else { "  │  Power: " }, Style::default().fg(theme.text_muted)),
+                    Span::styled(if zh { "  │  整机功耗: " } else { "  │  Total Power: " }, Style::default().fg(theme.text_muted)),
                     Span::styled(
                         format!("{}{}", sys_w, adp_w),
                         Style::default()
                             .fg(theme.amber)
                             .add_modifier(Modifier::BOLD),
                     ),
+                    Span::styled(breakdown, Style::default().fg(theme.text_muted)),
                 ]);
                 let l2 = Line::from(vec![
                     Span::styled(if zh { "健康度: " } else { "Health: " }, Style::default().fg(theme.text_muted)),
@@ -428,6 +469,108 @@ pub fn render_cpu_modal(
                 ]);
                 f.render_widget(Paragraph::new(vec![l1, l2]), bat_inner);
             }
+        }
+    } else if has_pwr && chunks[2].height >= 3 {
+        let pwr_block = Block::default()
+            .title(Span::styled(
+                if zh { " 整机与芯片功耗 " } else { " System & Silicon Power " },
+                Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border))
+            .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+        let pwr_inner = pwr_block.inner(chunks[2]);
+        f.render_widget(pwr_block, chunks[2]);
+
+        let tot_s = snap
+            .system_power_watts
+            .map(|w| format!("{:.1}W", w))
+            .unwrap_or_else(|| "N/A".to_string());
+        let cpu_s = snap
+            .cpu
+            .power_watts
+            .map(|w| format!("{:.1}W", w))
+            .unwrap_or_else(|| "N/A".to_string());
+        let gpu_s = snap
+            .gpu
+            .power_watts
+            .map(|w| format!("{:.1}W", w))
+            .unwrap_or_else(|| "N/A".to_string());
+        let other_s = match (
+            snap.system_power_watts,
+            snap.cpu.power_watts,
+            snap.gpu.power_watts,
+        ) {
+            (Some(tw), Some(cw), Some(gw)) => format!("{:.1}W", (tw - cw - gw).max(0.0)),
+            _ => "-".to_string(),
+        };
+
+        if narrow {
+            let l1 = Line::from(vec![
+                Span::styled(
+                    if zh { "整机总功耗: " } else { "Total (AC): " },
+                    Style::default().fg(theme.text_muted),
+                ),
+                Span::styled(
+                    tot_s,
+                    Style::default()
+                        .fg(theme.amber)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            let l2 = Line::from(vec![
+                Span::styled("CPU ", Style::default().fg(theme.text_muted)),
+                Span::styled(cpu_s, Style::default().fg(theme.text_primary)),
+                Span::styled(" · GPU ", Style::default().fg(theme.text_muted)),
+                Span::styled(gpu_s, Style::default().fg(theme.text_primary)),
+                Span::styled(
+                    if zh { " · 其它 " } else { " · Other " },
+                    Style::default().fg(theme.text_muted),
+                ),
+                Span::styled(other_s, Style::default().fg(theme.text_muted)),
+            ]);
+            f.render_widget(Paragraph::new(vec![l1, l2]), pwr_inner);
+        } else {
+            let line = Line::from(vec![
+                Span::styled(
+                    if zh { "整机总功耗: " } else { "Total Power: " },
+                    Style::default().fg(theme.text_muted),
+                ),
+                Span::styled(
+                    tot_s,
+                    Style::default()
+                        .fg(theme.amber)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    if zh { " (交流电源)  │  CPU: " } else { " (AC)  │  CPU: " },
+                    Style::default().fg(theme.text_muted),
+                ),
+                Span::styled(
+                    cpu_s,
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  │  GPU: ", Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    gpu_s,
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    if zh {
+                        "  │  内存/外设: "
+                    } else {
+                        "  │  Other (DRAM/IO): "
+                    },
+                    Style::default().fg(theme.text_muted),
+                ),
+                Span::styled(other_s, Style::default().fg(theme.text_primary)),
+            ]);
+            f.render_widget(Paragraph::new(line), pwr_inner);
         }
     }
 

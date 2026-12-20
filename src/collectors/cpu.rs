@@ -69,7 +69,12 @@ impl CpuCollector {
         &self.chip_name
     }
 
-    pub fn sample(&mut self, smc: Option<&SmcConnection>, iohid_cpu_temp: Option<f32>) -> CpuMetrics {
+    pub fn sample(
+        &mut self,
+        smc: Option<&SmcConnection>,
+        iohid_cpu_temp: Option<f32>,
+        power_watts: Option<f32>,
+    ) -> CpuMetrics {
         let mut per_core_pct = vec![0.0f32; self.core_count];
         let (user_pct, system_pct, idle_pct) =
             match (self.prev_core_ticks.as_ref(), read_per_core_cpu_ticks()) {
@@ -126,6 +131,7 @@ impl CpuCollector {
             system_pct,
             idle_pct,
             temp_c,
+            power_watts,
             thermal_state,
             core_count: self.core_count,
             p_core_count: self.p_core_count,

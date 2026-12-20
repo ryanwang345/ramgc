@@ -125,7 +125,17 @@ pub fn render_gpu_modal(
                     .add_modifier(Modifier::BOLD),
             ),
         ]);
-        let l2 = Line::from(Span::styled(arch, Style::default().fg(theme.text_muted)));
+        let mut l2_spans = vec![Span::styled(arch, Style::default().fg(theme.text_muted))];
+        if let Some(w) = g.power_watts {
+            l2_spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
+            l2_spans.push(Span::styled(
+                format!("{:.1}W", w),
+                Style::default()
+                    .fg(theme.amber)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        let l2 = Line::from(l2_spans);
         let l3 = Line::from(Span::styled(
             if zh {
                 format!(
@@ -148,14 +158,29 @@ pub fn render_gpu_modal(
         ));
         f.render_widget(Paragraph::new(vec![l1, l2, l3]), chunks[0]);
     } else {
-        let hdr = Line::from(vec![
-            Span::styled(
-                core_summary,
+        let mut hdr_spans = vec![Span::styled(
+            core_summary,
+            Style::default()
+                .fg(theme.text_primary)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if let Some(w) = g.power_watts {
+            hdr_spans.push(Span::styled(
+                if zh { "  │  功耗 " } else { "  │  Power " },
+                Style::default().fg(theme.text_muted),
+            ));
+            hdr_spans.push(Span::styled(
+                format!("{:.1}W", w),
                 Style::default()
-                    .fg(theme.text_primary)
+                    .fg(theme.amber)
                     .add_modifier(Modifier::BOLD),
+            ));
+        }
+        hdr_spans.extend([
+            Span::styled(
+                if zh { "  │  温度 " } else { "  │  Temp " },
+                Style::default().fg(theme.text_muted),
             ),
-            Span::styled("  │  Temp ", Style::default().fg(theme.text_muted)),
             Span::styled(
                 temp_str,
                 Style::default()
@@ -163,16 +188,27 @@ pub fn render_gpu_modal(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!(
-                    "  │  Load {:.2} / {:.2} / {:.2}  │  Up {}",
-                    snap.cpu.load_avg[0],
-                    snap.cpu.load_avg[1],
-                    snap.cpu.load_avg[2],
-                    format_uptime(snap.cpu.uptime_secs)
-                ),
+                if zh {
+                    format!(
+                        "  │  负载 {:.2} / {:.2} / {:.2}  │  已开机 {}",
+                        snap.cpu.load_avg[0],
+                        snap.cpu.load_avg[1],
+                        snap.cpu.load_avg[2],
+                        format_uptime(snap.cpu.uptime_secs)
+                    )
+                } else {
+                    format!(
+                        "  │  Load {:.2} / {:.2} / {:.2}  │  Up {}",
+                        snap.cpu.load_avg[0],
+                        snap.cpu.load_avg[1],
+                        snap.cpu.load_avg[2],
+                        format_uptime(snap.cpu.uptime_secs)
+                    )
+                },
                 Style::default().fg(theme.text_muted),
             ),
         ]);
+        let hdr = Line::from(hdr_spans);
         f.render_widget(Paragraph::new(hdr), chunks[0]);
     }
 

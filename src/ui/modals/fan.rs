@@ -93,7 +93,7 @@ pub fn render_fan_modal(
         (None, None) => None,
     };
     let max_t_col = max_t.map(|t| theme.temp_color(t)).unwrap_or(theme.text_muted);
-    let therm_line = Line::from(vec![
+    let mut therm_spans = vec![
         Span::styled("CPU ", Style::default().fg(theme.text_muted)),
         Span::styled(
             fmt_t(snap.cpu.temp_c),
@@ -110,7 +110,23 @@ pub fn render_fan_modal(
         ),
         Span::styled("  ·  SSD ", Style::default().fg(theme.text_muted)),
         Span::styled(fmt_t(snap.disk.ssd_temp_c), Style::default().fg(theme.text_primary)),
-    ]);
+    ];
+    if let Some(tw) = snap
+        .system_power_watts
+        .or_else(|| snap.battery.as_ref().and_then(|b| b.power_watts))
+    {
+        therm_spans.push(Span::styled(
+            if zh { "  ·  整机功耗 " } else { "  ·  Total Power " },
+            Style::default().fg(theme.text_muted),
+        ));
+        therm_spans.push(Span::styled(
+            format!("{:.1}W", tw),
+            Style::default()
+                .fg(theme.amber)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let therm_line = Line::from(therm_spans);
     let mode_line = Line::from(vec![
         Span::styled(
             if zh { "当前散热模式: " } else { "Active Mode: " },

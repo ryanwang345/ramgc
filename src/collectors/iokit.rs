@@ -7,8 +7,10 @@ use core_foundation::data::CFData;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef, CFMutableDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
-use core_foundation_sys::array::CFArrayRef;
-use core_foundation_sys::base::{kCFAllocatorDefault, CFAllocatorRef, CFTypeRef};
+use core_foundation_sys::array::{
+    CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef, CFMutableArrayRef,
+};
+use core_foundation_sys::base::{kCFAllocatorDefault, CFAllocatorRef, CFRelease, CFTypeRef};
 use core_foundation_sys::dictionary::CFDictionaryGetValue;
 use core_foundation_sys::string::CFStringRef;
 use std::ffi::{c_char, c_void, CString};
@@ -399,6 +401,241 @@ where
                 }
             }
             f(&name, temp);
+        }
+    }
+}
+
+extern "C" {
+    fn CFArrayRemoveValueAtIndex(theArray: CFMutableArrayRef, idx: isize);
+    fn CFStringGetCString(
+        theString: CFStringRef,
+        buffer: *mut c_char,
+        bufferSize: isize,
+        encoding: u32,
+    ) -> u8;
+}
+
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+#[derive(Clone, Copy)]
+struct IoReportFns {
+    copy_channels_in_group: unsafe extern "C" fn(
+        CFStringRef,
+        CFStringRef,
+        u64,
+        u64,
+        u64,
+    ) -> CFMutableDictionaryRef,
+    create_subscription: unsafe extern "C" fn(
+        *const c_void,
+        CFMutableDictionaryRef,
+        *mut CFMutableDictionaryRef,
+        u64,
+        CFMutableDictionaryRef,
+    ) -> *mut c_void,
+    create_samples:
+        unsafe extern "C" fn(*const c_void, CFMutableDictionaryRef, CFTypeRef) -> CFDictionaryRef,
+    channel_get_name: unsafe extern "C" fn(CFDictionaryRef) -> CFStringRef,
+    channel_get_unit: unsafe extern "C" fn(CFDictionaryRef) -> CFStringRef,
+    simple_get_int: unsafe extern "C" fn(CFDictionaryRef, i32) -> i64,
+}
+
+fn ioreport_fns() -> Option<IoReportFns> {
+    static FNS: OnceLock<Option<IoReportFns>> = OnceLock::new();
+    *FNS.get_or_init(|| unsafe {
+        let lib_path = CString::new("/usr/lib/libIOReport.dylib").ok()?;
+        let handle = libc::dlopen(lib_path.as_ptr(), libc::RTLD_LAZY);
+        let lookup_handle = if handle.is_null() {
+            libc::RTLD_DEFAULT
+        } else {
+            handle
+        };
+        unsafe fn sym<T>(h: *mut c_void, name: &str) -> Option<T> {
+            let c = CString::new(name).ok()?;
+            let ptr = libc::dlsym(h, c.as_ptr());
+            if ptr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute_copy(&ptr))
+            }
+        }
+        Some(IoReportFns {
+            copy_channels_in_group: sym(lookup_handle, "IOReportCopyChannelsInGroup")?,
+            create_subscription: sym(lookup_handle, "IOReportCreateSubscription")?,
+            create_samples: sym(lookup_handle, "IOReportCreateSamples")?,
+            channel_get_name: sym(lookup_handle, "IOReportChannelGetChannelName")?,
+            channel_get_unit: sym(lookup_handle, "IOReportChannelGetUnitLabel")?,
+            simple_get_int: sym(lookup_handle, "IOReportSimpleGetIntegerValue")?,
+        })
+    })
+}
+
+unsafe fn cf_str_to_stack<'a>(s: CFStringRef, buf: &'a mut [u8; 64]) -> &'a str {
+    if s.is_null() {
+        return "";
+    }
+    let ok = CFStringGetCString(
+        s,
+        buf.as_mut_ptr() as *mut c_char,
+        buf.len() as isize,
+        K_CF_STRING_ENCODING_UTF8,
+    );
+    if ok == 0 {
+        return "";
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    std::str::from_utf8(&buf[..len]).unwrap_or("")
+}
+
+fn is_cpu_energy_channel(name: &str) -> bool {
+    name == "CPU Energy" || name.ends_with("_CPU Energy")
+}
+
+fn is_gpu_energy_channel(name: &str) -> bool {
+    name == "GPU Energy" || name.ends_with("_GPU Energy")
+}
+
+/// Persistent 2-channel `IOReport` `"Energy Model"` subscription for unprivileged Apple Silicon
+/// CPU and GPU cumulative energy counters (zero subprocesses, zero per-tick Rust heap allocations).
+pub struct IoReportEnergySampler {
+    sub: *mut c_void,
+    subbed: CFMutableDictionaryRef,
+    channels_key: CFString,
+}
+
+unsafe impl Send for IoReportEnergySampler {}
+
+impl IoReportEnergySampler {
+    pub fn new() -> Option<Self> {
+        let fns = ioreport_fns()?;
+        let group = CFString::new("Energy Model");
+        let channels_key = CFString::new("IOReportChannels");
+        unsafe {
+            let ch_dict = (fns.copy_channels_in_group)(
+                group.as_concrete_TypeRef(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+            );
+            if ch_dict.is_null() {
+                return None;
+            }
+            let arr = CFDictionaryGetValue(
+                ch_dict as CFDictionaryRef,
+                channels_key.as_concrete_TypeRef() as *const c_void,
+            ) as CFMutableArrayRef;
+            if arr.is_null() {
+                CFRelease(ch_dict as CFTypeRef);
+                return None;
+            }
+            let mut nbuf = [0u8; 64];
+            let count = CFArrayGetCount(arr as CFArrayRef);
+            for i in (0..count).rev() {
+                let item = CFArrayGetValueAtIndex(arr as CFArrayRef, i) as CFDictionaryRef;
+                let keep = !item.is_null() && {
+                    let nm = cf_str_to_stack((fns.channel_get_name)(item), &mut nbuf);
+                    is_cpu_energy_channel(nm) || is_gpu_energy_channel(nm)
+                };
+                if !keep {
+                    CFArrayRemoveValueAtIndex(arr, i);
+                }
+            }
+            if CFArrayGetCount(arr as CFArrayRef) <= 0 {
+                CFRelease(ch_dict as CFTypeRef);
+                return None;
+            }
+            let mut subbed: CFMutableDictionaryRef = std::ptr::null_mut();
+            let sub = (fns.create_subscription)(
+                std::ptr::null(),
+                ch_dict,
+                &mut subbed,
+                0,
+                std::ptr::null_mut(),
+            );
+            CFRelease(ch_dict as CFTypeRef);
+            if sub.is_null() || subbed.is_null() {
+                if !sub.is_null() {
+                    CFRelease(sub as CFTypeRef);
+                }
+                if !subbed.is_null() {
+                    CFRelease(subbed as CFTypeRef);
+                }
+                return None;
+            }
+            Some(Self {
+                sub,
+                subbed,
+                channels_key,
+            })
+        }
+    }
+
+    /// Read cumulative `(cpu_joules, gpu_joules)` from the subscribed `Energy Model` channels.
+    pub fn read_cumulative_joules(&self) -> Option<(Option<f64>, Option<f64>)> {
+        let fns = ioreport_fns()?;
+        unsafe {
+            let samples = (fns.create_samples)(self.sub, self.subbed, std::ptr::null());
+            if samples.is_null() {
+                return None;
+            }
+            let _samples_guard = CFType::wrap_under_create_rule(samples as CFTypeRef);
+            let arr = CFDictionaryGetValue(
+                samples,
+                self.channels_key.as_concrete_TypeRef() as *const c_void,
+            ) as CFArrayRef;
+            if arr.is_null() {
+                return None;
+            }
+            let mut cpu_j = 0.0f64;
+            let mut has_cpu = false;
+            let mut gpu_j = 0.0f64;
+            let mut has_gpu = false;
+            let mut nbuf = [0u8; 64];
+            let mut ubuf = [0u8; 64];
+
+            let count = CFArrayGetCount(arr);
+            for i in 0..count {
+                let item = CFArrayGetValueAtIndex(arr, i) as CFDictionaryRef;
+                if item.is_null() {
+                    continue;
+                }
+                let raw = (fns.simple_get_int)(item, 0);
+                if raw <= 0 {
+                    continue;
+                }
+                let nm = cf_str_to_stack((fns.channel_get_name)(item), &mut nbuf);
+                let unit = cf_str_to_stack((fns.channel_get_unit)(item), &mut ubuf).trim();
+                let scale = match unit {
+                    "nJ" => 1e-9,
+                    "uJ" | "µJ" => 1e-6,
+                    "mJ" => 1e-3,
+                    "J" => 1.0,
+                    _ => 1e-3,
+                };
+                let joules = raw as f64 * scale;
+                if is_cpu_energy_channel(nm) {
+                    cpu_j += joules;
+                    has_cpu = true;
+                } else if is_gpu_energy_channel(nm) {
+                    gpu_j += joules;
+                    has_gpu = true;
+                }
+            }
+            Some((has_cpu.then_some(cpu_j), has_gpu.then_some(gpu_j)))
+        }
+    }
+}
+
+impl Drop for IoReportEnergySampler {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.sub.is_null() {
+                CFRelease(self.sub as CFTypeRef);
+            }
+            if !self.subbed.is_null() {
+                CFRelease(self.subbed as CFTypeRef);
+            }
         }
     }
 }

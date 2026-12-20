@@ -1,10 +1,13 @@
 //! Desktop 2x3 telemetry card renderers (CPU, GPU, Disk, RAM, Fan, Network).
 
-use super::{card_block, gpu_fallback_badge, render_legend_row, render_split_line, FAN_SPINNER};
+use super::{
+    card_block, gpu_fallback_badge, render_legend_row, render_split_line,
+    render_split_line_right_spans, FAN_SPINNER,
+};
 use crate::state::{
     format_gb_decimal, format_gib, format_gib_short, format_rate, SystemSnapshot, TelemetryHistory,
 };
-use crate::ui::actions::{HitMap, UiAction};
+use crate::ui::actions::{display_width, HitMap, UiAction};
 use crate::ui::i18n::{pressure_label, Lang};
 use crate::ui::stacked_chart::{NetSparkline, SegmentedBar, StackedAreaChart};
 use crate::ui::theme::Theme;
@@ -68,13 +71,31 @@ pub(super) fn render_cpu_card(
             theme.blue,
         ),
     };
-    render_split_line(
+    let mut cpu_right_spans = Vec::with_capacity(3);
+    let mut cpu_right_w = 0u16;
+    if let Some(w) = snap.cpu.power_watts {
+        let p_txt = format!("{:.1}W", w);
+        cpu_right_w += display_width(&p_txt) + 3;
+        cpu_right_spans.push(Span::styled(
+            p_txt,
+            Style::default()
+                .fg(theme.amber)
+                .add_modifier(Modifier::BOLD),
+        ));
+        cpu_right_spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
+    }
+    cpu_right_w += display_width(&temp_text);
+    cpu_right_spans.push(Span::styled(
+        temp_text,
+        Style::default().fg(temp_color).add_modifier(Modifier::BOLD),
+    ));
+    render_split_line_right_spans(
         f,
         chunks[0],
         &snap.cpu.chip_name,
         Style::default().fg(theme.text_primary),
-        &temp_text,
-        Style::default().fg(temp_color).add_modifier(Modifier::BOLD),
+        Line::from(cpu_right_spans),
+        cpu_right_w,
     );
 
     f.render_widget(
@@ -146,33 +167,63 @@ pub(super) fn render_gpu_card(
         ])
         .split(inner);
 
-    let core_text = match (snap.gpu.core_count, snap.gpu.temp_c) {
-        (Some(c), Some(t)) => {
-            if lang.is_zh() {
-                format!("{} 核 · {:.0}°C", c, t)
-            } else {
-                format!("{} Core · {:.0}°C", c, t)
-            }
+    let mut gpu_parts: Vec<(String, Style)> = Vec::with_capacity(3);
+    if let Some(c) = snap.gpu.core_count {
+        let c_txt = if lang.is_zh() {
+            format!("{} 核", c)
+        } else if chunks[0].width < 32 {
+            format!("{}C", c)
+        } else {
+            format!("{} Core", c)
+        };
+        gpu_parts.push((
+            c_txt,
+            Style::default()
+                .fg(theme.text_primary)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(w) = snap.gpu.power_watts {
+        gpu_parts.push((
+            format!("{:.1}W", w),
+            Style::default()
+                .fg(theme.amber)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(t) = snap.gpu.temp_c {
+        gpu_parts.push((
+            format!("{:.0}°C", t),
+            Style::default()
+                .fg(theme.temp_color(t))
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if gpu_parts.is_empty() {
+        gpu_parts.push((
+            gpu_fallback_badge(snap, lang),
+            Style::default()
+                .fg(theme.text_primary)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let mut gpu_right_spans = Vec::with_capacity(gpu_parts.len() * 2);
+    let mut gpu_right_w = 0u16;
+    for (idx, (txt, st)) in gpu_parts.into_iter().enumerate() {
+        if idx > 0 {
+            gpu_right_w += 3;
+            gpu_right_spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
         }
-        (Some(c), None) => {
-            if lang.is_zh() {
-                format!("{} 核", c)
-            } else {
-                format!("{} Core", c)
-            }
-        }
-        (None, Some(t)) => format!("{:.0}°C", t),
-        (None, None) => gpu_fallback_badge(snap, lang),
-    };
-    render_split_line(
+        gpu_right_w += display_width(&txt);
+        gpu_right_spans.push(Span::styled(txt, st));
+    }
+    render_split_line_right_spans(
         f,
         chunks[0],
         &snap.gpu.chip_name,
         Style::default().fg(theme.text_primary),
-        &core_text,
-        Style::default()
-            .fg(theme.text_primary)
-            .add_modifier(Modifier::BOLD),
+        Line::from(gpu_right_spans),
+        gpu_right_w,
     );
 
     f.render_widget(
@@ -496,6 +547,24 @@ pub(super) fn render_fan_card(
     let inner = block.inner(area);
     f.render_widget(block, area);
 
+    let total_w = snap
+        .system_power_watts
+        .or_else(|| snap.battery.as_ref().and_then(|b| b.power_watts));
+    let pwr_state = match &snap.battery {
+        Some(bat) if bat.is_charging => {
+            if lang.is_zh() { "充电中" } else { "Charging" }
+        }
+        Some(bat) if bat.external_connected => {
+            if lang.is_zh() { "插电中" } else { "AC" }
+        }
+        Some(_) => {
+            if lang.is_zh() { "用电池" } else { "Battery" }
+        }
+        None => {
+            if lang.is_zh() { "交流电" } else { "AC" }
+        }
+    };
+
     if snap.fan.fans.is_empty() {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -503,6 +572,7 @@ pub(super) fn render_fan_card(
                 Constraint::Min(1),
                 Constraint::Length(1),
                 Constraint::Min(1),
+                Constraint::Length(if total_w.is_some() { 1 } else { 0 }),
             ])
             .split(inner);
         f.render_widget(
@@ -513,6 +583,9 @@ pub(super) fn render_fan_card(
             .alignment(Alignment::Center),
             chunks[1],
         );
+        if let Some(w) = total_w {
+            render_total_power_row(f, chunks[3], w, pwr_state, snap, theme, lang);
+        }
         return;
     }
 
@@ -553,50 +626,113 @@ pub(super) fn render_fan_card(
     );
 
     if rows[2].height >= 1 {
+        let bottom_row = Rect::new(
+            rows[2].x,
+            rows[2].y + rows[2].height - 1,
+            rows[2].width,
+            1,
+        );
         if snap.fan.fans.len() > 1 {
             let f2 = &snap.fan.fans[1];
-            let line = Line::from(vec![
-                Span::styled(
-                    if lang.is_zh() {
-                        format!("风扇 {}  ", f2.index + 1)
-                    } else {
-                        format!("Fan {}  ", f2.index + 1)
-                    },
-                    Style::default().fg(theme.text_muted),
-                ),
-                Span::styled(
-                    format!("{:>4.0} RPM", f2.rpm),
-                    Style::default().fg(theme.text_primary),
-                ),
-            ]);
-            f.render_widget(Paragraph::new(line), rows[2]);
-        } else if let Some(bat) = &snap.battery {
-            if let Some(w) = bat.power_watts {
-                let state = if bat.is_charging {
-                    if lang.is_zh() { "充电中" } else { "Charging" }
-                } else if bat.external_connected {
-                    if lang.is_zh() { "插电中" } else { "AC" }
-                } else if lang.is_zh() {
-                    "用电池"
-                } else {
-                    "Battery"
-                };
+            let f2_left = if lang.is_zh() {
+                format!("风扇 {}  {:>4.0} RPM", f2.index + 1, f2.rpm)
+            } else {
+                format!("Fan {}  {:>4.0} RPM", f2.index + 1, f2.rpm)
+            };
+            if rows[2].height >= 2 {
+                let top_sub = Rect::new(rows[2].x, rows[2].y, rows[2].width, 1);
                 let line = Line::from(vec![
                     Span::styled(
-                        if lang.is_zh() { "整机功耗 " } else { "Power  " },
+                        if lang.is_zh() {
+                            format!("风扇 {}  ", f2.index + 1)
+                        } else {
+                            format!("Fan {}  ", f2.index + 1)
+                        },
                         Style::default().fg(theme.text_muted),
                     ),
                     Span::styled(
-                        format!("{:.1} W", w),
-                        Style::default()
-                            .fg(theme.amber)
-                            .add_modifier(Modifier::BOLD),
+                        format!("{:>4.0} RPM", f2.rpm),
+                        Style::default().fg(theme.text_primary),
                     ),
-                    Span::styled(format!(" ({})", state), Style::default().fg(theme.text_muted)),
                 ]);
-                f.render_widget(Paragraph::new(line), rows[2]);
+                f.render_widget(Paragraph::new(line), top_sub);
+                if let Some(w) = total_w {
+                    render_total_power_row(f, bottom_row, w, pwr_state, snap, theme, lang);
+                }
+            } else if let Some(w) = total_w {
+                let p_lbl = if lang.is_zh() {
+                    format!("整机 {:.1}W", w)
+                } else {
+                    format!("Total {:.1}W", w)
+                };
+                render_split_line(
+                    f,
+                    bottom_row,
+                    &f2_left,
+                    Style::default().fg(theme.text_primary),
+                    &p_lbl,
+                    Style::default()
+                        .fg(theme.amber)
+                        .add_modifier(Modifier::BOLD),
+                );
+            } else {
+                f.render_widget(
+                    Paragraph::new(Span::styled(f2_left, Style::default().fg(theme.text_primary))),
+                    bottom_row,
+                );
+            }
+        } else if let Some(w) = total_w {
+            render_total_power_row(f, bottom_row, w, pwr_state, snap, theme, lang);
+        }
+    }
+}
+
+fn render_total_power_row(
+    f: &mut Frame,
+    area: Rect,
+    total_w: f32,
+    state_label: &str,
+    snap: &SystemSnapshot,
+    theme: &Theme,
+    lang: Lang,
+) {
+    let left_line = Line::from(vec![
+        Span::styled(
+            if lang.is_zh() { "整机功耗 " } else { "Total Power " },
+            Style::default().fg(theme.text_muted),
+        ),
+        Span::styled(
+            format!("{:.1}W", total_w),
+            Style::default()
+                .fg(theme.amber)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" ({})", state_label),
+            Style::default().fg(theme.text_muted),
+        ),
+    ]);
+    let other_str = match (snap.cpu.power_watts, snap.gpu.power_watts) {
+        (Some(cw), Some(gw)) if area.width >= 36 => {
+            let other = (total_w - cw - gw).max(0.0);
+            if lang.is_zh() {
+                format!("其它 {:.1}W", other)
+            } else {
+                format!("Other {:.1}W", other)
             }
         }
+        _ => String::new(),
+    };
+    if other_str.is_empty() {
+        f.render_widget(Paragraph::new(left_line), area);
+    } else {
+        super::render_split_line_widget(
+            f,
+            area,
+            left_line,
+            &other_str,
+            Style::default().fg(theme.text_muted),
+        );
     }
 }
 

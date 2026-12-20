@@ -31,6 +31,7 @@ fn sample_snapshot() -> SystemSnapshot {
             system_pct: 10.0,
             idle_pct: 58.0,
             temp_c: Some(52.4),
+            power_watts: Some(6.4),
             thermal_state: ThermalState::Nominal,
             core_count: 12,
             p_core_count: Some(6),
@@ -52,6 +53,7 @@ fn sample_snapshot() -> SystemSnapshot {
             render_pct: 21.0,
             tiler_pct: 7.0,
             temp_c: Some(49.0),
+            power_watts: Some(3.8),
             in_use_mem_bytes: 1_800_000_000,
             alloc_mem_bytes: 4_200_000_000,
             pb_size_bytes: 64 * 1024 * 1024,
@@ -114,6 +116,7 @@ fn sample_snapshot() -> SystemSnapshot {
             temp_c: Some(31.2),
             time_remaining_mins: Some(45),
         }),
+        system_power_watts: Some(14.6),
         fan: FanMetrics {
             fans: vec![FanInfo {
                 index: 0,
@@ -376,6 +379,44 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                     .unwrap();
                 let rendered = buffer_to_text(terminal.backend().buffer());
                 assert!(rendered.contains("vitals"), "missing header at {}x{}", w, h);
+                if !compact && w >= 100 && h >= 28 {
+                    assert!(
+                        rendered.contains("6.4W · 52.4°C"),
+                        "Desktop CPU card missing power+temp at {}x{} ({:?}):\n{}",
+                        w,
+                        h,
+                        lang,
+                        rendered
+                    );
+                    let expected_gpu = if lang.is_zh() {
+                        "18 核 · 3.8W · 49°C"
+                    } else {
+                        "18 Core · 3.8W · 49°C"
+                    };
+                    assert!(
+                        rendered.contains(expected_gpu),
+                        "Desktop GPU card missing '{}' at {}x{} ({:?}):\n{}",
+                        expected_gpu,
+                        w,
+                        h,
+                        lang,
+                        rendered
+                    );
+                    let expected_total = if lang.is_zh() {
+                        "整机功耗 14.6W"
+                    } else {
+                        "Total Power 14.6W"
+                    };
+                    assert!(
+                        rendered.contains(expected_total),
+                        "Desktop Fan/Power card missing '{}' at {}x{} ({:?}):\n{}",
+                        expected_total,
+                        w,
+                        h,
+                        lang,
+                        rendered
+                    );
+                }
                 if w >= 38 && h >= 14 {
                     assert!(
                         rendered.contains("[q]"),
@@ -520,6 +561,47 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                 .unwrap();
             assert!(buffer_to_text(terminal.backend().buffer()).contains("[Esc]"));
         }
+    }
+
+    // Verify desktop Mac (no battery) displays whole-system power in top bar, FAN card & CPU modal
+    let mut desktop_mac = snap.clone();
+    desktop_mac.battery = None;
+    for (lang, exp_top, exp_card, exp_modal) in [
+        (Lang::En, "⚡ Total 14.6W", "Total Power 14.6W (AC)", "System & Silicon Power"),
+        (Lang::Zh, "⚡ 总功耗 14.6W", "整机功耗 14.6W (交流电)", "整机与芯片功耗"),
+    ] {
+        let backend = TestBackend::new(120, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut hits = HitMap::with_capacity(64);
+        terminal
+            .draw(|f| {
+                render_dashboard(
+                    f,
+                    f.area(),
+                    &desktop_mac,
+                    &history,
+                    &theme,
+                    lang,
+                    FocusCard::Fan,
+                    1,
+                    false,
+                    false,
+                    None,
+                    0,
+                    None,
+                    &mut hits,
+                )
+            })
+            .unwrap();
+        let txt = buffer_to_text(terminal.backend().buffer());
+        assert!(txt.contains(exp_top), "Top bar missing '{}':\n{}", exp_top, txt);
+        assert!(txt.contains(exp_card), "FAN card missing '{}':\n{}", exp_card, txt);
+
+        terminal
+            .draw(|f| render_cpu_modal(f, f.area(), &desktop_mac, 0, lang, &theme, &mut hits))
+            .unwrap();
+        let mtxt = buffer_to_text(terminal.backend().buffer());
+        assert!(mtxt.contains(exp_modal), "CPU modal missing '{}':\n{}", exp_modal, mtxt);
     }
 }
 
@@ -725,6 +807,8 @@ fn test_mobile_and_desktop_information_parity() {
         "nova.local",
         "2d 5h",
         "Apple M3 Pro",
+        "6.4W",
+        "3.8W",
         "18 核",
         "45m",
         "96%(112c)",
@@ -792,7 +876,7 @@ fn test_mobile_and_desktop_information_parity() {
         .draw(|f| render_cpu_modal(f, f.area(), &snap, 0, Lang::Zh, &theme, &mut hits))
         .unwrap();
     let cpu_txt = buffer_to_text(terminal.backend().buffer());
-    for needle in ["散热正常", "负载", "E00", "P11", "电池与功耗", "健康", "循环", "预计剩余"] {
+    for needle in ["6.4W", "散热正常", "负载", "E00", "P11", "电池与功耗", "健康", "循环", "预计剩余"] {
         assert!(cpu_txt.contains(needle), "Mobile CPU modal missing '{}':\n{}", needle, cpu_txt);
     }
 
@@ -801,7 +885,7 @@ fn test_mobile_and_desktop_information_parity() {
         .draw(|f| render_gpu_modal(f, f.area(), &snap, Lang::Zh, &theme, &mut hits))
         .unwrap();
     let gpu_txt = buffer_to_text(terminal.backend().buffer());
-    for needle in ["2GP", "2.14 1.88 1.62", "0x3FF", "几何", "显存"] {
+    for needle in ["2GP", "3.8W", "2.14 1.88 1.62", "0x3FF", "几何", "显存"] {
         assert!(gpu_txt.contains(needle), "Mobile GPU modal missing '{}':\n{}", needle, gpu_txt);
     }
 

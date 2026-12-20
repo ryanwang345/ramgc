@@ -125,7 +125,7 @@ pub(super) fn cmd_guide() {
     println!("  P / E Cores        : Performance cores (heavy bursts) vs Efficiency cores (low-power background)");
     println!("  Load Avg (1/5/15m) : Average runnable tasks over 1, 5, 15 min (above core count = saturation)");
     println!("  Uptime             : Elapsed time since last macOS boot (kern.boottime)");
-    println!("  CPU Temp           : Average SoC die thermal sensor temperature via IOHID/SMC");
+    println!("  CPU Temp & Power   : SoC die temperature (IOHID/SMC) & live CPU power draw in Watts (IOReport/SMC)");
 
     println!("\n[GPU (Apple Silicon Metal / IOAccelerator)]");
     println!("  Device %           : Overall GPU busy ratio across all hardware execution pipelines");
@@ -136,6 +136,7 @@ pub(super) fn cmd_guide() {
     println!("  PB Size            : Tiler Parameter Buffer size for geometry data");
     println!("  SplitScene         : Count of scenes split due to PB overflow (0 is optimal)");
     println!("  Recovery           : Count of GPU hang/reset recoveries (healthy should remain 0)");
+    println!("  GPU Power          : Live GPU power draw in Watts via IOReport Energy Model / AppleSMC");
     println!("  Last Submit        : Most recent PID submitting GPU command buffers");
 
     println!("\n[RAM & Process Governance]");
@@ -236,9 +237,13 @@ pub(super) fn cmd_gpu(as_json: bool) {
             );
         }
     }
+    let gpu_pwr = g
+        .power_watts
+        .map(|w| format!(" | Power {:.1}W", w))
+        .unwrap_or_default();
     println!(
-        "Pipelines : Device {:.0}% | Renderer {:.0}% | Tiler {:.0}% | Temp {}",
-        g.device_pct, g.render_pct, g.tiler_pct, temp
+        "Pipelines : Device {:.0}% | Renderer {:.0}% | Tiler {:.0}%{} | Temp {}",
+        g.device_pct, g.render_pct, g.tiler_pct, gpu_pwr, temp
     );
     println!(
         "GPU Mem   : In-Use {} / Alloc {} | PB {} | TiledScene {}",
@@ -306,27 +311,41 @@ pub(super) fn cmd_ports(as_json: bool) {
 
 pub(super) fn print_status_bar(snap: &SystemSnapshot) {
     let cpu_total = snap.cpu.user_pct + snap.cpu.system_pct;
+    let cpu_w = snap
+        .cpu
+        .power_watts
+        .map(|w| format!(" {:.1}W", w))
+        .unwrap_or_default();
     let temp = snap
         .cpu
         .temp_c
         .map(|t| format!(" {:.0}°C", t))
         .unwrap_or_default();
-    let bat = snap
-        .battery
-        .as_ref()
-        .map(|b| {
-            let w = b
-                .power_watts
-                .map(|v| format!(" {:.1}W", v))
-                .unwrap_or_default();
-            format!(" | BAT {:.0}%{}", b.charge_pct, w)
-        })
+    let gpu_w = snap
+        .gpu
+        .power_watts
+        .map(|w| format!(" {:.1}W", w))
         .unwrap_or_default();
+    let total_w = snap
+        .system_power_watts
+        .or_else(|| snap.battery.as_ref().and_then(|b| b.power_watts));
+    let bat = if let Some(b) = snap.battery.as_ref() {
+        let w = total_w
+            .map(|v| format!(" {:.1}W", v))
+            .unwrap_or_default();
+        format!(" | BAT {:.0}%{}", b.charge_pct, w)
+    } else if let Some(w) = total_w {
+        format!(" | PWR {:.1}W", w)
+    } else {
+        String::new()
+    };
     println!(
-        "CPU {:.0}%{} | GPU {:.0}% | RAM {}/{}{} | ↓{} ↑{}",
+        "CPU {:.0}%{}{} | GPU {:.0}%{} | RAM {}/{}{} | ↓{} ↑{}",
         cpu_total,
+        cpu_w,
         temp,
         snap.gpu.device_pct,
+        gpu_w,
         format_gib_short(snap.ram.used_bytes),
         format_gib_short(snap.ram.total_bytes),
         bat,
@@ -364,16 +383,27 @@ pub(super) fn print_once(snap: &SystemSnapshot) {
         "OS   : {} ({}) | {} | {} | Model: {}",
         snap.os.os_name, snap.os.os_build, snap.os.kernel_version, snap.os.arch, snap.os.model
     );
+    let cpu_pwr = snap
+        .cpu
+        .power_watts
+        .map(|w| format!(" | Power: {:.1}W", w))
+        .unwrap_or_default();
     println!(
-        "CPU  : {} ({}) | Temp: {} [{}] | User {:.0}% | Sys {:.0}% | Idle {:.0}%",
+        "CPU  : {} ({}){} | Temp: {} [{}] | User {:.0}% | Sys {:.0}% | Idle {:.0}%",
         snap.cpu.chip_name,
         pe,
+        cpu_pwr,
         temp,
         snap.cpu.thermal_state.as_str(),
         snap.cpu.user_pct,
         snap.cpu.system_pct,
         snap.cpu.idle_pct
     );
+    let gpu_pwr = snap
+        .gpu
+        .power_watts
+        .map(|w| format!(" | Power {:.1}W", w))
+        .unwrap_or_default();
     let gpu_temp = snap
         .gpu
         .temp_c
@@ -389,13 +419,14 @@ pub(super) fn print_once(snap: &SystemSnapshot) {
         String::new()
     };
     println!(
-        "GPU  : {} ({}) | Device {:.0}% | Render {:.0}% | Tiler {:.0}%{}{}",
+        "GPU  : {} ({}) | Device {:.0}% | Render {:.0}% | Tiler {:.0}%{}{}{}",
         snap.gpu.chip_name,
         gpu_cores,
         snap.gpu.device_pct,
         snap.gpu.render_pct,
         snap.gpu.tiler_pct,
         gpu_mem,
+        gpu_pwr,
         gpu_temp
     );
 
@@ -458,6 +489,9 @@ pub(super) fn print_once(snap: &SystemSnapshot) {
         snap.ram.pressure.as_str()
     );
 
+    let total_w = snap
+        .system_power_watts
+        .or_else(|| snap.battery.as_ref().and_then(|b| b.power_watts));
     if let Some(bat) = &snap.battery {
         let state = if bat.fully_charged {
             "Full"
@@ -468,9 +502,8 @@ pub(super) fn print_once(snap: &SystemSnapshot) {
         } else {
             "Battery"
         };
-        let w = bat
-            .power_watts
-            .map(|v| format!(" | {:.1}W", v))
+        let w = total_w
+            .map(|v| format!(" | Total {:.1}W", v))
             .unwrap_or_default();
         let health = bat
             .health_pct
@@ -488,6 +521,19 @@ pub(super) fn print_once(snap: &SystemSnapshot) {
             "PWR  : {:.0}% ({}){}{}{}{}",
             bat.charge_pct, state, w, health, cyc, rem
         );
+    } else if let Some(tw) = total_w {
+        let breakdown = match (snap.cpu.power_watts, snap.gpu.power_watts) {
+            (Some(cw), Some(gw)) => {
+                format!(
+                    " (CPU {:.1}W + GPU {:.1}W + Other {:.1}W)",
+                    cw,
+                    gw,
+                    (tw - cw - gw).max(0.0)
+                )
+            }
+            _ => String::new(),
+        };
+        println!("PWR  : Total {:.1}W (AC Power){}", tw, breakdown);
     }
 
     if snap.fan.fans.is_empty() {

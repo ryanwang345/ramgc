@@ -303,6 +303,27 @@ pub(super) fn render_split_line(
     );
 }
 
+pub(super) fn render_split_line_right_spans(
+    f: &mut Frame,
+    area: Rect,
+    left: &str,
+    left_style: Style,
+    right: Line<'_>,
+    right_width: u16,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let right_len = right_width.min(area.width.saturating_sub(1));
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(1), Constraint::Length(right_len)])
+        .split(area);
+
+    f.render_widget(Paragraph::new(Span::styled(left, left_style)), cols[0]);
+    f.render_widget(Paragraph::new(right).alignment(Alignment::Right), cols[1]);
+}
+
 pub(super) fn render_split_line_widget(
     f: &mut Frame,
     area: Rect,

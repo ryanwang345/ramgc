@@ -31,6 +31,8 @@ pub struct CpuMetrics {
     pub system_pct: f32,
     pub idle_pct: f32,
     pub temp_c: Option<f32>,
+    /// Real-time CPU package/cluster power consumption in Watts
+    pub power_watts: Option<f32>,
     pub thermal_state: ThermalState,
     pub core_count: usize,
     pub p_core_count: Option<usize>,
@@ -54,6 +56,8 @@ pub struct GpuMetrics {
     pub render_pct: f32,
     pub tiler_pct: f32,
     pub temp_c: Option<f32>,
+    /// Real-time GPU power consumption in Watts
+    pub power_watts: Option<f32>,
     pub in_use_mem_bytes: u64,
     pub alloc_mem_bytes: u64,
     pub pb_size_bytes: u64,
@@ -289,6 +293,8 @@ pub struct SystemSnapshot {
     pub disk: DiskMetrics,
     pub ram: RamMetrics,
     pub battery: Option<BatteryMetrics>,
+    /// Real-time whole-system power consumption in Watts (works on both desktops & laptops)
+    pub system_power_watts: Option<f32>,
     pub fan: FanMetrics,
     pub net: NetMetrics,
     pub top_processes: Vec<ProcessEntry>,

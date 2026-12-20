@@ -69,13 +69,16 @@ pub(super) fn cmd_record(duration_secs: u64, interval_ms: u64, format: RecordFor
     if matches!(format, RecordFormat::Csv) {
         let _ = writeln!(
             writer,
-            "timestamp,cpu_pct,cpu_temp_c,thermal_state,gpu_pct,ram_used_gb,ram_pressure,swap_gb,pageouts_s,disk_read_mbs,disk_write_mbs,net_down_mbs,net_up_mbs"
+            "timestamp,total_watts,cpu_pct,cpu_watts,cpu_temp_c,thermal_state,gpu_pct,gpu_watts,ram_used_gb,ram_pressure,swap_gb,pageouts_s,disk_read_mbs,disk_write_mbs,net_down_mbs,net_up_mbs"
         );
     }
 
+    let mut total_w_s = SeriesStats::default();
     let mut cpu_s = SeriesStats::default();
+    let mut cpu_w_s = SeriesStats::default();
     let mut temp_s = SeriesStats::default();
     let mut gpu_s = SeriesStats::default();
+    let mut gpu_w_s = SeriesStats::default();
     let mut ram_s = SeriesStats::default();
     let mut disk_s = SeriesStats::default();
     let mut net_s = SeriesStats::default();
@@ -98,30 +101,58 @@ pub(super) fn cmd_record(duration_secs: u64, interval_ms: u64, format: RecordFor
         let net_d_mb = snap.net.down_bytes_per_sec / (1024.0 * 1024.0);
         let net_u_mb = snap.net.up_bytes_per_sec / (1024.0 * 1024.0);
 
+        let tot_w_opt = snap
+            .system_power_watts
+            .or_else(|| snap.battery.as_ref().and_then(|b| b.power_watts));
+        if let Some(w) = tot_w_opt {
+            total_w_s.push(w as f64);
+        }
         cpu_s.push(cpu_tot);
+        if let Some(w) = snap.cpu.power_watts {
+            cpu_w_s.push(w as f64);
+        }
         if let Some(t) = snap.cpu.temp_c {
             temp_s.push(t as f64);
         }
         gpu_s.push(snap.gpu.device_pct as f64);
+        if let Some(w) = snap.gpu.power_watts {
+            gpu_w_s.push(w as f64);
+        }
         ram_s.push(ram_gb);
         disk_s.push(disk_r_mb + disk_w_mb);
         net_s.push(net_d_mb + net_u_mb);
 
         match format {
             RecordFormat::Csv => {
+                let tot_w_cell = tot_w_opt
+                    .map(|w| format!("{:.1}", w))
+                    .unwrap_or_default();
+                let cpu_w_cell = snap
+                    .cpu
+                    .power_watts
+                    .map(|w| format!("{:.1}", w))
+                    .unwrap_or_default();
                 let temp_cell = snap
                     .cpu
                     .temp_c
                     .map(|t| format!("{:.1}", t))
                     .unwrap_or_default();
+                let gpu_w_cell = snap
+                    .gpu
+                    .power_watts
+                    .map(|w| format!("{:.1}", w))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     writer,
-                    "{},{:.1},{},{},{:.1},{:.2},{},{:.2},{:.1},{:.2},{:.2},{:.2},{:.2}",
+                    "{},{},{:.1},{},{},{},{:.1},{},{:.2},{},{:.2},{:.1},{:.2},{:.2},{:.2},{:.2}",
                     ts,
+                    tot_w_cell,
                     cpu_tot,
+                    cpu_w_cell,
                     temp_cell,
                     snap.cpu.thermal_state.as_str(),
                     snap.gpu.device_pct,
+                    gpu_w_cell,
                     ram_gb,
                     snap.ram.pressure.as_str(),
                     swap_gb,
@@ -134,15 +165,26 @@ pub(super) fn cmd_record(duration_secs: u64, interval_ms: u64, format: RecordFor
             }
             RecordFormat::Jsonl => {
                 let line = format!(
-                    "{{\"ts\":{},\"cpu_pct\":{:.1},\"cpu_temp_c\":{},\"thermal\":\"{}\",\"gpu_pct\":{:.1},\"ram_used_gb\":{:.2},\"ram_pressure\":\"{}\",\"swap_gb\":{:.2},\"pageouts_s\":{:.1},\"disk_read_mbs\":{:.2},\"disk_write_mbs\":{:.2},\"net_down_mbs\":{:.2},\"net_up_mbs\":{:.2}}}",
+                    "{{\"ts\":{},\"total_watts\":{},\"cpu_pct\":{:.1},\"cpu_watts\":{},\"cpu_temp_c\":{},\"thermal\":\"{}\",\"gpu_pct\":{:.1},\"gpu_watts\":{},\"ram_used_gb\":{:.2},\"ram_pressure\":\"{}\",\"swap_gb\":{:.2},\"pageouts_s\":{:.1},\"disk_read_mbs\":{:.2},\"disk_write_mbs\":{:.2},\"net_down_mbs\":{:.2},\"net_up_mbs\":{:.2}}}",
                     ts,
+                    tot_w_opt
+                        .map(|w| format!("{:.1}", w))
+                        .unwrap_or_else(|| "null".to_string()),
                     cpu_tot,
+                    snap.cpu
+                        .power_watts
+                        .map(|w| format!("{:.1}", w))
+                        .unwrap_or_else(|| "null".to_string()),
                     snap.cpu
                         .temp_c
                         .map(|t| format!("{:.1}", t))
                         .unwrap_or_else(|| "null".to_string()),
                     snap.cpu.thermal_state.as_str(),
                     snap.gpu.device_pct,
+                    snap.gpu
+                        .power_watts
+                        .map(|w| format!("{:.1}", w))
+                        .unwrap_or_else(|| "null".to_string()),
                     ram_gb,
                     snap.ram.pressure.as_str(),
                     swap_gb,
@@ -189,9 +231,12 @@ pub(super) fn cmd_record(duration_secs: u64, interval_ms: u64, format: RecordFor
             );
         }
     };
+    print_row("Total Power", "W", &total_w_s);
     print_row("CPU Total", "%", &cpu_s);
+    print_row("CPU Power", "W", &cpu_w_s);
     print_row("CPU Temp", "C", &temp_s);
     print_row("GPU Device", "%", &gpu_s);
+    print_row("GPU Power", "W", &gpu_w_s);
     print_row("RAM Used", "G", &ram_s);
     print_row("Disk R+W", "M", &disk_s);
     print_row("Net D+U", "M", &net_s);

@@ -70,13 +70,22 @@ pub(super) fn render_compact_hud(
 
     // Row 0: CPU
     let cpu_total = (snap.cpu.user_pct + snap.cpu.system_pct).clamp(0.0, 100.0);
+    let cpu_pwr_str = snap
+        .cpu
+        .power_watts
+        .map(|w| format!(" {:.1}W", w))
+        .unwrap_or_default();
     let temp_str = snap
         .cpu
         .temp_c
         .map(|t| format!(" {:.0}°C", t))
         .unwrap_or_default();
     if show_bar && narrow {
-        let val = format!("{:>3.0}%{}", cpu_total, temp_str);
+        let val = if inner.width >= 40 {
+            format!("{:>3.0}%{}{}", cpu_total, cpu_pwr_str, temp_str)
+        } else {
+            format!("{:>3.0}%{}", cpu_total, temp_str)
+        };
         render_compact_bar_row(
             f,
             rows[0],
@@ -104,6 +113,7 @@ pub(super) fn render_compact_hud(
                     format!(" (U:{:.0}% S:{:.0}%)", snap.cpu.user_pct, snap.cpu.system_pct),
                     Style::default().fg(theme.text_muted),
                 ),
+                Span::styled(cpu_pwr_str, Style::default().fg(theme.amber)),
                 Span::styled(
                     temp_str,
                     Style::default().fg(
@@ -120,8 +130,22 @@ pub(super) fn render_compact_hud(
     hits.push(rows[0], UiAction::OpenCpu);
 
     // Row 1: GPU
+    let gpu_pwr_str = snap
+        .gpu
+        .power_watts
+        .map(|w| format!(" {:.1}W", w))
+        .unwrap_or_default();
+    let gpu_temp_str = snap
+        .gpu
+        .temp_c
+        .map(|t| format!(" {:.0}°C", t))
+        .unwrap_or_default();
     if show_bar && narrow {
-        let val = format!("D{:>2.0}% R{:.0}%", snap.gpu.device_pct, snap.gpu.render_pct);
+        let val = if inner.width >= 40 && !gpu_pwr_str.is_empty() {
+            format!("D{:>2.0}%{}", snap.gpu.device_pct, gpu_pwr_str)
+        } else {
+            format!("D{:>2.0}% R{:.0}%", snap.gpu.device_pct, snap.gpu.render_pct)
+        };
         render_compact_bar_row(
             f,
             rows[1],
@@ -147,6 +171,16 @@ pub(super) fn render_compact_hud(
                         snap.gpu.device_pct, snap.gpu.render_pct, snap.gpu.tiler_pct
                     ),
                     Style::default().fg(theme.text_primary),
+                ),
+                Span::styled(gpu_pwr_str, Style::default().fg(theme.amber)),
+                Span::styled(
+                    gpu_temp_str,
+                    Style::default().fg(
+                        snap.gpu
+                            .temp_c
+                            .map(|t| theme.temp_color(t))
+                            .unwrap_or(theme.text_muted),
+                    ),
                 ),
             ])),
             rows[1],
@@ -286,9 +320,11 @@ pub(super) fn render_compact_hud(
     hits.push(rows[5], UiAction::OpenNet);
 
     // Row 6: PWR
+    let total_w = snap
+        .system_power_watts
+        .or_else(|| snap.battery.as_ref().and_then(|b| b.power_watts));
     if let Some(bat) = &snap.battery {
-        let w = bat
-            .power_watts
+        let w = total_w
             .map(|v| format!(" · {:.1}W", v))
             .unwrap_or_default();
         f.render_widget(
@@ -298,6 +334,20 @@ pub(super) fn render_compact_hud(
                     format!("{:.0}%{}", bat.charge_pct, w),
                     Style::default().fg(theme.text_primary),
                 ),
+            ])),
+            rows[6],
+        );
+        hits.push(rows[6], UiAction::OpenCpu);
+    } else if let Some(w) = total_w {
+        let label = if lang.is_zh() {
+            format!("整机 {:.1}W (交流电)", w)
+        } else {
+            format!("Total {:.1}W (AC)", w)
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("PWR  ", Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
+                Span::styled(label, Style::default().fg(theme.text_primary)),
             ])),
             rows[6],
         );

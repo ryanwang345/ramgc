@@ -223,8 +223,9 @@ pub(super) fn render_top_bar(
                 } else {
                     "🔋"
                 };
-                let watts = bat
-                    .power_watts
+                let watts = snap
+                    .system_power_watts
+                    .or(bat.power_watts)
                     .map(|pw| format!(" {:.1}W", pw))
                     .unwrap_or_default();
                 let txt = format!("{}{:.0}%{} ", icon, bat.charge_pct, watts);
@@ -233,6 +234,17 @@ pub(super) fn render_top_bar(
                     Line::from(Span::styled(
                         txt,
                         Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    )),
+                    rw,
+                    UiAction::OpenCpu,
+                )
+            } else if let Some(pw) = snap.system_power_watts {
+                let txt = format!("⚡{:.1}W ", pw);
+                let rw = display_width(&txt);
+                (
+                    Line::from(Span::styled(
+                        txt,
+                        Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
                     )),
                     rw,
                     UiAction::OpenCpu,
@@ -295,8 +307,9 @@ pub(super) fn render_top_bar(
                 } else {
                     "🔋"
                 };
-                let watts = bat
-                    .power_watts
+                let watts = snap
+                    .system_power_watts
+                    .or(bat.power_watts)
                     .map(|pw| format!(" {:.1}W", pw))
                     .unwrap_or_default();
                 let pwr = format!("{} {:.0}%{} ", icon, bat.charge_pct, watts);
@@ -304,6 +317,22 @@ pub(super) fn render_top_bar(
                 spans.push(Span::styled(
                     pwr,
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ));
+                UiAction::OpenCpu
+            } else if let Some(pw) = snap.system_power_watts {
+                let pwr = if w >= 96 {
+                    if lang.is_zh() {
+                        format!("⚡ 总功耗 {:.1}W ", pw)
+                    } else {
+                        format!("⚡ Total {:.1}W ", pw)
+                    }
+                } else {
+                    format!("⚡ {:.1}W ", pw)
+                };
+                rw += display_width(&pwr);
+                spans.push(Span::styled(
+                    pwr,
+                    Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
                 ));
                 UiAction::OpenCpu
             } else {

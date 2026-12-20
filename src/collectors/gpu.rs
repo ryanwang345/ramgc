@@ -76,7 +76,12 @@ impl GpuCollector {
         }
     }
 
-    pub fn sample(&self, smc: Option<&SmcConnection>, iohid_gpu_temp: Option<f32>) -> GpuMetrics {
+    pub fn sample(
+        &self,
+        smc: Option<&SmcConnection>,
+        iohid_gpu_temp: Option<f32>,
+        power_watts: Option<f32>,
+    ) -> GpuMetrics {
         let mut device_pct: f32 = 0.0;
         let mut render_pct: f32 = 0.0;
         let mut tiler_pct: f32 = 0.0;
@@ -139,6 +144,7 @@ impl GpuCollector {
             render_pct,
             tiler_pct,
             temp_c,
+            power_watts,
             in_use_mem_bytes,
             alloc_mem_bytes,
             pb_size_bytes,
