@@ -30,15 +30,16 @@ use crate::collectors::ram::inspect_process;
 use crate::collectors::SystemCollector;
 use crate::config::AppConfig;
 use crate::state::{
-    format_bytes_human, format_bytes_short, format_storage_size, DevJunkEntry, DirItemEntry,
-    FanControlMode, FileInspectInfo, LanDevice, LargeFileEntry, ProcessGroup, StorageCategoryData,
-    StorageCategoryKind, SystemFileEntry, SystemSnapshot, TelemetryHistory, WifiStatus,
+    format_bytes_human, format_bytes_short, format_storage_size, BluetoothSnapshot, DevJunkEntry,
+    DirItemEntry, FanControlMode, FileInspectInfo, IoDevicesSnapshot, LanDevice, LargeFileEntry,
+    ProcessGroup, StorageCategoryData, StorageCategoryKind, SystemFileEntry, SystemSnapshot,
+    TelemetryHistory, WifiStatus,
 };
 use crate::ui::actions::{
     DiskDeleteKind, DiskModalTab, FileSortMode, HitMap, NetModalTab, ProcFilterPreset, SortMode,
     UiAction,
 };
-use crate::ui::cards::{render_dashboard, FocusCard, ToastKind};
+use crate::ui::cards::{render_dashboard, DashboardPeripherals, FocusCard, ToastKind};
 use crate::ui::i18n::Lang;
 use crate::ui::modals::{
     render_cpu_modal, render_disk_modal, render_fan_modal, render_gpu_modal, render_help_modal,
@@ -58,9 +59,9 @@ use crossterm::terminal::{
 use process_ops::{
     apply_batch_signal, fill_browse_indices, fill_junk_indices, fill_large_indices,
     fill_storage_item_indices, fill_sys_indices, fill_visible_proc_indices,
-    resolve_ram_signal_targets, start_dir_size_calc, start_junk_scan, start_large_scan,
-    start_storage_scan, start_system_scan, start_wifi_scan, toggle_check_at,
-    toggle_check_group_at, DiskScanMsg, WifiScanResult,
+    resolve_ram_signal_targets, start_bluetooth_scan, start_dir_size_calc, start_io_scan,
+    start_junk_scan, start_large_scan, start_storage_scan, start_system_scan, start_wifi_scan,
+    toggle_check_at, toggle_check_group_at, DiskScanMsg, WifiScanResult,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::TableState;
@@ -421,7 +422,7 @@ impl Default for FanUiState {
     }
 }
 
-/// State owned by the Network, Wi-Fi Devices & Listening Ports modal (`[n]`).
+/// State owned by the Network, Wi-Fi Devices, Listening Ports, Bluetooth & I/O modal (`[n]` / `[b]` / `[i]`).
 struct NetModalState {
     tab: NetModalTab,
     wifi: Option<WifiStatus>,
@@ -430,13 +431,33 @@ struct NetModalState {
     selected_device: usize,
     scanned: bool,
     scanning: bool,
+    last_wifi_poll: Option<Instant>,
+    last_wifi_ip: String,
     tx: mpsc::Sender<WifiScanResult>,
     rx: mpsc::Receiver<WifiScanResult>,
+    bluetooth: Option<BluetoothSnapshot>,
+    bt_table_state: TableState,
+    selected_bt: usize,
+    bt_scanned: bool,
+    bt_scanning: bool,
+    last_bt_poll: Option<Instant>,
+    bt_tx: mpsc::Sender<Option<BluetoothSnapshot>>,
+    bt_rx: mpsc::Receiver<Option<BluetoothSnapshot>>,
+    io_devices: Option<IoDevicesSnapshot>,
+    io_table_state: TableState,
+    selected_io: usize,
+    io_scanned: bool,
+    io_scanning: bool,
+    last_io_poll: Option<Instant>,
+    io_tx: mpsc::Sender<IoDevicesSnapshot>,
+    io_rx: mpsc::Receiver<IoDevicesSnapshot>,
 }
 
 impl NetModalState {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
+        let (bt_tx, bt_rx) = mpsc::channel();
+        let (io_tx, io_rx) = mpsc::channel();
         Self {
             tab: NetModalTab::WifiDevices,
             wifi: None,
@@ -445,17 +466,31 @@ impl NetModalState {
             selected_device: 0,
             scanned: false,
             scanning: false,
+            last_wifi_poll: None,
+            last_wifi_ip: String::new(),
             tx,
             rx,
+            bluetooth: None,
+            bt_table_state: TableState::default(),
+            selected_bt: 0,
+            bt_scanned: false,
+            bt_scanning: false,
+            last_bt_poll: None,
+            bt_tx,
+            bt_rx,
+            io_devices: None,
+            io_table_state: TableState::default(),
+            selected_io: 0,
+            io_scanned: false,
+            io_scanning: false,
+            last_io_poll: None,
+            io_tx,
+            io_rx,
         }
     }
 
     fn reset_and_shrink(&mut self) {
-        if !self.scanning {
-            self.devices.clear();
-            self.devices.shrink_to_fit();
-            self.scanned = false;
-        }
+        // Keep latest snapshots warm so the live main-dashboard tables stay populated!
     }
 }
 
@@ -506,6 +541,23 @@ impl TuiApp {
         let mut history = TelemetryHistory::new();
         history.push(&snapshot);
 
+        let mut net_modal = NetModalState::new();
+        net_modal.last_wifi_ip = snapshot.net.local_ip.clone();
+        // Kick off non-blocking background scans so the live dashboard Wi-Fi, Bluetooth & I/O tables populate right away!
+        start_wifi_scan(
+            &net_modal.tx,
+            &mut net_modal.scanning,
+            snapshot.net.local_ip.clone(),
+            snapshot.net.primary_iface.clone(),
+            None,
+            None,
+        );
+        net_modal.last_wifi_poll = Some(Instant::now());
+        start_bluetooth_scan(&net_modal.bt_tx, &mut net_modal.bt_scanning);
+        net_modal.last_bt_poll = Some(Instant::now());
+        start_io_scan(&net_modal.io_tx, &mut net_modal.io_scanning);
+        net_modal.last_io_poll = Some(Instant::now());
+
         Self {
             tick_rate: Duration::from_millis(opts.interval_ms.max(250)),
             theme_kind: opts.theme,
@@ -520,11 +572,11 @@ impl TuiApp {
             paused: false,
             modal: ActiveModal::None,
             focus: FocusCard::None,
-            hits: HitMap::with_capacity(24),
+            hits: HitMap::with_capacity(32),
             ram: RamModalState::default(),
             disk: DiskModalState::new(),
             fan: FanUiState::default(),
-            net_modal: NetModalState::new(),
+            net_modal,
             net_table_state: TableState::default(),
             selected_port: 0,
             cpu_scroll: 0,
@@ -616,6 +668,34 @@ impl TuiApp {
                 .net_modal
                 .selected_device
                 .min(self.net_modal.devices.len().saturating_sub(1));
+            self.dirty = true;
+        }
+        while let Ok(bt_opt) = self.net_modal.bt_rx.try_recv() {
+            if bt_opt.is_some() {
+                self.net_modal.bluetooth = bt_opt;
+            }
+            self.net_modal.bt_scanned = true;
+            self.net_modal.bt_scanning = false;
+            let bt_len = self
+                .net_modal
+                .bluetooth
+                .as_ref()
+                .map(|b| b.devices.len())
+                .unwrap_or(0);
+            self.net_modal.selected_bt = self.net_modal.selected_bt.min(bt_len.saturating_sub(1));
+            self.dirty = true;
+        }
+        while let Ok(io_snap) = self.net_modal.io_rx.try_recv() {
+            self.net_modal.io_devices = Some(io_snap);
+            self.net_modal.io_scanned = true;
+            self.net_modal.io_scanning = false;
+            let io_len = self
+                .net_modal
+                .io_devices
+                .as_ref()
+                .map(|b| b.devices.len())
+                .unwrap_or(0);
+            self.net_modal.selected_io = self.net_modal.selected_io.min(io_len.saturating_sub(1));
             self.dirty = true;
         }
     }
@@ -739,6 +819,36 @@ impl TuiApp {
                         .device_table_state
                         .select(Some(self.net_modal.selected_device));
                 }
+                let bt_len = self
+                    .net_modal
+                    .bluetooth
+                    .as_ref()
+                    .map(|b| b.devices.len())
+                    .unwrap_or(0);
+                if bt_len == 0 {
+                    self.net_modal.selected_bt = 0;
+                    self.net_modal.bt_table_state.select(None);
+                } else {
+                    self.net_modal.selected_bt = self.net_modal.selected_bt.min(bt_len - 1);
+                    self.net_modal
+                        .bt_table_state
+                        .select(Some(self.net_modal.selected_bt));
+                }
+                let io_len = self
+                    .net_modal
+                    .io_devices
+                    .as_ref()
+                    .map(|b| b.devices.len())
+                    .unwrap_or(0);
+                if io_len == 0 {
+                    self.net_modal.selected_io = 0;
+                    self.net_modal.io_table_state.select(None);
+                } else {
+                    self.net_modal.selected_io = self.net_modal.selected_io.min(io_len - 1);
+                    self.net_modal
+                        .io_table_state
+                        .select(Some(self.net_modal.selected_io));
+                }
             }
             _ => {}
         }
@@ -756,11 +866,21 @@ impl TuiApp {
         self.hits.clear();
 
         let area = f.area();
+        let periph = DashboardPeripherals {
+            wifi: self.net_modal.wifi.as_ref(),
+            lan_devices: &self.net_modal.devices,
+            bluetooth: self.net_modal.bluetooth.as_ref(),
+            io_devices: self.net_modal.io_devices.as_ref(),
+            scanning_wifi: self.net_modal.scanning,
+            scanning_bt: self.net_modal.bt_scanning,
+            scanning_io: self.net_modal.io_scanning,
+        };
         render_dashboard(
             f,
             area,
             &self.snapshot,
             &self.history,
+            &periph,
             &theme,
             self.lang,
             self.focus,
@@ -878,6 +998,10 @@ impl TuiApp {
                     wifi: self.net_modal.wifi.as_ref(),
                     devices: &self.net_modal.devices,
                     scanning: self.net_modal.scanning,
+                    bluetooth: self.net_modal.bluetooth.as_ref(),
+                    bt_scanning: self.net_modal.bt_scanning,
+                    io_devices: self.net_modal.io_devices.as_ref(),
+                    io_scanning: self.net_modal.io_scanning,
                     lang: self.lang,
                     toast: toast_ref,
                 };
@@ -887,6 +1011,8 @@ impl TuiApp {
                     &self.snapshot,
                     &mut self.net_table_state,
                     &mut self.net_modal.device_table_state,
+                    &mut self.net_modal.bt_table_state,
+                    &mut self.net_modal.io_table_state,
                     &net_ctx,
                     &theme,
                     &mut self.hits,
@@ -1091,6 +1217,9 @@ impl TuiApp {
                 FocusCard::Ram => Some(UiAction::OpenRam),
                 FocusCard::Disk => Some(UiAction::OpenDisk),
                 FocusCard::Net => Some(UiAction::OpenNet),
+                FocusCard::Wifi => Some(UiAction::OpenWifi),
+                FocusCard::Bluetooth => Some(UiAction::OpenBluetooth),
+                FocusCard::Io => Some(UiAction::OpenIo),
                 FocusCard::None => None,
             },
             KeyCode::Char('c') | KeyCode::Char('1') => Some(UiAction::OpenCpu),
@@ -1098,6 +1227,8 @@ impl TuiApp {
             KeyCode::Char('f') | KeyCode::Char('3') => Some(UiAction::OpenRam),
             KeyCode::Char('d') | KeyCode::Char('4') => Some(UiAction::OpenDisk),
             KeyCode::Char('n') | KeyCode::Char('5') => Some(UiAction::OpenNet),
+            KeyCode::Char('b') => Some(UiAction::OpenBluetooth),
+            KeyCode::Char('i') => Some(UiAction::OpenIo),
             KeyCode::Char('v') => Some(UiAction::OpenFan),
             KeyCode::Char('o') | KeyCode::Char('7') => Some(UiAction::OpenSystem),
             KeyCode::Char('?') | KeyCode::Char('h') | KeyCode::Char('6') => {
@@ -1354,40 +1485,86 @@ impl TuiApp {
     }
 
     fn key_on_net_modal(&mut self, code: KeyCode) -> Option<UiAction> {
+        let bt_len = self
+            .net_modal
+            .bluetooth
+            .as_ref()
+            .map(|b| b.devices.len())
+            .unwrap_or(0);
+        let io_len = self
+            .net_modal
+            .io_devices
+            .as_ref()
+            .map(|b| b.devices.len())
+            .unwrap_or(0);
         match code {
             KeyCode::Esc | KeyCode::Char('q') => Some(UiAction::CloseModal),
-            KeyCode::Tab | KeyCode::BackTab => Some(UiAction::NetSetTab(self.net_modal.tab.toggle())),
-            KeyCode::Char('1') => Some(UiAction::NetSetTab(NetModalTab::WifiDevices)),
-            KeyCode::Char('2') => Some(UiAction::NetSetTab(NetModalTab::Ports)),
             KeyCode::Up | KeyCode::Char('w') => {
-                if self.net_modal.tab == NetModalTab::WifiDevices {
-                    self.net_modal.selected_device = self.net_modal.selected_device.saturating_sub(1);
-                } else {
-                    self.selected_port = self.selected_port.saturating_sub(1);
+                match self.net_modal.tab {
+                    NetModalTab::WifiDevices => {
+                        self.net_modal.selected_device =
+                            self.net_modal.selected_device.saturating_sub(1);
+                    }
+                    NetModalTab::Ports => {
+                        self.selected_port = self.selected_port.saturating_sub(1);
+                    }
+                    NetModalTab::Bluetooth => {
+                        self.net_modal.selected_bt =
+                            self.net_modal.selected_bt.saturating_sub(1);
+                    }
+                    NetModalTab::IoDevices => {
+                        self.net_modal.selected_io =
+                            self.net_modal.selected_io.saturating_sub(1);
+                    }
                 }
                 None
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.net_modal.tab == NetModalTab::WifiDevices {
-                    if !self.net_modal.devices.is_empty() {
-                        self.net_modal.selected_device =
-                            (self.net_modal.selected_device + 1).min(self.net_modal.devices.len() - 1);
+                match self.net_modal.tab {
+                    NetModalTab::WifiDevices => {
+                        if !self.net_modal.devices.is_empty() {
+                            self.net_modal.selected_device = (self.net_modal.selected_device + 1)
+                                .min(self.net_modal.devices.len() - 1);
+                        }
                     }
-                } else if !self.snapshot.listening_ports.is_empty() {
-                    self.selected_port =
-                        (self.selected_port + 1).min(self.snapshot.listening_ports.len() - 1);
+                    NetModalTab::Ports => {
+                        if !self.snapshot.listening_ports.is_empty() {
+                            self.selected_port =
+                                (self.selected_port + 1).min(self.snapshot.listening_ports.len() - 1);
+                        }
+                    }
+                    NetModalTab::Bluetooth => {
+                        if bt_len > 0 {
+                            self.net_modal.selected_bt =
+                                (self.net_modal.selected_bt + 1).min(bt_len - 1);
+                        }
+                    }
+                    NetModalTab::IoDevices => {
+                        if io_len > 0 {
+                            self.net_modal.selected_io =
+                                (self.net_modal.selected_io + 1).min(io_len - 1);
+                        }
+                    }
                 }
                 None
             }
             KeyCode::Char('r') => Some(UiAction::NetRefresh),
-            KeyCode::Char('k') => {
-                if self.net_modal.tab == NetModalTab::Ports {
-                    Some(UiAction::NetTermPort)
-                } else {
-                    self.net_modal.selected_device = self.net_modal.selected_device.saturating_sub(1);
+            KeyCode::Char('k') => match self.net_modal.tab {
+                NetModalTab::Ports => Some(UiAction::NetTermPort),
+                NetModalTab::WifiDevices => {
+                    self.net_modal.selected_device =
+                        self.net_modal.selected_device.saturating_sub(1);
                     None
                 }
-            }
+                NetModalTab::Bluetooth => {
+                    self.net_modal.selected_bt = self.net_modal.selected_bt.saturating_sub(1);
+                    None
+                }
+                NetModalTab::IoDevices => {
+                    self.net_modal.selected_io = self.net_modal.selected_io.saturating_sub(1);
+                    None
+                }
+            },
             _ => None,
         }
     }
@@ -1422,11 +1599,22 @@ impl TuiApp {
                     self.dirty = true;
                 }
                 ActiveModal::NetDetail => {
-                    if self.net_modal.tab == NetModalTab::WifiDevices {
-                        self.net_modal.selected_device =
-                            self.net_modal.selected_device.saturating_sub(2);
-                    } else {
-                        self.selected_port = self.selected_port.saturating_sub(2);
+                    match self.net_modal.tab {
+                        NetModalTab::WifiDevices => {
+                            self.net_modal.selected_device =
+                                self.net_modal.selected_device.saturating_sub(2);
+                        }
+                        NetModalTab::Ports => {
+                            self.selected_port = self.selected_port.saturating_sub(2);
+                        }
+                        NetModalTab::Bluetooth => {
+                            self.net_modal.selected_bt =
+                                self.net_modal.selected_bt.saturating_sub(2);
+                        }
+                        NetModalTab::IoDevices => {
+                            self.net_modal.selected_io =
+                                self.net_modal.selected_io.saturating_sub(2);
+                        }
                     }
                     self.dirty = true;
                 }
@@ -1461,16 +1649,48 @@ impl TuiApp {
                     }
                 }
                 ActiveModal::NetDetail => {
-                    if self.net_modal.tab == NetModalTab::WifiDevices {
-                        if !self.net_modal.devices.is_empty() {
-                            self.net_modal.selected_device = (self.net_modal.selected_device + 2)
-                                .min(self.net_modal.devices.len() - 1);
-                            self.dirty = true;
+                    match self.net_modal.tab {
+                        NetModalTab::WifiDevices => {
+                            if !self.net_modal.devices.is_empty() {
+                                self.net_modal.selected_device =
+                                    (self.net_modal.selected_device + 2)
+                                        .min(self.net_modal.devices.len() - 1);
+                                self.dirty = true;
+                            }
                         }
-                    } else if !self.snapshot.listening_ports.is_empty() {
-                        self.selected_port =
-                            (self.selected_port + 2).min(self.snapshot.listening_ports.len() - 1);
-                        self.dirty = true;
+                        NetModalTab::Ports => {
+                            if !self.snapshot.listening_ports.is_empty() {
+                                self.selected_port = (self.selected_port + 2)
+                                    .min(self.snapshot.listening_ports.len() - 1);
+                                self.dirty = true;
+                            }
+                        }
+                        NetModalTab::Bluetooth => {
+                            let bt_len = self
+                                .net_modal
+                                .bluetooth
+                                .as_ref()
+                                .map(|b| b.devices.len())
+                                .unwrap_or(0);
+                            if bt_len > 0 {
+                                self.net_modal.selected_bt =
+                                    (self.net_modal.selected_bt + 2).min(bt_len - 1);
+                                self.dirty = true;
+                            }
+                        }
+                        NetModalTab::IoDevices => {
+                            let io_len = self
+                                .net_modal
+                                .io_devices
+                                .as_ref()
+                                .map(|b| b.devices.len())
+                                .unwrap_or(0);
+                            if io_len > 0 {
+                                self.net_modal.selected_io =
+                                    (self.net_modal.selected_io + 2).min(io_len - 1);
+                                self.dirty = true;
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -1524,14 +1744,37 @@ impl TuiApp {
             UiAction::OpenNet => {
                 self.collector.update_in_place(&mut self.snapshot, true);
                 self.modal = ActiveModal::NetDetail;
+                self.net_modal.tab = NetModalTab::Ports;
                 self.selected_port = 0;
-                if !self.net_modal.scanned && !self.net_modal.scanning {
+            }
+            UiAction::OpenWifi => {
+                self.modal = ActiveModal::NetDetail;
+                self.net_modal.tab = NetModalTab::WifiDevices;
+                if !self.net_modal.scanning {
+                    let cached_ssid = self.net_modal.wifi.as_ref().and_then(|w| w.ssid.clone());
+                    let cached_mcs = self.net_modal.wifi.as_ref().and_then(|w| w.mcs_index);
                     start_wifi_scan(
                         &self.net_modal.tx,
                         &mut self.net_modal.scanning,
                         self.snapshot.net.local_ip.clone(),
                         self.snapshot.net.primary_iface.clone(),
+                        cached_ssid,
+                        cached_mcs,
                     );
+                }
+            }
+            UiAction::OpenBluetooth => {
+                self.modal = ActiveModal::NetDetail;
+                self.net_modal.tab = NetModalTab::Bluetooth;
+                if !self.net_modal.bt_scanned && !self.net_modal.bt_scanning {
+                    start_bluetooth_scan(&self.net_modal.bt_tx, &mut self.net_modal.bt_scanning);
+                }
+            }
+            UiAction::OpenIo => {
+                self.modal = ActiveModal::NetDetail;
+                self.net_modal.tab = NetModalTab::IoDevices;
+                if !self.net_modal.io_scanned && !self.net_modal.io_scanning {
+                    start_io_scan(&self.net_modal.io_tx, &mut self.net_modal.io_scanning);
                 }
             }
             UiAction::OpenFan => {
@@ -1954,26 +2197,36 @@ impl TuiApp {
             }
             UiAction::DiskConfirmOk => self.confirm_disk_delete(),
             UiAction::DiskConfirmCancel => self.disk.pending_confirm = None,
-            UiAction::NetSetTab(tab) => {
-                self.net_modal.tab = tab;
-                if tab == NetModalTab::WifiDevices && !self.net_modal.scanned && !self.net_modal.scanning {
-                    start_wifi_scan(
-                        &self.net_modal.tx,
-                        &mut self.net_modal.scanning,
-                        self.snapshot.net.local_ip.clone(),
-                        self.snapshot.net.primary_iface.clone(),
-                    );
-                }
-            }
             UiAction::NetRefresh => {
                 self.collector.update_in_place(&mut self.snapshot, true);
-                if !self.net_modal.scanning {
-                    start_wifi_scan(
-                        &self.net_modal.tx,
-                        &mut self.net_modal.scanning,
-                        self.snapshot.net.local_ip.clone(),
-                        self.snapshot.net.primary_iface.clone(),
-                    );
+                match self.net_modal.tab {
+                    NetModalTab::Bluetooth => {
+                        if !self.net_modal.bt_scanning {
+                            start_bluetooth_scan(
+                                &self.net_modal.bt_tx,
+                                &mut self.net_modal.bt_scanning,
+                            );
+                        }
+                    }
+                    NetModalTab::IoDevices => {
+                        if !self.net_modal.io_scanning {
+                            start_io_scan(&self.net_modal.io_tx, &mut self.net_modal.io_scanning);
+                        }
+                    }
+                    NetModalTab::WifiDevices | NetModalTab::Ports => {
+                        if !self.net_modal.scanning {
+                            let cached_ssid = self.net_modal.wifi.as_ref().and_then(|w| w.ssid.clone());
+                            let cached_mcs = self.net_modal.wifi.as_ref().and_then(|w| w.mcs_index);
+                            start_wifi_scan(
+                                &self.net_modal.tx,
+                                &mut self.net_modal.scanning,
+                                self.snapshot.net.local_ip.clone(),
+                                self.snapshot.net.primary_iface.clone(),
+                                cached_ssid,
+                                cached_mcs,
+                            );
+                        }
+                    }
                 }
             }
             UiAction::NetSelectPort(idx) => {
@@ -1984,6 +2237,28 @@ impl TuiApp {
             UiAction::NetSelectDevice(idx) => {
                 if idx < self.net_modal.devices.len() {
                     self.net_modal.selected_device = idx;
+                }
+            }
+            UiAction::NetSelectBtDevice(idx) => {
+                let bt_len = self
+                    .net_modal
+                    .bluetooth
+                    .as_ref()
+                    .map(|b| b.devices.len())
+                    .unwrap_or(0);
+                if idx < bt_len {
+                    self.net_modal.selected_bt = idx;
+                }
+            }
+            UiAction::NetSelectIoDevice(idx) => {
+                let io_len = self
+                    .net_modal
+                    .io_devices
+                    .as_ref()
+                    .map(|b| b.devices.len())
+                    .unwrap_or(0);
+                if idx < io_len {
+                    self.net_modal.selected_io = idx;
                 }
             }
             UiAction::NetTermPort => self.terminate_selected_port(),
@@ -2626,6 +2901,57 @@ impl TuiApp {
 
         self.history.push(&self.snapshot);
         self.dirty = true;
+
+        // Lightweight periodic background refresh of dashboard peripheral tables
+        if !self.net_modal.bt_scanning
+            && self
+                .net_modal
+                .last_bt_poll
+                .map(|t| t.elapsed() >= Duration::from_secs(12))
+                .unwrap_or(true)
+        {
+            self.net_modal.last_bt_poll = Some(Instant::now());
+            start_bluetooth_scan(&self.net_modal.bt_tx, &mut self.net_modal.bt_scanning);
+        }
+        if !self.net_modal.io_scanning
+            && self
+                .net_modal
+                .last_io_poll
+                .map(|t| t.elapsed() >= Duration::from_secs(12))
+                .unwrap_or(true)
+        {
+            self.net_modal.last_io_poll = Some(Instant::now());
+            start_io_scan(&self.net_modal.io_tx, &mut self.net_modal.io_scanning);
+        }
+        if !self.net_modal.scanning
+            && self
+                .net_modal
+                .last_wifi_poll
+                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                .unwrap_or(true)
+        {
+            self.net_modal.last_wifi_poll = Some(Instant::now());
+            let ip_changed = self.net_modal.last_wifi_ip != self.snapshot.net.local_ip;
+            self.net_modal.last_wifi_ip = self.snapshot.net.local_ip.clone();
+            let cached_ssid = if ip_changed {
+                None
+            } else {
+                self.net_modal.wifi.as_ref().and_then(|w| w.ssid.clone())
+            };
+            let cached_mcs = if ip_changed {
+                None
+            } else {
+                self.net_modal.wifi.as_ref().and_then(|w| w.mcs_index)
+            };
+            start_wifi_scan(
+                &self.net_modal.tx,
+                &mut self.net_modal.scanning,
+                self.snapshot.net.local_ip.clone(),
+                self.snapshot.net.primary_iface.clone(),
+                cached_ssid,
+                cached_mcs,
+            );
+        }
 
         if let Some(alert_msg) = evaluate_alert(
             &self.snapshot,

@@ -1,15 +1,18 @@
 //! Process list filtering, app-family grouping, batch signal execution,
 //! threshold alerts, macOS notifications, and background dev-cache scanning.
 
+use crate::collectors::bluetooth::scan_bluetooth;
 use crate::collectors::disk::scan_dev_junk;
 use crate::collectors::files::{
     calc_dir_sizes, scan_large_files, scan_storage_categories_streaming, scan_system_files,
 };
+use crate::collectors::io_devices::scan_io_devices;
 use crate::collectors::wifi::scan_wifi_and_devices_streaming;
 use crate::collectors::SystemCollector;
 use crate::state::{
-    format_gib, DevJunkEntry, DirItemEntry, LanDevice, LargeFileEntry, ProcessGroup,
-    StorageCategoryData, StorageItemEntry, SystemFileEntry, SystemSnapshot, WifiStatus,
+    format_gib, BluetoothSnapshot, DevJunkEntry, DirItemEntry, IoDevicesSnapshot, LanDevice,
+    LargeFileEntry, ProcessGroup, StorageCategoryData, StorageItemEntry, SystemFileEntry,
+    SystemSnapshot, WifiStatus,
 };
 use crate::ui::actions::{FileSortMode, ProcFilterPreset, SortMode};
 use crate::ui::cards::ToastKind;
@@ -557,13 +560,40 @@ pub(super) fn start_wifi_scan(
     scanning: &mut bool,
     local_ip: String,
     primary_iface: String,
+    cached_ssid: Option<String>,
+    cached_mcs: Option<u8>,
 ) {
     *scanning = true;
     let tx_clone = tx.clone();
     std::thread::spawn(move || {
-        scan_wifi_and_devices_streaming(&local_ip, &primary_iface, |wifi, devs, done| {
-            let _ = tx_clone.send((wifi, devs, done));
-        });
+        scan_wifi_and_devices_streaming(
+            &local_ip,
+            &primary_iface,
+            cached_ssid.as_deref(),
+            cached_mcs,
+            |wifi, devs, done| {
+                let _ = tx_clone.send((wifi, devs, done));
+            },
+        );
+    });
+}
+
+pub(super) fn start_bluetooth_scan(
+    tx: &mpsc::Sender<Option<BluetoothSnapshot>>,
+    scanning: &mut bool,
+) {
+    *scanning = true;
+    let tx_clone = tx.clone();
+    std::thread::spawn(move || {
+        let _ = tx_clone.send(scan_bluetooth());
+    });
+}
+
+pub(super) fn start_io_scan(tx: &mpsc::Sender<IoDevicesSnapshot>, scanning: &mut bool) {
+    *scanning = true;
+    let tx_clone = tx.clone();
+    std::thread::spawn(move || {
+        let _ = tx_clone.send(scan_io_devices());
     });
 }
 

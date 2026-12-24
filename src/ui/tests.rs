@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::state::{
-    BatteryMetrics, CpuMetrics, DiskMetrics, FanInfo, FanMetrics, GpuMetrics, ListeningPort,
-    MemoryPressure, NetInterfaceInfo, NetMetrics, OsInfo, ProcessEntry, RamMetrics,
+    BatteryMetrics, BluetoothController, BluetoothDevice, BluetoothSnapshot, CpuMetrics,
+    DiskMetrics, FanInfo, FanMetrics, GpuMetrics, IoDevice, IoDeviceKind, IoDevicesSnapshot,
+    ListeningPort, MemoryPressure, NetInterfaceInfo, NetMetrics, OsInfo, ProcessEntry, RamMetrics,
     StorageItemEntry, ThermalState, VolumeInfo,
 };
 use ratatui::backend::TestBackend;
@@ -359,6 +360,7 @@ fn render_mobile_and_desktop_sizes_without_panic() {
             let mut disk_ts = TableState::default().with_selected(Some(0));
             let mut net_ts = TableState::default().with_selected(Some(0));
 
+            let empty_periph = DashboardPeripherals::default();
             // Dashboard (normal + compact)
             for compact in [false, true] {
                 terminal
@@ -368,6 +370,7 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                             f.area(),
                             &snap,
                             &history,
+                            &empty_periph,
                             &theme,
                             lang,
                             FocusCard::Ram,
@@ -579,11 +582,17 @@ fn render_mobile_and_desktop_sizes_without_panic() {
             assert!(buffer_to_text(terminal.backend().buffer()).contains("[Esc]"));
 
             let mut dev_ts = TableState::default().with_selected(Some(0));
+            let mut bt_ts = TableState::default().with_selected(Some(0));
+            let mut io_ts = TableState::default().with_selected(Some(0));
             let net_ctx = NetModalContext {
                 tab: NetModalTab::Ports,
                 wifi: None,
                 devices: &[],
                 scanning: false,
+                bluetooth: None,
+                bt_scanning: false,
+                io_devices: None,
+                io_scanning: false,
                 lang,
                 toast: None,
             };
@@ -595,6 +604,8 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                         &snap,
                         &mut net_ts,
                         &mut dev_ts,
+                        &mut bt_ts,
+                        &mut io_ts,
                         &net_ctx,
                         &theme,
                         &mut hits,
@@ -627,6 +638,7 @@ fn render_mobile_and_desktop_sizes_without_panic() {
         let backend = TestBackend::new(120, 38);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut hits = HitMap::with_capacity(64);
+        let empty_periph = DashboardPeripherals::default();
         terminal
             .draw(|f| {
                 render_dashboard(
@@ -634,6 +646,7 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                     f.area(),
                     &desktop_mac,
                     &history,
+                    &empty_periph,
                     &theme,
                     lang,
                     FocusCard::Fan,
@@ -773,6 +786,7 @@ fn preview_mobile_42x40_screens() {
         confirm: None,
         lang: Lang::Zh,
     };
+    let empty_periph = DashboardPeripherals::default();
     terminal
         .draw(|f| {
             render_dashboard(
@@ -780,6 +794,7 @@ fn preview_mobile_42x40_screens() {
                 f.area(),
                 &snap,
                 &history,
+                &empty_periph,
                 &theme,
                 Lang::Zh,
                 FocusCard::Ram,
@@ -857,10 +872,11 @@ fn test_mobile_and_desktop_information_parity() {
     let mut net_ts = TableState::default().with_selected(Some(0));
 
     // 1. Mobile Dashboard ZH parity — every desktop field present on 42x40!
+    let empty_periph = DashboardPeripherals::default();
     terminal
         .draw(|f| {
             render_dashboard(
-                f, f.area(), &snap, &history, &theme, Lang::Zh, FocusCard::Ram, 1, false,
+                f, f.area(), &snap, &history, &empty_periph, &theme, Lang::Zh, FocusCard::Ram, 1, false,
                 false, None, 0, None, &mut hits,
             )
         })
@@ -1174,16 +1190,103 @@ fn test_mobile_and_desktop_information_parity() {
             is_permanent: false,
         },
     ];
+    let mut bt_ts = TableState::default().with_selected(Some(0));
+    let sample_bt = BluetoothSnapshot {
+        controller: Some(BluetoothController {
+            address: "BC:74:EA:DC:3C:BC".to_string(),
+            state_on: true,
+            chipset: Some("Apple N1".to_string()),
+            discoverable: false,
+            firmware: Some("MAC FW Version: 26.319.0.0".to_string()),
+            transport: Some("PCIe".to_string()),
+            vendor: Some("0x004C (Apple)".to_string()),
+            product_id: Some("0x7938".to_string()),
+            supported_services: vec!["HID".to_string(), "A2DP".to_string(), "LEA".to_string()],
+        }),
+        devices: vec![
+            BluetoothDevice {
+                name: "MX Anywhere 3S".to_string(),
+                address: "DB:05:26:80:B1:C3".to_string(),
+                connected: true,
+                minor_type: Some("Mouse".to_string()),
+                vendor_id: Some("0x046D".to_string()),
+                product_id: Some("0xB037".to_string()),
+                firmware: Some("RBM24.01_0006".to_string()),
+                case_version: None,
+                serial_number: None,
+                serial_left: None,
+                serial_right: None,
+                services: Some("0x400020 < HID BLE >".to_string()),
+                rssi_dbm: None,
+                battery_main: None,
+                battery_left: None,
+                battery_right: None,
+                battery_case: None,
+                report_interval_us: Some(8000),
+                transport: Some("BLE".to_string()),
+            },
+            BluetoothDevice {
+                name: "iPhone".to_string(),
+                address: "8C:08:AA:5B:38:99".to_string(),
+                connected: false,
+                minor_type: None,
+                vendor_id: None,
+                product_id: None,
+                firmware: None,
+                case_version: None,
+                serial_number: None,
+                serial_left: None,
+                serial_right: None,
+                services: None,
+                rssi_dbm: Some(-45),
+                battery_main: None,
+                battery_left: None,
+                battery_right: None,
+                battery_case: None,
+                report_interval_us: None,
+                transport: None,
+            },
+        ],
+    };
+    let mut io_ts = TableState::default().with_selected(Some(0));
+    let sample_io = IoDevicesSnapshot {
+        devices: vec![
+            IoDevice {
+                kind: IoDeviceKind::Display,
+                name: "MAG274UPF".to_string(),
+                connected: true,
+                vendor: None,
+                transport: "HDMI".to_string(),
+                speed_or_spec: "1920×1080 @ 120Hz".to_string(),
+                detail: String::new(),
+                is_hub: false,
+            },
+            IoDevice {
+                kind: IoDeviceKind::Usb,
+                name: "AX88179A".to_string(),
+                connected: true,
+                vendor: Some("ASIX".to_string()),
+                transport: "USB 3.0".to_string(),
+                speed_or_spec: "5 Gbps".to_string(),
+                detail: "0x0B95:0x1790".to_string(),
+                is_hub: false,
+            },
+        ],
+    };
     let net_ctx_wifi = NetModalContext {
         tab: NetModalTab::WifiDevices,
         wifi: Some(&sample_wifi),
         devices: &sample_devs,
         scanning: false,
+        bluetooth: Some(&sample_bt),
+        bt_scanning: false,
+        io_devices: Some(&sample_io),
+        io_scanning: false,
         lang: Lang::Zh,
         toast: None,
     };
     terminal
-        .draw(|f| render_net_modal(f, f.area(), &snap, &mut net_ts, &mut dev_ts, &net_ctx_wifi, &theme, &mut hits))
+        .draw(|f| render_net_modal(f, f.area(), &snap, &mut net_ts, &mut dev_ts, &mut bt_ts, &mut io_ts, &net_ctx_wifi, &theme, &mut hits))
         .unwrap();
     let wifi_txt = buffer_to_text(terminal.backend().buffer());
     for needle in ["HomeWiFi", "1080 Mbps", "-48 dBm", "10.0.0.1", "[网关]", "[随机MAC]"] {
@@ -1195,11 +1298,70 @@ fn test_mobile_and_desktop_information_parity() {
         ..net_ctx_wifi
     };
     terminal
-        .draw(|f| render_net_modal(f, f.area(), &snap, &mut net_ts, &mut dev_ts, &net_ctx_ports, &theme, &mut hits))
+        .draw(|f| render_net_modal(f, f.area(), &snap, &mut net_ts, &mut dev_ts, &mut bt_ts, &mut io_ts, &net_ctx_ports, &theme, &mut hits))
         .unwrap();
     let net_txt = buffer_to_text(terminal.backend().buffer());
     for needle in ["UP", "127.0.0.1", "0.0.0.0", "LAN", "PID 4821", "[开发]", "参数说明", "绑定地址"] {
         assert!(net_txt.contains(needle), "Mobile Net modal missing '{}':\n{}", needle, net_txt);
+    }
+    for removed in ["1 Wi-Fi", "3 蓝牙", "4 I/O", "1·Wi-Fi", "3·蓝牙", "4·I/O"] {
+        assert!(!net_txt.contains(removed), "Net modal should not show tab '{}':\n{}", removed, net_txt);
+    }
+
+    let net_ctx_bt = NetModalContext {
+        tab: NetModalTab::Bluetooth,
+        ..net_ctx_wifi
+    };
+    terminal
+        .draw(|f| render_net_modal(f, f.area(), &snap, &mut net_ts, &mut dev_ts, &mut bt_ts, &mut io_ts, &net_ctx_bt, &theme, &mut hits))
+        .unwrap();
+    let bt_txt = buffer_to_text(terminal.backend().buffer());
+    for needle in ["Apple N1", "MX Anywhere 3S", "125 Hz", "iPhone", "-45 dBm", "已连", "附近"] {
+        assert!(bt_txt.contains(needle), "Mobile BT tab missing '{}':\n{}", needle, bt_txt);
+    }
+
+    let net_ctx_io = NetModalContext {
+        tab: NetModalTab::IoDevices,
+        ..net_ctx_wifi
+    };
+    terminal
+        .draw(|f| render_net_modal(f, f.area(), &snap, &mut net_ts, &mut dev_ts, &mut bt_ts, &mut io_ts, &net_ctx_io, &theme, &mut hits))
+        .unwrap();
+    let io_txt = buffer_to_text(terminal.backend().buffer());
+    for needle in ["MAG274UPF", "AX88179A", "5 Gbps", "已连"] {
+        assert!(io_txt.contains(needle), "Mobile I/O tab missing '{}':\n{}", needle, io_txt);
+    }
+
+    // 9. Main Dashboard live peripheral tables (96x44 & 132x40)
+    let rich_periph = DashboardPeripherals {
+        wifi: Some(&sample_wifi),
+        lan_devices: &sample_devs,
+        bluetooth: Some(&sample_bt),
+        io_devices: Some(&sample_io),
+        scanning_wifi: false,
+        scanning_bt: false,
+        scanning_io: false,
+    };
+    for (dw, dh) in [(42u16, 22u16), (72u16, 31u16), (96u16, 44u16), (132u16, 40u16)] {
+        let mut dt = Terminal::new(TestBackend::new(dw, dh)).unwrap();
+        dt.draw(|f| {
+            render_dashboard(
+                f, f.area(), &snap, &history, &rich_periph, &theme, Lang::Zh,
+                FocusCard::None, 1, false, false, None, 0, None, &mut hits,
+            )
+        })
+        .unwrap();
+        let dtxt = buffer_to_text(dt.backend().buffer());
+        if dw < 68 {
+            for needle in ["CPU", "GPU", "RAM", "DSK", "FAN", "NET", "PWR", "WiFi", "蓝牙", "I/O"] {
+                assert!(dtxt.contains(needle), "Compact {}x{} missing '{}':\n{}", dw, dh, needle, dtxt);
+            }
+        } else {
+            let bt_needle = if dw < 80 { "MX Anywhere" } else { "MX Anywhere 3S" };
+            for needle in ["Wi-Fi 与设备", "HomeWiFi", "蓝牙设备", bt_needle, "I/O 设备连接状态", "MAG274UPF", "AX88179A"] {
+                assert!(dtxt.contains(needle), "Dashboard {}x{} missing '{}':\n{}", dw, dh, needle, dtxt);
+            }
+        }
     }
 
     // 8. Mobile OS Info modal parity

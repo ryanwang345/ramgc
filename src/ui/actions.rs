@@ -169,15 +169,8 @@ pub enum DiskDeleteKind {
 pub enum NetModalTab {
     WifiDevices,
     Ports,
-}
-
-impl NetModalTab {
-    pub fn toggle(self) -> Self {
-        match self {
-            Self::WifiDevices => Self::Ports,
-            Self::Ports => Self::WifiDevices,
-        }
-    }
+    Bluetooth,
+    IoDevices,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +181,9 @@ pub enum UiAction {
     OpenRam,
     OpenDisk,
     OpenNet,
+    OpenWifi,
+    OpenBluetooth,
+    OpenIo,
     OpenFan,
     OpenSystem,
     OpenHelp,
@@ -248,12 +244,13 @@ pub enum UiAction {
     DiskConfirmOk,
     DiskConfirmCancel,
 
-    // Net, Wi-Fi Devices & Ports Modal
-    NetSetTab(NetModalTab),
+    // Net, Wi-Fi Devices, Ports, Bluetooth & I/O Modal
     NetTermPort,
     NetRefresh,
     NetSelectPort(usize),
     NetSelectDevice(usize),
+    NetSelectBtDevice(usize),
+    NetSelectIoDevice(usize),
 
     // Smart Fan & Cooling Control Modal
     FanSetAuto,

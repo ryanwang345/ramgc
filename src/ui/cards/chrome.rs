@@ -447,7 +447,51 @@ pub(super) fn render_top_bar(
     hits.push(cols[1], right_action);
 }
 
-pub(super) fn mobile_footer_buttons(theme: &Theme, paused: bool, lang: Lang) -> [ActionButton<'static>; 12] {
+pub(super) fn desktop_footer_buttons(
+    theme: &Theme,
+    paused: bool,
+    lang: Lang,
+) -> [ActionButton<'static>; 14] {
+    if lang.is_zh() {
+        let pause_lbl = if paused { "继续" } else { "暂停" };
+        [
+            ActionButton { key: "[c]", label: "处理器", key_color: theme.blue, action: UiAction::OpenCpu },
+            ActionButton { key: "[g]", label: "显卡", key_color: theme.teal, action: UiAction::OpenGpu },
+            ActionButton { key: "[f]", label: "清理内存", key_color: theme.blue, action: UiAction::OpenRam },
+            ActionButton { key: "[d]", label: "硬盘", key_color: theme.blue, action: UiAction::OpenDisk },
+            ActionButton { key: "[n]", label: "网络", key_color: theme.blue, action: UiAction::OpenNet },
+            ActionButton { key: "[b]", label: "蓝牙", key_color: theme.teal, action: UiAction::OpenBluetooth },
+            ActionButton { key: "[i]", label: "I/O", key_color: theme.teal, action: UiAction::OpenIo },
+            ActionButton { key: "[o]", label: "系统", key_color: theme.teal, action: UiAction::OpenSystem },
+            ActionButton { key: "[l]", label: "EN", key_color: theme.green, action: UiAction::ToggleLang },
+            ActionButton { key: "[t]", label: "主题", key_color: theme.teal, action: UiAction::CycleTheme },
+            ActionButton { key: "[m]", label: "极简", key_color: theme.blue, action: UiAction::ToggleCompact },
+            ActionButton { key: "[p]", label: pause_lbl, key_color: theme.blue, action: UiAction::TogglePause },
+            ActionButton { key: "[?]", label: "说明", key_color: theme.amber, action: UiAction::OpenHelp },
+            ActionButton { key: "[q]", label: "退出", key_color: theme.red, action: UiAction::Quit },
+        ]
+    } else {
+        let pause_lbl = if paused { "Resume" } else { "Pause" };
+        [
+            ActionButton { key: "[c]", label: "CPU", key_color: theme.blue, action: UiAction::OpenCpu },
+            ActionButton { key: "[g]", label: "GPU", key_color: theme.teal, action: UiAction::OpenGpu },
+            ActionButton { key: "[f]", label: "FreeUp", key_color: theme.blue, action: UiAction::OpenRam },
+            ActionButton { key: "[d]", label: "Disk", key_color: theme.blue, action: UiAction::OpenDisk },
+            ActionButton { key: "[n]", label: "Net", key_color: theme.blue, action: UiAction::OpenNet },
+            ActionButton { key: "[b]", label: "BT", key_color: theme.teal, action: UiAction::OpenBluetooth },
+            ActionButton { key: "[i]", label: "I/O", key_color: theme.teal, action: UiAction::OpenIo },
+            ActionButton { key: "[o]", label: "OS", key_color: theme.teal, action: UiAction::OpenSystem },
+            ActionButton { key: "[l]", label: "中文", key_color: theme.green, action: UiAction::ToggleLang },
+            ActionButton { key: "[t]", label: theme.kind.name(), key_color: theme.teal, action: UiAction::CycleTheme },
+            ActionButton { key: "[m]", label: "Mini", key_color: theme.blue, action: UiAction::ToggleCompact },
+            ActionButton { key: "[p]", label: pause_lbl, key_color: theme.blue, action: UiAction::TogglePause },
+            ActionButton { key: "[?]", label: "Guide", key_color: theme.amber, action: UiAction::OpenHelp },
+            ActionButton { key: "[q]", label: "Quit", key_color: theme.red, action: UiAction::Quit },
+        ]
+    }
+}
+
+pub(super) fn mobile_footer_buttons(theme: &Theme, paused: bool, lang: Lang) -> [ActionButton<'static>; 14] {
     if lang.is_zh() {
         let pause_lbl = if paused { "继续" } else { "暂停" };
         [
@@ -456,6 +500,8 @@ pub(super) fn mobile_footer_buttons(theme: &Theme, paused: bool, lang: Lang) -> 
             ActionButton { key: "[f]", label: "内存", key_color: theme.blue, action: UiAction::OpenRam },
             ActionButton { key: "[d]", label: "硬盘", key_color: theme.blue, action: UiAction::OpenDisk },
             ActionButton { key: "[n]", label: "网络", key_color: theme.blue, action: UiAction::OpenNet },
+            ActionButton { key: "[b]", label: "蓝牙", key_color: theme.teal, action: UiAction::OpenBluetooth },
+            ActionButton { key: "[i]", label: "I/O", key_color: theme.teal, action: UiAction::OpenIo },
             ActionButton { key: "[o]", label: "系统", key_color: theme.teal, action: UiAction::OpenSystem },
             ActionButton { key: "[l]", label: "EN", key_color: theme.green, action: UiAction::ToggleLang },
             ActionButton { key: "[t]", label: "主题", key_color: theme.teal, action: UiAction::CycleTheme },
@@ -472,6 +518,8 @@ pub(super) fn mobile_footer_buttons(theme: &Theme, paused: bool, lang: Lang) -> 
             ActionButton { key: "[f]", label: "RAM", key_color: theme.blue, action: UiAction::OpenRam },
             ActionButton { key: "[d]", label: "Disk", key_color: theme.blue, action: UiAction::OpenDisk },
             ActionButton { key: "[n]", label: "Net", key_color: theme.blue, action: UiAction::OpenNet },
+            ActionButton { key: "[b]", label: "BT", key_color: theme.teal, action: UiAction::OpenBluetooth },
+            ActionButton { key: "[i]", label: "I/O", key_color: theme.teal, action: UiAction::OpenIo },
             ActionButton { key: "[o]", label: "OS", key_color: theme.teal, action: UiAction::OpenSystem },
             ActionButton { key: "[l]", label: "中文", key_color: theme.green, action: UiAction::ToggleLang },
             ActionButton { key: "[t]", label: "Theme", key_color: theme.teal, action: UiAction::CycleTheme },
@@ -515,39 +563,6 @@ pub(super) fn render_footer(
         return;
     }
 
-    if lang.is_zh() {
-        let pause_lbl = if paused { "继续" } else { "暂停" };
-        let buttons = [
-            ActionButton { key: "[c]", label: "处理器", key_color: theme.blue, action: UiAction::OpenCpu },
-            ActionButton { key: "[g]", label: "显卡", key_color: theme.teal, action: UiAction::OpenGpu },
-            ActionButton { key: "[f]", label: "清理内存", key_color: theme.blue, action: UiAction::OpenRam },
-            ActionButton { key: "[d]", label: "硬盘", key_color: theme.blue, action: UiAction::OpenDisk },
-            ActionButton { key: "[n]", label: "网络", key_color: theme.blue, action: UiAction::OpenNet },
-            ActionButton { key: "[o]", label: "系统", key_color: theme.teal, action: UiAction::OpenSystem },
-            ActionButton { key: "[l]", label: "EN", key_color: theme.green, action: UiAction::ToggleLang },
-            ActionButton { key: "[t]", label: "主题", key_color: theme.teal, action: UiAction::CycleTheme },
-            ActionButton { key: "[m]", label: "极简", key_color: theme.blue, action: UiAction::ToggleCompact },
-            ActionButton { key: "[p]", label: pause_lbl, key_color: theme.blue, action: UiAction::TogglePause },
-            ActionButton { key: "[?]", label: "说明", key_color: theme.amber, action: UiAction::OpenHelp },
-            ActionButton { key: "[q]", label: "退出", key_color: theme.red, action: UiAction::Quit },
-        ];
-        render_button_bar(f, area, &buttons, theme.text_muted, hits);
-    } else {
-        let pause_lbl = if paused { "Resume" } else { "Pause" };
-        let buttons = [
-            ActionButton { key: "[c]", label: "CPU", key_color: theme.blue, action: UiAction::OpenCpu },
-            ActionButton { key: "[g]", label: "GPU", key_color: theme.teal, action: UiAction::OpenGpu },
-            ActionButton { key: "[f]", label: "FreeUp", key_color: theme.blue, action: UiAction::OpenRam },
-            ActionButton { key: "[d]", label: "Disk", key_color: theme.blue, action: UiAction::OpenDisk },
-            ActionButton { key: "[n]", label: "Net", key_color: theme.blue, action: UiAction::OpenNet },
-            ActionButton { key: "[o]", label: "OS", key_color: theme.teal, action: UiAction::OpenSystem },
-            ActionButton { key: "[l]", label: "中文", key_color: theme.green, action: UiAction::ToggleLang },
-            ActionButton { key: "[t]", label: theme.kind.name(), key_color: theme.teal, action: UiAction::CycleTheme },
-            ActionButton { key: "[m]", label: "Mini", key_color: theme.blue, action: UiAction::ToggleCompact },
-            ActionButton { key: "[p]", label: pause_lbl, key_color: theme.blue, action: UiAction::TogglePause },
-            ActionButton { key: "[?]", label: "Guide", key_color: theme.amber, action: UiAction::OpenHelp },
-            ActionButton { key: "[q]", label: "Quit", key_color: theme.red, action: UiAction::Quit },
-        ];
-        render_button_bar(f, area, &buttons, theme.text_muted, hits);
-    }
+    let buttons = desktop_footer_buttons(theme, paused, lang);
+    render_button_bar(f, area, &buttons, theme.text_muted, hits);
 }

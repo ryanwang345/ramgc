@@ -11,15 +11,20 @@ mod compact;
 mod desktop;
 mod mobile;
 
-use crate::state::{SystemSnapshot, TelemetryHistory};
+use crate::state::{
+    BluetoothSnapshot, IoDevicesSnapshot, LanDevice, SystemSnapshot, TelemetryHistory, WifiStatus,
+};
 use crate::ui::actions::{button_bar_rows, display_width, HitMap};
 use crate::ui::i18n::Lang;
 use crate::ui::theme::Theme;
-use chrome::{mobile_footer_buttons, render_footer, render_health_banner, render_top_bar};
+use chrome::{
+    desktop_footer_buttons, mobile_footer_buttons, render_footer, render_health_banner,
+    render_top_bar,
+};
 use compact::render_compact_hud;
 use desktop::{
-    render_cpu_card, render_disk_card, render_fan_card, render_gpu_card, render_net_card,
-    render_ram_card,
+    render_bluetooth_card, render_cpu_card, render_disk_card, render_fan_card, render_gpu_card,
+    render_io_card, render_net_card, render_ram_card, render_wifi_card,
 };
 use mobile::render_mobile_dashboard;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -39,30 +44,50 @@ pub enum FocusCard {
     Ram,
     Fan,
     Net,
+    Wifi,
+    Bluetooth,
+    Io,
 }
 
 impl FocusCard {
     pub fn next(self) -> Self {
         match self {
-            FocusCard::None | FocusCard::Net => FocusCard::Cpu,
+            FocusCard::None | FocusCard::Io => FocusCard::Cpu,
             FocusCard::Cpu => FocusCard::Gpu,
             FocusCard::Gpu => FocusCard::Disk,
             FocusCard::Disk => FocusCard::Ram,
             FocusCard::Ram => FocusCard::Fan,
             FocusCard::Fan => FocusCard::Net,
+            FocusCard::Net => FocusCard::Wifi,
+            FocusCard::Wifi => FocusCard::Bluetooth,
+            FocusCard::Bluetooth => FocusCard::Io,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            FocusCard::None | FocusCard::Cpu => FocusCard::Net,
+            FocusCard::None | FocusCard::Cpu => FocusCard::Io,
             FocusCard::Gpu => FocusCard::Cpu,
             FocusCard::Disk => FocusCard::Gpu,
             FocusCard::Ram => FocusCard::Disk,
             FocusCard::Fan => FocusCard::Ram,
             FocusCard::Net => FocusCard::Fan,
+            FocusCard::Wifi => FocusCard::Net,
+            FocusCard::Bluetooth => FocusCard::Wifi,
+            FocusCard::Io => FocusCard::Bluetooth,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DashboardPeripherals<'a> {
+    pub wifi: Option<&'a WifiStatus>,
+    pub lan_devices: &'a [LanDevice],
+    pub bluetooth: Option<&'a BluetoothSnapshot>,
+    pub io_devices: Option<&'a IoDevicesSnapshot>,
+    pub scanning_wifi: bool,
+    pub scanning_bt: bool,
+    pub scanning_io: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -78,6 +103,7 @@ pub fn render_dashboard(
     area: Rect,
     snap: &SystemSnapshot,
     history: &TelemetryHistory,
+    periph: &DashboardPeripherals<'_>,
     theme: &Theme,
     lang: Lang,
     focus: FocusCard,
@@ -101,9 +127,14 @@ pub fn render_dashboard(
     } else {
         2
     };
-    let footer_h = if area.width < 94 && area.height >= 12 {
-        let btns = mobile_footer_buttons(theme, paused, lang);
-        button_bar_rows(area.width, &btns).min(max_footer_rows)
+    let footer_h = if area.height >= 12 {
+        if area.width < 94 {
+            let btns = mobile_footer_buttons(theme, paused, lang);
+            button_bar_rows(area.width, &btns).min(max_footer_rows)
+        } else {
+            let btns = desktop_footer_buttons(theme, paused, lang);
+            button_bar_rows(area.width, &btns).min(max_footer_rows)
+        }
     } else {
         1
     };
@@ -127,8 +158,8 @@ pub fn render_dashboard(
     let body = outer[2];
     let footer = outer[3];
 
-    if force_compact || body.height < 18 || body.width < 30 {
-        render_compact_hud(f, body, snap, theme, lang, focus, hits);
+    if force_compact || body.height < 22 || body.width < 30 {
+        render_compact_hud(f, body, snap, periph, theme, lang, focus, hits);
         render_footer(f, footer, theme, lang, paused, toast, hits);
         return;
     }
@@ -139,6 +170,7 @@ pub fn render_dashboard(
             body,
             snap,
             history,
+            periph,
             theme,
             lang,
             focus,
@@ -150,44 +182,93 @@ pub fn render_dashboard(
         return;
     }
 
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .horizontal_margin(1)
-        .constraints([
-            Constraint::Percentage(46),
-            Constraint::Percentage(29),
-            Constraint::Percentage(25),
-        ])
-        .split(body);
+    if body.height >= 24 {
+        if body.width >= 118 {
+            // Widescreen 4-row dashboard: 3-column live peripheral tables row!
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .horizontal_margin(1)
+                .constraints([
+                    Constraint::Percentage(32),
+                    Constraint::Percentage(20),
+                    Constraint::Percentage(17),
+                    Constraint::Percentage(31),
+                ])
+                .split(body);
 
-    let row0 = split_two_cols(rows[0]);
-    let row1 = split_two_cols(rows[1]);
-    let row2 = split_two_cols(rows[2]);
+            let row0 = split_two_cols(rows[0]);
+            let row1 = split_two_cols(rows[1]);
+            let row2 = split_two_cols(rows[2]);
+            let row3 = split_three_cols(rows[3]);
 
-    render_cpu_card(f, row0[0], snap, history, theme, lang, focus == FocusCard::Cpu, hits);
-    render_gpu_card(f, row0[1], snap, history, theme, lang, focus == FocusCard::Gpu, hits);
-    render_disk_card(f, row1[0], snap, theme, lang, focus == FocusCard::Disk, hits);
-    render_ram_card(
-        f,
-        row1[1],
-        snap,
-        theme,
-        lang,
-        focus == FocusCard::Ram,
-        session_freed_bytes,
-        hits,
-    );
-    render_fan_card(
-        f,
-        row2[0],
-        snap,
-        theme,
-        lang,
-        focus == FocusCard::Fan,
-        tick_count,
-        hits,
-    );
-    render_net_card(f, row2[1], snap, history, theme, lang, focus == FocusCard::Net, hits);
+            render_cpu_card(f, row0[0], snap, history, theme, lang, focus == FocusCard::Cpu, hits);
+            render_gpu_card(f, row0[1], snap, history, theme, lang, focus == FocusCard::Gpu, hits);
+            render_disk_card(f, row1[0], snap, theme, lang, focus == FocusCard::Disk, hits);
+            render_ram_card(f, row1[1], snap, theme, lang, focus == FocusCard::Ram, session_freed_bytes, hits);
+            render_fan_card(f, row2[0], snap, theme, lang, focus == FocusCard::Fan, tick_count, hits);
+            render_net_card(f, row2[1], snap, history, theme, lang, focus == FocusCard::Net, hits);
+            render_wifi_card(
+                f, row3[0], snap, periph.wifi, periph.lan_devices, periph.scanning_wifi,
+                theme, lang, focus == FocusCard::Wifi, hits,
+            );
+            render_bluetooth_card(
+                f, row3[1], periph.bluetooth, periph.scanning_bt,
+                theme, lang, focus == FocusCard::Bluetooth, hits,
+            );
+            render_io_card(
+                f, row3[2], snap, periph.io_devices, periph.scanning_io,
+                theme, lang, focus == FocusCard::Io, hits,
+            );
+        } else {
+            // Standard/compact desktop dashboard (fits 68-117 cols × 24+ body rows!):
+            // Shows ALL 9 live cards — zero hidden telemetry on smaller windows!
+            let (c_top, c_mid, c_fan, c_periph, c_io) = if body.height >= 36 {
+                (23, 17, 14, 21, 25)
+            } else if body.height >= 28 {
+                (23, 18, 15, 22, 22)
+            } else {
+                (22, 18, 16, 22, 22)
+            };
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .horizontal_margin(1)
+                .constraints([
+                    Constraint::Percentage(c_top),
+                    Constraint::Percentage(c_mid),
+                    Constraint::Percentage(c_fan),
+                    Constraint::Percentage(c_periph),
+                    Constraint::Percentage(c_io),
+                ])
+                .split(body);
+
+            let row0 = split_two_cols(rows[0]);
+            let row1 = split_two_cols(rows[1]);
+            let row2 = split_two_cols(rows[2]);
+            let row3 = split_two_cols(rows[3]);
+
+            render_cpu_card(f, row0[0], snap, history, theme, lang, focus == FocusCard::Cpu, hits);
+            render_gpu_card(f, row0[1], snap, history, theme, lang, focus == FocusCard::Gpu, hits);
+            render_disk_card(f, row1[0], snap, theme, lang, focus == FocusCard::Disk, hits);
+            render_ram_card(f, row1[1], snap, theme, lang, focus == FocusCard::Ram, session_freed_bytes, hits);
+            render_fan_card(f, row2[0], snap, theme, lang, focus == FocusCard::Fan, tick_count, hits);
+            render_net_card(f, row2[1], snap, history, theme, lang, focus == FocusCard::Net, hits);
+            render_wifi_card(
+                f, row3[0], snap, periph.wifi, periph.lan_devices, periph.scanning_wifi,
+                theme, lang, focus == FocusCard::Wifi, hits,
+            );
+            render_bluetooth_card(
+                f, row3[1], periph.bluetooth, periph.scanning_bt,
+                theme, lang, focus == FocusCard::Bluetooth, hits,
+            );
+            render_io_card(
+                f, rows[4], snap, periph.io_devices, periph.scanning_io,
+                theme, lang, focus == FocusCard::Io, hits,
+            );
+        }
+    } else {
+        // Ultra-short desktop (22..23 body rows): compact single-column HUD keeps ALL 10 domains visible!
+        render_compact_hud(f, body, snap, periph, theme, lang, focus, hits);
+    }
 
     render_footer(f, footer, theme, lang, paused, toast, hits);
 }
@@ -217,6 +298,20 @@ fn split_two_cols(area: Rect) -> [Rect; 2] {
         ])
         .split(area);
     [chunks[0], chunks[2]]
+}
+
+fn split_three_cols(area: Rect) -> [Rect; 3] {
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(33),
+            Constraint::Length(1),
+            Constraint::Percentage(34),
+            Constraint::Length(1),
+            Constraint::Percentage(33),
+        ])
+        .split(area);
+    [chunks[0], chunks[2], chunks[4]]
 }
 
 pub(super) fn card_block<'a>(

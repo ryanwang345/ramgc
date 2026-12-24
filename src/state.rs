@@ -346,6 +346,199 @@ pub struct LanDevice {
     pub is_permanent: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BluetoothController {
+    pub address: String,
+    pub state_on: bool,
+    pub chipset: Option<String>,
+    pub discoverable: bool,
+    pub firmware: Option<String>,
+    pub transport: Option<String>,
+    pub vendor: Option<String>,
+    pub product_id: Option<String>,
+    pub supported_services: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BluetoothDevice {
+    pub name: String,
+    pub address: String,
+    pub connected: bool,
+    pub minor_type: Option<String>,
+    pub vendor_id: Option<String>,
+    pub product_id: Option<String>,
+    pub firmware: Option<String>,
+    pub case_version: Option<String>,
+    pub serial_number: Option<String>,
+    pub serial_left: Option<String>,
+    pub serial_right: Option<String>,
+    pub services: Option<String>,
+    pub rssi_dbm: Option<i32>,
+    pub battery_main: Option<u8>,
+    pub battery_left: Option<u8>,
+    pub battery_right: Option<u8>,
+    pub battery_case: Option<u8>,
+    pub report_interval_us: Option<u32>,
+    pub transport: Option<String>,
+}
+
+impl BluetoothDevice {
+    /// Derived HID polling rate in Hz from `ReportInterval` microseconds (e.g. `8000 µs -> 125 Hz`).
+    pub fn polling_hz(&self) -> Option<u32> {
+        let us = self.report_interval_us?;
+        (us > 0).then(|| (1_000_000u32 + us / 2) / us)
+    }
+
+    /// Friendly manufacturer label from common Bluetooth/USB Vendor IDs.
+    pub fn vendor_label(&self) -> Option<String> {
+        let vid = self.vendor_id.as_deref()?.trim().to_ascii_uppercase();
+        let name = match vid.as_str() {
+            "0X004C" | "0X05AC" => "Apple",
+            "0X046D" => "Logitech",
+            "0X0B05" => "ASUS",
+            "0X2DC8" => "8BitDo",
+            "0X054C" | "0X012D" => "Sony",
+            "0X0075" => "Samsung",
+            "0X0006" | "0X045E" => "Microsoft",
+            "0X009E" => "Bose",
+            "0X02B0" => "Beats",
+            "0X1532" => "Razer",
+            "0X3434" => "Keychron",
+            "0X0951" => "HyperX",
+            "0X00E0" => "Google",
+            "0X038F" => "Xiaomi",
+            "0X01DA" => "Garmin",
+            "0X8087" => "Intel",
+            "0X0A5C" => "Broadcom",
+            "0X0046" => "MediaTek",
+            "0X0171" => "Amazon",
+            _ => return Some(self.vendor_id.clone()?),
+        };
+        Some(name.to_string())
+    }
+
+    /// Localized device type label (e.g. `Mouse` -> `鼠标`).
+    pub fn type_label(&self, zh: bool) -> &'static str {
+        match (self.minor_type.as_deref(), zh) {
+            (Some("Mouse"), true) => "鼠标",
+            (Some("Mouse"), false) => "Mouse",
+            (Some("Keyboard"), true) => "键盘",
+            (Some("Keyboard"), false) => "Keyboard",
+            (Some("Headphones"), true) => "耳机",
+            (Some("Headphones"), false) => "Headphones",
+            (Some("Headset"), true) => "耳麦",
+            (Some("Headset"), false) => "Headset",
+            (Some("Gamepad"), true) => "手柄",
+            (Some("Gamepad"), false) => "Gamepad",
+            (Some("Speaker"), true) => "音箱",
+            (Some("Speaker"), false) => "Speaker",
+            (Some("Phone"), true) => "手机",
+            (Some("Phone"), false) => "Phone",
+            (Some("Watch"), true) => "手表",
+            (Some("Watch"), false) => "Watch",
+            (Some("Trackpad"), true) => "触控板",
+            (Some("Trackpad"), false) => "Trackpad",
+            (Some("Tablet"), true) => "平板",
+            (Some("Tablet"), false) => "Tablet",
+            (None, true) => {
+                let low = self.name.to_ascii_lowercase();
+                if low.contains("iphone") {
+                    "手机"
+                } else if low.contains("ipad") {
+                    "平板"
+                } else if low.contains("watch") {
+                    "手表"
+                } else if low.contains("airpods") || low.contains("beats") {
+                    "耳机"
+                } else {
+                    "设备"
+                }
+            }
+            (None, false) => {
+                let low = self.name.to_ascii_lowercase();
+                if low.contains("iphone") {
+                    "Phone"
+                } else if low.contains("ipad") {
+                    "Tablet"
+                } else if low.contains("watch") {
+                    "Watch"
+                } else if low.contains("airpods") || low.contains("beats") {
+                    "Headphones"
+                } else {
+                    "Device"
+                }
+            }
+            (Some(_), true) => "外设",
+            (Some(_), false) => "Device",
+        }
+    }
+
+    /// Compact battery string (`"85%"` or `"L80 R75 C100"`), `None` if OS exposes no battery reading.
+    pub fn battery_summary(&self) -> Option<String> {
+        if self.battery_left.is_some() || self.battery_right.is_some() || self.battery_case.is_some()
+        {
+            let mut parts = Vec::with_capacity(3);
+            if let Some(l) = self.battery_left {
+                parts.push(format!("L{}", l));
+            }
+            if let Some(r) = self.battery_right {
+                parts.push(format!("R{}", r));
+            }
+            if let Some(c) = self.battery_case {
+                parts.push(format!("C{}", c));
+            }
+            return Some(parts.join(" "));
+        }
+        self.battery_main.map(|p| format!("{}%", p))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BluetoothSnapshot {
+    pub controller: Option<BluetoothController>,
+    pub devices: Vec<BluetoothDevice>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum IoDeviceKind {
+    Display,
+    Audio,
+    Usb,
+    Thunderbolt,
+}
+
+impl IoDeviceKind {
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::Display, true) => "显示",
+            (Self::Display, false) => "Disp",
+            (Self::Audio, true) => "音频",
+            (Self::Audio, false) => "Audio",
+            (Self::Usb, true) => "USB",
+            (Self::Usb, false) => "USB",
+            (Self::Thunderbolt, true) => "雷电",
+            (Self::Thunderbolt, false) => "TB",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IoDevice {
+    pub kind: IoDeviceKind,
+    pub name: String,
+    pub connected: bool,
+    pub vendor: Option<String>,
+    pub transport: String,
+    pub speed_or_spec: String,
+    pub detail: String,
+    pub is_hub: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct IoDevicesSnapshot {
+    pub devices: Vec<IoDevice>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum StorageCategoryKind {
     Applications,

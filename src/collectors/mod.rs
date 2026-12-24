@@ -4,7 +4,9 @@
 //!   except a 2s-cached `/bin/ps` for cross-user `root` process visibility without `sudo`).
 //! - **Linux**: pure `/proc` and `/sys` readers (`linux/` + pure parsers in `linux_parse.rs`).
 
+pub mod bluetooth;
 pub mod files;
+pub mod io_devices;
 pub mod linux_parse;
 pub mod osinfo;
 pub mod wifi;

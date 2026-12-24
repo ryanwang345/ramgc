@@ -3,7 +3,7 @@
 use super::chrome::battery_meta_str;
 use super::{
     gpu_fallback_badge, render_split_line, render_split_line_right_spans, render_split_line_widget,
-    FocusCard, FAN_SPINNER,
+    DashboardPeripherals, FocusCard, FAN_SPINNER,
 };
 use crate::state::{
     format_fan_watts, format_gb_decimal, format_gib_short, format_rate, format_rate_short,
@@ -25,6 +25,7 @@ pub(super) fn render_mobile_dashboard(
     area: Rect,
     snap: &SystemSnapshot,
     history: &TelemetryHistory,
+    periph: &DashboardPeripherals<'_>,
     theme: &Theme,
     lang: Lang,
     focus: FocusCard,
@@ -34,7 +35,57 @@ pub(super) fn render_mobile_dashboard(
 ) {
     let h = area.height;
 
-    if h >= 24 {
+    if h >= 28 {
+        // 7 single-column mobile cards — 100% parity including Wi-Fi, Bluetooth & I/O!
+        let ram_h: u16 = 5;
+        let disk_h: u16 = if h >= 38 { 5 } else { 4 };
+        let net_h: u16 = if h >= 34 { 5 } else { 4 };
+        let fan_h: u16 = if h >= 33 { 5 } else { 4 };
+        let periph_h: u16 = 5;
+        let fixed_h = ram_h + disk_h + net_h + fan_h + periph_h;
+        let rem = h.saturating_sub(fixed_h);
+        let cpu_h = (rem / 2).max(4);
+        let gpu_h = rem.saturating_sub(cpu_h).max(4);
+
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(cpu_h),
+                Constraint::Length(gpu_h),
+                Constraint::Length(ram_h),
+                Constraint::Length(disk_h),
+                Constraint::Length(net_h),
+                Constraint::Length(fan_h),
+                Constraint::Min(periph_h),
+            ])
+            .split(area);
+
+        render_mobile_cpu_card(f, rows[0], snap, history, theme, lang, focus == FocusCard::Cpu, hits);
+        render_mobile_gpu_card(f, rows[1], snap, history, theme, lang, focus == FocusCard::Gpu, hits);
+        render_mobile_ram_card(
+            f,
+            rows[2],
+            snap,
+            theme,
+            lang,
+            focus == FocusCard::Ram,
+            session_freed_bytes,
+            hits,
+        );
+        render_mobile_disk_card(f, rows[3], snap, theme, lang, focus == FocusCard::Disk, hits);
+        render_mobile_net_card(f, rows[4], snap, history, theme, lang, focus == FocusCard::Net, hits);
+        render_mobile_fan_card(
+            f,
+            rows[5],
+            snap,
+            theme,
+            lang,
+            focus == FocusCard::Fan,
+            tick_count,
+            hits,
+        );
+        render_mobile_periph_card(f, rows[6], periph, theme, lang, focus, hits);
+    } else if h >= 24 {
         // 6 dedicated single-column mobile cards matching desktop 1:1 data density!
         let ram_h: u16 = 5;
         let disk_h: u16 = if h >= 32 { 5 } else { 4 };
@@ -1393,4 +1444,124 @@ fn render_mobile_net_fan_card(
         &fan_str,
         Style::default().fg(theme.teal),
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mobile_periph_card(
+    f: &mut Frame,
+    area: Rect,
+    periph: &DashboardPeripherals<'_>,
+    theme: &Theme,
+    lang: Lang,
+    focus: FocusCard,
+    hits: &mut HitMap,
+) {
+    let zh = lang.is_zh();
+    let focused = matches!(focus, FocusCard::Wifi | FocusCard::Bluetooth | FocusCard::Io);
+    let title = if zh { "Wi-Fi / 蓝牙 / I/O" } else { "Wi-Fi / BT / I/O" };
+    let block = mobile_card_block(title, None, area.width, theme, focused);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+    // Row 0: Wi-Fi
+    let wifi_line = if let Some(w) = periph.wifi {
+        let dot_c = if w.connected { theme.green } else { theme.red };
+        let sig = w.signal_dbm.map(|s| format!("{}dBm", s)).unwrap_or_else(|| "…".to_string());
+        let rate = w.tx_rate_mbps.map(|v| format!(" {}M", v)).unwrap_or_default();
+        Line::from(vec![
+            Span::styled("WiFi ", Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
+            Span::styled(if w.connected { "● " } else { "○ " }, Style::default().fg(dot_c)),
+            Span::styled(
+                truncate_to_width(&format!("{}{}", sig, rate), rows[0].width.saturating_sub(14)),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled(
+                w.channel
+                    .as_deref()
+                    .and_then(|c| c.split(" (").next())
+                    .map(|c| format!(" ch{}", c))
+                    .unwrap_or_default(),
+                Style::default().fg(theme.text_muted),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("WiFi ", Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                if periph.scanning_wifi { if zh { "读取中…" } else { "Loading…" } } else { "-" },
+                Style::default().fg(theme.text_muted),
+            ),
+        ])
+    };
+    f.render_widget(Paragraph::new(wifi_line), rows[0]);
+    hits.push(rows[0], UiAction::OpenWifi);
+
+    // Row 1: Bluetooth
+    let bt_line = if let Some(bt) = periph.bluetooth {
+        let conn = bt.devices.iter().filter(|d| d.connected).count();
+        let near = bt.devices.iter().filter(|d| !d.connected && d.rssi_dbm.is_some()).count();
+        Line::from(vec![
+            Span::styled(if zh { "蓝牙 " } else { "BT   " }, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                if zh {
+                    format!("{}/{} 已连 · {} 附近", conn, bt.devices.len(), near)
+                } else {
+                    format!("{}/{} conn · {} near", conn, bt.devices.len(), near)
+                },
+                Style::default().fg(theme.green),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(if zh { "蓝牙 " } else { "BT   " }, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                if periph.scanning_bt { if zh { "扫描中…" } else { "Scanning…" } } else { "-" },
+                Style::default().fg(theme.text_muted),
+            ),
+        ])
+    };
+    f.render_widget(Paragraph::new(bt_line), rows[1]);
+    hits.push(rows[1], UiAction::OpenBluetooth);
+
+    // Row 2: I/O
+    if rows[2].height >= 1 {
+        let io_line = if let Some(io) = periph.io_devices {
+            let act = io.devices.iter().filter(|d| d.connected).count();
+            let first = io
+                .devices
+                .iter()
+                .find(|d| d.connected)
+                .map(|d| format!(" · {}", truncate_to_width(&d.name, rows[2].width.saturating_sub(18))))
+                .unwrap_or_default();
+            Line::from(vec![
+                Span::styled("I/O  ", Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("{}/{}{}", act, io.devices.len(), first),
+                    Style::default().fg(theme.text_primary),
+                ),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("I/O  ", Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    if periph.scanning_io { if zh { "扫描中…" } else { "Scanning…" } } else { "-" },
+                    Style::default().fg(theme.text_muted),
+                ),
+            ])
+        };
+        f.render_widget(Paragraph::new(io_line), rows[2]);
+        hits.push(rows[2], UiAction::OpenIo);
+    }
 }

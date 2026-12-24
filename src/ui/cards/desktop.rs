@@ -6,16 +6,17 @@ use super::{
 };
 use crate::state::{
     calc_other_watts_precise, format_fan_watts, format_gb_decimal, format_gib, format_gib_short,
-    format_rate, format_ssd_watts, format_watts, SystemSnapshot, TelemetryHistory,
+    format_rate, format_ssd_watts, format_watts, BluetoothSnapshot, IoDeviceKind,
+    IoDevicesSnapshot, LanDevice, SystemSnapshot, TelemetryHistory, WifiStatus,
 };
-use crate::ui::actions::{display_width, HitMap, UiAction};
+use crate::ui::actions::{display_width, truncate_to_width, HitMap, UiAction};
 use crate::ui::i18n::{pressure_label, Lang};
 use crate::ui::stacked_chart::{NetSparkline, SegmentedBar, StackedAreaChart};
 use crate::ui::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Cell, Paragraph, Row, Table};
 use ratatui::Frame;
 
 #[allow(clippy::too_many_arguments)]
@@ -273,7 +274,7 @@ pub(super) fn render_disk_card(
     };
     let load_col = theme.load_color(pct as f32);
     let mut badge_spans = vec![Span::raw(" ")];
-    if area.width >= 38 {
+    if area.width >= 32 {
         if let Some(sw) = snap.disk.ssd_power_watts {
             badge_spans.push(Span::styled(
                 format_ssd_watts(sw),
@@ -350,7 +351,7 @@ pub(super) fn render_disk_card(
             .ssd_power_watts
             .map(|sw| {
                 if lang.is_zh() {
-                    format!(" · 功耗 {}", format_ssd_watts(sw))
+                    format!(" · SSD {}", format_ssd_watts(sw))
                 } else {
                     format!(" · SSD {}", format_ssd_watts(sw))
                 }
@@ -358,21 +359,21 @@ pub(super) fn render_disk_card(
             .unwrap_or_default();
         let avail_line = if lang.is_zh() {
             format!(
-                "可用 {} · {} 个挂载卷{}",
+                "可用 {} · {}卷{}",
                 format_gb_decimal(avail_bytes),
                 snap.disk.volumes.len().max(1),
                 ssd_pwr_tag
             )
         } else {
             format!(
-                "Free {} · {} vol(s){}",
+                "Free {} · {}v{}",
                 format_gb_decimal(avail_bytes),
                 snap.disk.volumes.len().max(1),
                 ssd_pwr_tag
             )
         };
         info_lines.push(Line::from(Span::styled(
-            avail_line,
+            truncate_to_width(&avail_line, chunks[2].width),
             Style::default().fg(theme.text_muted),
         )));
         info_lines.push(Line::from(Span::styled(
@@ -843,9 +844,9 @@ pub(super) fn render_net_card(
     hits.push(area, UiAction::OpenNet);
     let badge = Span::styled(
         if lang.is_zh() {
-            format!(" {} · Wi-Fi/端口> ", snap.net.primary_iface)
+            format!(" {} · 详情> ", snap.net.primary_iface)
         } else {
-            format!(" {} · Wi-Fi/Ports> ", snap.net.primary_iface)
+            format!(" {} · Ports> ", snap.net.primary_iface)
         },
         Style::default().fg(theme.text_muted),
     );
@@ -916,4 +917,448 @@ pub(super) fn render_net_card(
         Paragraph::new(ip_line).alignment(Alignment::Center),
         chunks[2],
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_wifi_card(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    wifi: Option<&WifiStatus>,
+    lan_devices: &[LanDevice],
+    scanning: bool,
+    theme: &Theme,
+    lang: Lang,
+    focused: bool,
+    hits: &mut HitMap,
+) {
+    hits.push(area, UiAction::OpenWifi);
+    let zh = lang.is_zh();
+    let badge = Span::styled(
+        if zh {
+            format!(" {} 台 · 详情> ", lan_devices.len())
+        } else {
+            format!(" {} devs · Detail> ", lan_devices.len())
+        },
+        Style::default().fg(theme.text_muted),
+    );
+    let block = card_block(
+        if zh { "Wi-Fi 与设备" } else { "Wi-Fi & LAN" },
+        Some(badge),
+        theme,
+        focused,
+    );
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut rows = Vec::new();
+    if let Some(w) = wifi {
+        let dot = if w.connected { "● " } else { "○ " };
+        let dot_c = if w.connected { theme.green } else { theme.red };
+        let ssid = w.ssid.as_deref().unwrap_or(if w.connected {
+            if scanning {
+                if zh { "读取中…" } else { "Loading…" }
+            } else if zh {
+                "已连接"
+            } else {
+                "Connected"
+            }
+        } else if zh {
+            "未连接"
+        } else {
+            "Offline"
+        });
+        let rate = w.tx_rate_mbps.map(|r| format!("{}M", r)).unwrap_or_default();
+        rows.push(Row::new(vec![
+            Cell::from(if zh { "网络" } else { "SSID" }).style(Style::default().fg(theme.text_muted)),
+            Cell::from(Line::from(vec![
+                Span::styled(dot, Style::default().fg(dot_c).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    truncate_to_width(ssid, inner.width.saturating_sub(18)),
+                    Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+                ),
+            ])),
+            Cell::from(rate).style(Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
+        ]));
+
+        let sig_txt = match w.signal_dbm {
+            Some(s) => {
+                let q = if s >= -55 {
+                    if zh { "极佳" } else { "Exc" }
+                } else if s >= -70 {
+                    if zh { "良好" } else { "Good" }
+                } else if zh {
+                    "一般"
+                } else {
+                    "Fair"
+                };
+                format!("{} dBm {}", s, q)
+            }
+            None => if scanning { "…".to_string() } else { "N/A".to_string() },
+        };
+        let sig_c = match w.signal_dbm {
+            Some(s) if s >= -55 => theme.green,
+            Some(s) if s >= -70 => theme.teal,
+            Some(s) if s >= -80 => theme.amber,
+            Some(_) => theme.red,
+            None => theme.text_muted,
+        };
+        let snr_s = w.snr_db().map(|s| format!("SNR {}", s)).unwrap_or_default();
+        rows.push(Row::new(vec![
+            Cell::from(if zh { "信号" } else { "Sig" }).style(Style::default().fg(theme.text_muted)),
+            Cell::from(sig_txt).style(Style::default().fg(sig_c).add_modifier(Modifier::BOLD)),
+            Cell::from(snr_s).style(Style::default().fg(theme.teal)),
+        ]));
+
+        let ch_gen = match (w.wifi_gen_label(), w.channel.as_deref()) {
+            (Some(g), Some(c)) => format!("{} · {}", g.replace(" (802.11ax)", "").replace(" (802.11ac)", "").replace(" (802.11be)", ""), c.split(" (").next().unwrap_or(c)),
+            (Some(g), None) => g,
+            (None, Some(c)) => c.to_string(),
+            (None, None) => "-".to_string(),
+        };
+        let sec = w.security.as_deref().unwrap_or("-").replace(" Personal", "");
+        rows.push(Row::new(vec![
+            Cell::from(if zh { "规格" } else { "Spec" }).style(Style::default().fg(theme.text_muted)),
+            Cell::from(truncate_to_width(&ch_gen, inner.width.saturating_sub(18))).style(Style::default().fg(theme.blue)),
+            Cell::from(truncate_to_width(&sec, 8)).style(Style::default().fg(theme.text_muted)),
+        ]));
+
+        let gw = w.gateway_ip.as_deref().unwrap_or("-");
+        rows.push(Row::new(vec![
+            Cell::from("IP").style(Style::default().fg(theme.text_muted)),
+            Cell::from(format!("{} / {}", snap.net.local_ip, gw)).style(Style::default().fg(theme.text_primary)),
+            Cell::from(w.interface.as_str()).style(Style::default().fg(theme.teal)),
+        ]));
+
+        let dns_s = if w.dns_servers.is_empty() {
+            "-".to_string()
+        } else if w.dns_servers.len() > 1 && inner.width < 46 {
+            format!("{} (+{})", w.dns_servers[0], w.dns_servers.len() - 1)
+        } else {
+            w.dns_servers.join(", ")
+        };
+        rows.push(Row::new(vec![
+            Cell::from("DNS").style(Style::default().fg(theme.text_muted)),
+            Cell::from(truncate_to_width(&dns_s, inner.width.saturating_sub(14))).style(Style::default().fg(theme.text_muted)),
+            Cell::from(if lan_devices.is_empty() {
+                if zh { "ARP限".to_string() } else { "0".to_string() }
+            } else {
+                format!("{}台", lan_devices.len())
+            })
+            .style(Style::default().fg(if lan_devices.is_empty() { theme.amber } else { theme.green })),
+        ]));
+    } else {
+        rows.push(Row::new(vec![
+            Cell::from(if zh { "状态" } else { "State" }).style(Style::default().fg(theme.text_muted)),
+            Cell::from(if scanning {
+                if zh { "正在读取 Wi-Fi…" } else { "Scanning Wi-Fi…" }
+            } else if zh {
+                "点击 [n] 刷新"
+            } else {
+                "Press [n]"
+            })
+            .style(Style::default().fg(theme.text_muted)),
+            Cell::from(""),
+        ]));
+    }
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(5),
+            Constraint::Min(12),
+            Constraint::Length(if inner.width < 34 { 7 } else { 8 }),
+        ],
+    )
+    .column_spacing(1);
+    f.render_widget(table, inner);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_bluetooth_card(
+    f: &mut Frame,
+    area: Rect,
+    bt: Option<&BluetoothSnapshot>,
+    scanning: bool,
+    theme: &Theme,
+    lang: Lang,
+    focused: bool,
+    hits: &mut HitMap,
+) {
+    hits.push(area, UiAction::OpenBluetooth);
+    let zh = lang.is_zh();
+    let (conn_cnt, total_cnt) = bt
+        .map(|b| (b.devices.iter().filter(|d| d.connected).count(), b.devices.len()))
+        .unwrap_or((0, 0));
+    let badge = Span::styled(
+        if zh {
+            format!(" {}/{} · [b]> ", conn_cnt, total_cnt)
+        } else {
+            format!(" {}/{} · [b]> ", conn_cnt, total_cnt)
+        },
+        Style::default().fg(theme.text_muted),
+    );
+    let block = card_block(
+        if zh { "蓝牙设备" } else { "Bluetooth" },
+        Some(badge),
+        theme,
+        focused,
+    );
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let Some(snap_bt) = bt else {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                if scanning {
+                    if zh { "正在读取蓝牙设备…" } else { "Scanning Bluetooth…" }
+                } else if zh {
+                    "按 [b] 扫描蓝牙设备"
+                } else {
+                    "Press [b] to scan"
+                },
+                Style::default().fg(theme.text_muted),
+            )),
+            inner,
+        );
+        return;
+    };
+
+    let header = Row::new(if zh {
+        vec!["设备", "类型", "速率/信号"]
+    } else {
+        vec!["Device", "Type", "Rate/RSSI"]
+    })
+    .style(Style::default().fg(theme.text_muted).add_modifier(Modifier::BOLD));
+
+    let max_rows = inner.height.saturating_sub(1) as usize;
+    let rate_w: u16 = if inner.width < 36 { 7 } else { 9 };
+    let type_w: u16 = if inner.width < 36 { 5 } else { 6 };
+    let name_w = inner.width.saturating_sub(type_w + rate_w + 4).max(10);
+    let rows: Vec<Row> = snap_bt
+        .devices
+        .iter()
+        .take(max_rows)
+        .map(|d| {
+            let (dot, dot_c) = if d.connected {
+                ("● ", theme.green)
+            } else if d.rssi_dbm.is_some() {
+                ("◐ ", theme.teal)
+            } else {
+                ("○ ", theme.text_muted)
+            };
+            let metric = if let Some(hz) = d.polling_hz() {
+                (format!("{}Hz", hz), theme.teal)
+            } else if let Some(b) = d.battery_summary() {
+                (b, theme.green)
+            } else if let Some(r) = d.rssi_dbm {
+                (
+                    format!("{}dBm", r),
+                    if r >= -55 { theme.green } else if r >= -70 { theme.teal } else { theme.amber },
+                )
+            } else {
+                ("-".to_string(), theme.text_muted)
+            };
+            Row::new(vec![
+                Cell::from(Line::from(vec![
+                    Span::styled(dot, Style::default().fg(dot_c).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        truncate_to_width(&d.name, name_w),
+                        Style::default().fg(if d.connected { theme.text_primary } else { theme.text_muted }),
+                    ),
+                ])),
+                Cell::from(d.type_label(zh)).style(Style::default().fg(theme.blue)),
+                Cell::from(metric.0).style(Style::default().fg(metric.1).add_modifier(Modifier::BOLD)),
+            ])
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [Constraint::Min(12), Constraint::Length(type_w), Constraint::Length(rate_w)],
+    )
+    .header(header)
+    .column_spacing(1);
+    f.render_widget(table, inner);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_io_card(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    io: Option<&IoDevicesSnapshot>,
+    scanning: bool,
+    theme: &Theme,
+    lang: Lang,
+    focused: bool,
+    hits: &mut HitMap,
+) {
+    hits.push(area, UiAction::OpenIo);
+    let zh = lang.is_zh();
+    let conn_cnt = io
+        .map(|s| s.devices.iter().filter(|d| d.connected).count())
+        .unwrap_or(0);
+    let total_cnt = io.map(|s| s.devices.len()).unwrap_or(0);
+    let max_rows_est = area.height.saturating_sub(3) as usize;
+    let hidden_cnt = io.map(|s| s.devices.len().saturating_sub(max_rows_est)).unwrap_or(0);
+    let badge = Span::styled(
+        if hidden_cnt > 0 {
+            if zh {
+                format!(" {}已连/{} · 余{}项 [i]> ", conn_cnt, total_cnt, hidden_cnt)
+            } else {
+                format!(" {}/{} · +{} [i]> ", conn_cnt, total_cnt, hidden_cnt)
+            }
+        } else if zh {
+            format!(" {} 已连 / {} 项 · [i]详情> ", conn_cnt, total_cnt)
+        } else {
+            format!(" {} active / {} total · [i]> ", conn_cnt, total_cnt)
+        },
+        Style::default().fg(theme.text_muted),
+    );
+    let block = card_block(
+        if zh { "I/O 设备连接状态" } else { "I/O Devices" },
+        Some(badge),
+        theme,
+        focused,
+    );
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let Some(io_snap) = io else {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                if scanning {
+                    if zh { "正在扫描 USB / 显示 / 音频 / 雷电 I/O 设备…" } else { "Scanning USB / Display / Audio / Thunderbolt…" }
+                } else if zh {
+                    "按 [i] 扫描全部 I/O 设备"
+                } else {
+                    "Press [i] to scan I/O devices"
+                },
+                Style::default().fg(theme.text_muted),
+            )),
+            inner,
+        );
+        return;
+    };
+
+    let compact_cols = inner.width < 74;
+    let max_rows = inner.height.saturating_sub(1) as usize;
+    let header = if compact_cols {
+        Row::new(if zh {
+            vec!["类型", "设备", "规格"]
+        } else {
+            vec!["Kind", "Device", "Spec"]
+        })
+    } else {
+        Row::new(if zh {
+            vec!["状态", "类型", "设备名称", "厂商", "总线/协议", "速率 / 规格"]
+        } else {
+            vec!["State", "Kind", "Device Name", "Vendor", "Bus", "Speed / Spec"]
+        })
+    }
+    .style(Style::default().fg(theme.text_muted).add_modifier(Modifier::BOLD));
+
+    // Include primary wired Ethernet port row when active & room permits, alongside Display/Audio/USB/TB
+    let eth_up = snap
+        .net
+        .interfaces
+        .iter()
+        .filter(|i| i.is_up && i.name.starts_with("en") && i.name != snap.net.primary_iface)
+        .take(1)
+        .collect::<Vec<_>>();
+
+    let mut rows: Vec<Row> = Vec::with_capacity(max_rows);
+    for d in io_snap.devices.iter().take(max_rows.saturating_sub(eth_up.len())) {
+        let kind_c = match d.kind {
+            IoDeviceKind::Display => theme.blue,
+            IoDeviceKind::Audio => theme.teal,
+            IoDeviceKind::Usb => if d.is_hub { theme.text_muted } else { theme.amber },
+            IoDeviceKind::Thunderbolt => if d.connected { theme.green } else { theme.text_muted },
+        };
+        let (st_s, st_c): (&str, Color) = if d.connected {
+            (if zh { "● 已连" } else { "● ON" }, theme.green)
+        } else {
+            (if zh { "○ 空闲" } else { "○ IDLE" }, theme.text_muted)
+        };
+        if compact_cols {
+            let dot_c = if d.connected { theme.green } else { theme.text_muted };
+            rows.push(Row::new(vec![
+                Cell::from(d.kind.label(zh)).style(Style::default().fg(kind_c).add_modifier(Modifier::BOLD)),
+                Cell::from(Line::from(vec![
+                    Span::styled(if d.connected { "● " } else { "○ " }, Style::default().fg(dot_c)),
+                    Span::styled(
+                        truncate_to_width(&d.name, inner.width.saturating_sub(18)),
+                        Style::default().fg(if d.connected { theme.text_primary } else { theme.text_muted }),
+                    ),
+                ])),
+                Cell::from(truncate_to_width(&d.speed_or_spec, 11)).style(Style::default().fg(theme.teal)),
+            ]));
+        } else {
+            rows.push(Row::new(vec![
+                Cell::from(st_s).style(Style::default().fg(st_c).add_modifier(Modifier::BOLD)),
+                Cell::from(d.kind.label(zh)).style(Style::default().fg(kind_c).add_modifier(Modifier::BOLD)),
+                Cell::from(d.name.as_str()).style(Style::default().fg(if d.connected { theme.text_primary } else { theme.text_muted })),
+                Cell::from(d.vendor.as_deref().unwrap_or("-")).style(Style::default().fg(theme.text_muted)),
+                Cell::from(d.transport.as_str()).style(Style::default().fg(theme.blue)),
+                Cell::from(d.speed_or_spec.as_str()).style(Style::default().fg(if d.connected { theme.teal } else { theme.text_muted })),
+            ]));
+        }
+    }
+    for iface in eth_up {
+        if rows.len() >= max_rows {
+            break;
+        }
+        let ip = iface.ipv4.as_deref().unwrap_or("No IP");
+        if compact_cols {
+            rows.push(Row::new(vec![
+                Cell::from(if zh { "网口" } else { "ETH" }).style(Style::default().fg(theme.blue)),
+                Cell::from(iface.name.as_str()).style(Style::default().fg(theme.text_primary)),
+                Cell::from(ip).style(Style::default().fg(theme.teal)),
+            ]));
+        } else {
+            rows.push(Row::new(vec![
+                Cell::from(if zh { "● 已连" } else { "● ON" }).style(Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
+                Cell::from(if zh { "网口" } else { "ETH" }).style(Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+                Cell::from(iface.name.as_str()).style(Style::default().fg(theme.text_primary)),
+                Cell::from("-").style(Style::default().fg(theme.text_muted)),
+                Cell::from("Ethernet").style(Style::default().fg(theme.blue)),
+                Cell::from(ip).style(Style::default().fg(theme.teal)),
+            ]));
+        }
+    }
+
+    if compact_cols {
+        let table = Table::new(
+            rows,
+            [Constraint::Length(5), Constraint::Min(10), Constraint::Length(11)],
+        )
+        .header(header)
+        .column_spacing(1);
+        f.render_widget(table, inner);
+    } else {
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(8),
+                Constraint::Length(6),
+                Constraint::Min(22),
+                Constraint::Length(14),
+                Constraint::Length(10),
+                Constraint::Length(18),
+            ],
+        )
+        .header(header)
+        .column_spacing(1);
+        f.render_widget(table, inner);
+    }
 }
