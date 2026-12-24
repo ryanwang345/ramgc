@@ -4,8 +4,10 @@
 //!   except a 2s-cached `/bin/ps` for cross-user `root` process visibility without `sudo`).
 //! - **Linux**: pure `/proc` and `/sys` readers (`linux/` + pure parsers in `linux_parse.rs`).
 
+pub mod files;
 pub mod linux_parse;
 pub mod osinfo;
+pub mod wifi;
 
 /// Shared smart-cooling thermal curve (percentage `25..=100` from max silicon °C).
 /// Single source of truth used by both macOS AppleSMC and Linux `hwmon` PWM fan controllers.
@@ -108,10 +110,29 @@ mod macos_collector {
         prev_pmic: SmcPmicRails,
         prev_soc_w: Option<f32>,
         prev_dcin_w: Option<f32>,
+        prev_ssd_w: Option<f32>,
         prev_time: Instant,
         cached_cpu_w: Option<f32>,
         cached_gpu_w: Option<f32>,
         cached_dcin_w: Option<f32>,
+        cached_ssd_w: Option<f32>,
+    }
+
+    /// Read physical NAND/SSD flash storage power rails (`PH2R` 2.5V/1.8V + `PH3R` 3.3V on Apple Silicon,
+    /// plus `PH0R`/`PH1R`/`PH02`/`PH05`/`PHDR` across Mac generations).
+    fn read_smc_ssd_power(smc: Option<&SmcConnection>) -> Option<f32> {
+        let smc = smc?;
+        let mut sum = 0.0f32;
+        let mut found = false;
+        for &k in &["PH0R", "PH1R", "PH2R", "PH3R", "PH02", "PH05", "PHDR"] {
+            if let Some(w) = smc.read_key_f32(k) {
+                if (0.0..=60.0).contains(&w) {
+                    sum += w;
+                    found = true;
+                }
+            }
+        }
+        found.then_some(sum)
     }
 
     /// Read physical PMIC output power sensors (`PPMR`, `PPSR`, `PPTR`) when available on Apple Silicon.
@@ -216,6 +237,7 @@ mod macos_collector {
             let prev_pmic = read_smc_pmic_rails(smc);
             let prev_soc_w = read_smc_soc_power(smc);
             let prev_dcin_w = read_smc_dcin_power(smc);
+            let prev_ssd_w = read_smc_ssd_power(smc);
             Self {
                 ioreport,
                 prev_cpu_j,
@@ -224,29 +246,38 @@ mod macos_collector {
                 prev_pmic,
                 prev_soc_w,
                 prev_dcin_w,
+                prev_ssd_w,
                 prev_time: Instant::now(),
                 cached_cpu_w: None,
                 cached_gpu_w: None,
                 cached_dcin_w: prev_dcin_w,
+                cached_ssd_w: prev_ssd_w,
             }
         }
 
         fn sample(
             &mut self,
             smc: Option<&SmcConnection>,
-        ) -> (Option<f32>, Option<f32>, Option<f32>) {
+        ) -> (Option<f32>, Option<f32>, Option<f32>, Option<f32>) {
             let dt = self.prev_time.elapsed().as_secs_f64();
             if dt < 0.08 {
                 if self.cached_cpu_w.is_some()
                     || self.cached_gpu_w.is_some()
                     || self.cached_dcin_w.is_some()
+                    || self.cached_ssd_w.is_some()
                 {
-                    return (self.cached_cpu_w, self.cached_gpu_w, self.cached_dcin_w);
+                    return (
+                        self.cached_cpu_w,
+                        self.cached_gpu_w,
+                        self.cached_dcin_w,
+                        self.cached_ssd_w,
+                    );
                 }
                 return (
                     read_smc_dedicated_cpu_power(smc),
                     read_smc_dedicated_gpu_power(smc),
                     read_smc_dcin_power(smc),
+                    read_smc_ssd_power(smc),
                 );
             }
 
@@ -317,11 +348,11 @@ mod macos_collector {
                 // and derive CPU power from conservation of physical PMIC SoC power (`PPMR+PPSR+PPTR - GPU`).
                 (None, Some(gw), Some(phys)) => {
                     let gpu_cap = avg_gpu_rails
-                        .map(|rt| (rt - 1.1).max(gw.min(0.2)))
-                        .unwrap_or_else(|| (phys - 0.5).max(0.1))
-                        .min((phys - 0.4).max(0.05));
+                        .map(|rt| (rt - 0.70).max(gw.min(0.25)))
+                        .unwrap_or_else(|| (phys - 0.4).max(0.1))
+                        .min((phys - 0.3).max(0.05));
                     let cal_gpu = gw.min(gpu_cap).max(0.0);
-                    let cal_cpu = (phys - cal_gpu).max(0.2);
+                    let cal_cpu = (phys - cal_gpu).max(0.05);
                     (Some(cal_cpu), Some(cal_gpu))
                 }
                 (None, gw, _) => {
@@ -334,17 +365,22 @@ mod macos_collector {
                 }
             };
 
+            let cur_ssd_w = read_smc_ssd_power(smc);
+            let avg_ssd_w = avg_opt(self.prev_ssd_w, cur_ssd_w);
+
             self.prev_cpu_j = cur_cpu_j;
             self.prev_gpu_j = cur_gpu_j;
             self.prev_pmic = cur_pmic;
             self.prev_soc_w = cur_soc_w;
             self.prev_dcin_w = cur_dcin_w;
+            self.prev_ssd_w = cur_ssd_w;
             self.prev_time = Instant::now();
             self.cached_cpu_w = cpu_w;
             self.cached_gpu_w = gpu_w;
             self.cached_dcin_w = avg_dcin_w;
+            self.cached_ssd_w = avg_ssd_w;
 
-            (cpu_w, gpu_w, avg_dcin_w)
+            (cpu_w, gpu_w, avg_dcin_w, avg_ssd_w)
         }
     }
 
@@ -496,10 +532,10 @@ mod macos_collector {
 
         pub fn sample(&mut self, refresh_processes: bool) -> SystemSnapshot {
             let thermals = self.poll_thermals();
-            let (cpu_w, gpu_w, dcin_w) = self.power.sample(self.smc.as_ref());
+            let (cpu_w, gpu_w, dcin_w, ssd_w) = self.power.sample(self.smc.as_ref());
             let cpu = self.cpu.sample(self.smc.as_ref(), thermals.cpu_c, cpu_w);
             let gpu = self.gpu.sample(self.smc.as_ref(), thermals.gpu_c, gpu_w);
-            let disk = self.disk.sample(thermals.ssd_c);
+            let disk = self.disk.sample(thermals.ssd_c, ssd_w);
             let ram = self.ram.sample_ram();
             let battery = self.poll_battery();
             let system_power_watts = resolve_system_power_watts(
@@ -549,10 +585,10 @@ mod macos_collector {
         /// Update an existing snapshot in place — zero process scanning unless explicitly requested.
         pub fn update_in_place(&mut self, snap: &mut SystemSnapshot, refresh_processes: bool) {
             let thermals = self.poll_thermals();
-            let (cpu_w, gpu_w, dcin_w) = self.power.sample(self.smc.as_ref());
+            let (cpu_w, gpu_w, dcin_w, ssd_w) = self.power.sample(self.smc.as_ref());
             snap.cpu = self.cpu.sample(self.smc.as_ref(), thermals.cpu_c, cpu_w);
             snap.gpu = self.gpu.sample(self.smc.as_ref(), thermals.gpu_c, gpu_w);
-            snap.disk = self.disk.sample(thermals.ssd_c);
+            snap.disk = self.disk.sample(thermals.ssd_c, ssd_w);
             snap.ram = self.ram.sample_ram();
             snap.battery = self.poll_battery();
             snap.system_power_watts = resolve_system_power_watts(

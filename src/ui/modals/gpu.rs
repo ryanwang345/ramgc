@@ -1,29 +1,35 @@
 //! GPU pipeline utilization, unified memory, mGPU topology, and parameter guide modal.
 
-use super::{modal_frame, modal_rect, render_bar_metric_row};
-use crate::state::{format_gib, format_gib_short, format_uptime, SystemSnapshot};
+use super::{modal_frame, modal_rect};
+use crate::state::{
+    format_gib, format_gib_short, format_uptime, format_watts, SystemSnapshot, TelemetryHistory,
+    HISTORY_LEN,
+};
 use crate::ui::actions::{
     button_bar_rows, render_button_bar, truncate_to_width, ActionButton, HitMap, UiAction,
 };
 use crate::ui::i18n::Lang;
+use crate::ui::stacked_chart::CoreHistoryChart;
 use crate::ui::theme::Theme;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 use ratatui::Frame;
 
-/// GPU Pipeline, Unified Memory, mGPU Topology & Parameter Guide
+/// GPU Pipeline History Grid (Windows Task Manager style), Unified Memory, mGPU Topology & Guide
+#[allow(clippy::too_many_arguments)]
 pub fn render_gpu_modal(
     f: &mut Frame,
     area: Rect,
     snap: &SystemSnapshot,
+    history: &TelemetryHistory,
     lang: Lang,
     theme: &Theme,
     hits: &mut HitMap,
 ) {
     let zh = lang.is_zh();
-    let popup = modal_rect(90, 88, area);
+    let popup = modal_rect(94, 92, area);
     let narrow = popup.width < 64;
     let g = &snap.gpu;
     let arch = match (&g.metal_plugin, g.gpu_gen) {
@@ -34,14 +40,14 @@ pub fn render_gpu_modal(
     };
     let title = if zh {
         if narrow {
-            format!(" GPU 显卡 · {} ", g.chip_name)
+            format!(" GPU 历史 · {} ", g.chip_name)
         } else {
-            format!(" GPU 显卡与显存详情 · {} ({}) ", g.chip_name, arch)
+            format!(" GPU 管线历史曲线与显存 · {} ({}) ", g.chip_name, arch)
         }
     } else if narrow {
-        format!(" GPU · {} ", g.chip_name)
+        format!(" GPU History · {} ", g.chip_name)
     } else {
-        format!(" GPU Telemetry & Architecture · {} ({}) ", g.chip_name, arch)
+        format!(" GPU Pipeline History & Memory · {} ({}) ", g.chip_name, arch)
     };
     let inner = modal_frame(f, popup, title, theme, hits);
     if inner.width == 0 || inner.height < 4 {
@@ -69,22 +75,31 @@ pub fn render_gpu_modal(
     };
     let bar_h = button_bar_rows(inner.width, &btns).min((inner.height / 3).max(1));
     let has_masks = !g.core_masks.is_empty();
-    let pipe_h = if narrow { 8 } else { 7 };
-    let topo_h = if has_masks {
-        if narrow { 5 } else { 5 }
+    let hdr_h = if narrow { 3 } else { 1 };
+    let counter_h = if inner.height < 12 {
+        0
+    } else if narrow {
+        2
+    } else {
+        1
+    };
+    let topo_h = if inner.height < 18 {
+        0
+    } else if has_masks {
+        5
     } else {
         3
     };
-    let show_guide = if narrow { inner.height >= 23 } else { inner.height >= 18 };
-
-    let hdr_h = if narrow { 3 } else { 2 };
+    let show_guide = if narrow { inner.height >= 26 } else { inner.height >= 24 };
+    let guide_h = if show_guide { 5 } else { 0 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(hdr_h),
-            Constraint::Length(pipe_h),
+            Constraint::Min(4),
+            Constraint::Length(counter_h),
             Constraint::Length(topo_h),
-            Constraint::Min(if show_guide { 4 } else { 0 }),
+            Constraint::Length(guide_h),
             Constraint::Length(bar_h),
         ])
         .split(inner);
@@ -129,7 +144,7 @@ pub fn render_gpu_modal(
         if let Some(w) = g.power_watts {
             l2_spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
             l2_spans.push(Span::styled(
-                format!("{:.1}W", w),
+                format_watts(w),
                 Style::default()
                     .fg(theme.amber)
                     .add_modifier(Modifier::BOLD),
@@ -158,6 +173,8 @@ pub fn render_gpu_modal(
         ));
         f.render_widget(Paragraph::new(vec![l1, l2, l3]), chunks[0]);
     } else {
+        let compact_hdr = inner.width < 96;
+        let sep = if compact_hdr { " · " } else { "  │  " };
         let mut hdr_spans = vec![Span::styled(
             core_summary,
             Style::default()
@@ -166,11 +183,17 @@ pub fn render_gpu_modal(
         )];
         if let Some(w) = g.power_watts {
             hdr_spans.push(Span::styled(
-                if zh { "  │  功耗 " } else { "  │  Power " },
+                if compact_hdr {
+                    sep.to_string()
+                } else if zh {
+                    format!("{}功耗 ", sep)
+                } else {
+                    format!("{}Power ", sep)
+                },
                 Style::default().fg(theme.text_muted),
             ));
             hdr_spans.push(Span::styled(
-                format!("{:.1}W", w),
+                format_watts(w),
                 Style::default()
                     .fg(theme.amber)
                     .add_modifier(Modifier::BOLD),
@@ -178,7 +201,13 @@ pub fn render_gpu_modal(
         }
         hdr_spans.extend([
             Span::styled(
-                if zh { "  │  温度 " } else { "  │  Temp " },
+                if compact_hdr {
+                    sep.to_string()
+                } else if zh {
+                    format!("{}温度 ", sep)
+                } else {
+                    format!("{}Temp ", sep)
+                },
                 Style::default().fg(theme.text_muted),
             ),
             Span::styled(
@@ -188,20 +217,35 @@ pub fn render_gpu_modal(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                if zh {
+                if compact_hdr {
                     format!(
-                        "  │  负载 {:.2} / {:.2} / {:.2}  │  已开机 {}",
+                        "{}{} {:.2}/{:.2}/{:.2}{}{}",
+                        sep,
+                        if zh { "负载" } else { "Load" },
                         snap.cpu.load_avg[0],
                         snap.cpu.load_avg[1],
                         snap.cpu.load_avg[2],
+                        sep,
+                        format_uptime(snap.cpu.uptime_secs)
+                    )
+                } else if zh {
+                    format!(
+                        "{}负载 {:.2} / {:.2} / {:.2}{}已开机 {}",
+                        sep,
+                        snap.cpu.load_avg[0],
+                        snap.cpu.load_avg[1],
+                        snap.cpu.load_avg[2],
+                        sep,
                         format_uptime(snap.cpu.uptime_secs)
                     )
                 } else {
                     format!(
-                        "  │  Load {:.2} / {:.2} / {:.2}  │  Up {}",
+                        "{}Load {:.2} / {:.2} / {:.2}{}Up {}",
+                        sep,
                         snap.cpu.load_avg[0],
                         snap.cpu.load_avg[1],
                         snap.cpu.load_avg[2],
+                        sep,
                         format_uptime(snap.cpu.uptime_secs)
                     )
                 },
@@ -209,78 +253,21 @@ pub fn render_gpu_modal(
             ),
         ]);
         let hdr = Line::from(hdr_spans);
-        f.render_widget(Paragraph::new(hdr), chunks[0]);
+        f.render_widget(Paragraph::new(hdr).wrap(Wrap { trim: true }), chunks[0]);
     }
 
-    let pipe_block = Block::default()
-        .title(Span::styled(
-            if zh {
-                if narrow {
-                    " 渲染管线与显存 "
-                } else {
-                    " 显卡执行管线与统一显存 "
-                }
-            } else if narrow {
-                " Pipelines & Memory "
-            } else {
-                " Execution Pipelines & Unified Memory "
-            },
-            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border))
-        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
-    let pipe_inner = pipe_block.inner(chunks[1]);
-    f.render_widget(pipe_block, chunks[1]);
-
-    let p_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-        ])
-        .split(pipe_inner);
-
-    let (lbl_dev, lbl_ren, lbl_til, lbl_mem) = match (zh, narrow) {
-        (true, true) => ("总载 ", "渲染 ", "几何 ", "显存 "),
-        (true, false) => ("总负载   ", "渲染计算 ", "几何分块 ", "统一显存 "),
-        (false, true) => ("Dev ", "Ren ", "Til ", "Mem "),
-        (false, false) => ("Device   ", "Renderer ", "Tiler    ", "GPU Mem  "),
-    };
-    render_bar_metric_row(
-        f,
-        p_rows[0],
-        lbl_dev,
-        g.device_pct as f64 / 100.0,
-        theme.blue,
-        &format!("{:>3.0}%", g.device_pct.round()),
-        theme,
-    );
-    render_bar_metric_row(
-        f,
-        p_rows[1],
-        lbl_ren,
-        g.render_pct as f64 / 100.0,
-        theme.red,
-        &format!("{:>3.0}%", g.render_pct.round()),
-        theme,
-    );
-    render_bar_metric_row(
-        f,
-        p_rows[2],
-        lbl_til,
-        g.tiler_pct as f64 / 100.0,
-        theme.teal,
-        &format!("{:>3.0}%", g.tiler_pct.round()),
-        theme,
-    );
-
-    let mem_denom = g.alloc_mem_bytes.max(g.in_use_mem_bytes).max(1) as f64;
-    let mem_ratio = (g.in_use_mem_bytes as f64 / mem_denom).clamp(0.0, 1.0);
+    // Windows Task Manager-style 2x2 GPU Pipeline & Memory History Grid
+    let gpu_hist = history.gpu_ordered();
+    let mut dev_hist = [0.0f32; HISTORY_LEN];
+    let mut ren_hist = [0.0f32; HISTORY_LEN];
+    let mut til_hist = [0.0f32; HISTORY_LEN];
+    for i in 0..HISTORY_LEN {
+        let (d, r, t) = gpu_hist[i];
+        dev_hist[i] = d.clamp(0.0, 100.0);
+        ren_hist[i] = r.clamp(0.0, 100.0);
+        til_hist[i] = t.clamp(0.0, 100.0);
+    }
+    let mem_hist = history.gpu_mem_ordered();
     let mem_val = if narrow {
         format!(
             "{}/{}",
@@ -294,7 +281,115 @@ pub fn render_gpu_modal(
             format_gib(g.alloc_mem_bytes)
         )
     };
-    render_bar_metric_row(f, p_rows[3], lbl_mem, mem_ratio, theme.amber, &mem_val, theme);
+    let (lbl_dev, lbl_ren, lbl_til, lbl_mem) = match (zh, narrow) {
+        (true, true) => ("总负载", "渲染", "几何", "显存"),
+        (true, false) => ("总负载 Device", "渲染计算 Renderer", "几何分块 Tiler", "统一显存 GPU Mem"),
+        (false, true) => ("Device", "Render", "Tiler", "Mem"),
+        (false, false) => ("Device (Overall)", "Renderer / Compute", "Tiler (Geometry)", "Unified GPU Memory"),
+    };
+    let tiles: [(&str, String, &[f32], Color, Color); 4] = [
+        (
+            lbl_dev,
+            format!("{:>2.0}%", g.device_pct.round()),
+            &dev_hist,
+            if g.device_pct >= 85.0 { theme.red } else if g.device_pct >= 60.0 { theme.amber } else { theme.blue },
+            theme.blue,
+        ),
+        (
+            lbl_ren,
+            format!("{:>2.0}%", g.render_pct.round()),
+            &ren_hist,
+            theme.red,
+            theme.red,
+        ),
+        (
+            lbl_til,
+            format!("{:>2.0}%", g.tiler_pct.round()),
+            &til_hist,
+            theme.teal,
+            theme.teal,
+        ),
+        (
+            lbl_mem,
+            mem_val,
+            &mem_hist,
+            theme.amber,
+            theme.amber,
+        ),
+    ];
+
+    let grid_area = chunks[1];
+    let grid_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(grid_area);
+    let col_gap: u16 = if grid_area.width >= 40 { 1 } else { 0 };
+    for (ti, (lbl, val, data, graph_fg, title_fg)) in tiles.iter().enumerate() {
+        let row_rect = grid_rows[ti / 2];
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(50),
+                Constraint::Length(col_gap),
+                Constraint::Min(8),
+            ])
+            .split(row_rect);
+        let tile_rect = if ti % 2 == 0 { cols[0] } else { cols[2] };
+        if tile_rect.height >= 3 && tile_rect.width >= 10 {
+            let block = Block::default()
+                .title_top(
+                    Line::from(Span::styled(
+                        format!(" {} ", lbl),
+                        Style::default().fg(*title_fg).add_modifier(Modifier::BOLD),
+                    ))
+                    .alignment(Alignment::Left),
+                )
+                .title_top(
+                    Line::from(Span::styled(
+                        format!(" {} ", val),
+                        Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+                    ))
+                    .alignment(Alignment::Right),
+                )
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme.border))
+                .style(Style::default().bg(theme.chart_bg));
+            let chart_inner = block.inner(tile_rect);
+            f.render_widget(block, tile_rect);
+            f.render_widget(
+                CoreHistoryChart {
+                    data,
+                    fg: *graph_fg,
+                    bg: theme.chart_bg,
+                    gridline: theme.gridline,
+                },
+                chart_inner,
+            );
+        } else if tile_rect.height >= 1 && tile_rect.width >= 6 {
+            let l_rect = Rect::new(tile_rect.x, tile_rect.y, tile_rect.width, 1);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(*lbl, Style::default().fg(*title_fg).add_modifier(Modifier::BOLD)),
+                    Span::raw(" "),
+                    Span::styled(val.as_str(), Style::default().fg(theme.text_primary)),
+                ])),
+                l_rect,
+            );
+            if tile_rect.height >= 2 {
+                let c_rect = Rect::new(tile_rect.x, tile_rect.y + 1, tile_rect.width, 1);
+                f.render_widget(
+                    CoreHistoryChart {
+                        data,
+                        fg: *graph_fg,
+                        bg: theme.chart_bg,
+                        gridline: theme.gridline,
+                    },
+                    c_rect,
+                );
+            }
+        }
+    }
 
     let submit_str = match g.last_submit_pid {
         Some(pid) => {
@@ -331,43 +426,30 @@ pub fn render_gpu_modal(
             Span::styled(" · Last ", Style::default().fg(theme.text_muted)),
             Span::styled(submit_str, Style::default().fg(theme.blue)),
         ]);
-        f.render_widget(Paragraph::new(vec![c1, c2]), p_rows[4]);
+        f.render_widget(Paragraph::new(vec![c1, c2]), chunks[2]);
     } else {
         let counters = Line::from(vec![
-            Span::styled("PB ", Style::default().fg(theme.text_muted)),
-            Span::styled(
-                format_gib(g.pb_size_bytes),
-                Style::default().fg(theme.text_primary),
-            ),
+            Span::styled(" PB ", Style::default().fg(theme.text_muted)),
+            Span::styled(format_gib(g.pb_size_bytes), Style::default().fg(theme.text_primary)),
             Span::styled("  │  TiledScene ", Style::default().fg(theme.text_muted)),
-            Span::styled(
-                format_gib(g.tiled_scene_bytes),
-                Style::default().fg(theme.text_primary),
-            ),
+            Span::styled(format_gib(g.tiled_scene_bytes), Style::default().fg(theme.text_primary)),
             Span::styled("  │  SplitScene ", Style::default().fg(theme.text_muted)),
             Span::styled(
                 format!("{}", g.split_scene_count),
-                Style::default().fg(if g.split_scene_count > 0 {
-                    theme.amber
-                } else {
-                    theme.green
-                }),
+                Style::default().fg(if g.split_scene_count > 0 { theme.amber } else { theme.green }),
             ),
             Span::styled("  │  Recovery ", Style::default().fg(theme.text_muted)),
             Span::styled(
                 format!("{}", g.recovery_count),
-                Style::default().fg(if g.recovery_count > 0 {
-                    theme.red
-                } else {
-                    theme.green
-                }),
+                Style::default().fg(if g.recovery_count > 0 { theme.red } else { theme.green }),
             ),
             Span::styled("  │  Last: ", Style::default().fg(theme.text_muted)),
             Span::styled(submit_str, Style::default().fg(theme.blue)),
         ]);
-        f.render_widget(Paragraph::new(counters), p_rows[4]);
+        f.render_widget(Paragraph::new(counters).wrap(Wrap { trim: true }), chunks[2]);
     }
 
+    if chunks[3].height >= 3 {
     let topo_block = Block::default()
         .title(Span::styled(
             if zh {
@@ -387,8 +469,8 @@ pub fn render_gpu_modal(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border))
         .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
-    let topo_inner = topo_block.inner(chunks[2]);
-    f.render_widget(topo_block, chunks[2]);
+    let topo_inner = topo_block.inner(chunks[3]);
+    f.render_widget(topo_block, chunks[3]);
 
     let mut topo_lines: Vec<Line> = Vec::new();
     if has_masks {
@@ -431,16 +513,23 @@ pub fn render_gpu_modal(
         }
     }
     topo_lines.push(Line::from(Span::styled(
-        if narrow {
-            "Homogeneous SIMD cores (no P/E split)."
+        if zh {
+            if narrow {
+                "同构 SIMD 核，macOS 仅上报管线利用率。"
+            } else {
+                "Apple GPU 为同构核心（无 P/E 区分）；macOS 仅上报上述 3 条执行管线及显存的历史利用率。"
+            }
+        } else if narrow {
+            "Homogeneous SIMD; pipeline history only."
         } else {
-            "Apple GPU cores are homogeneous (no P/E split); macOS reports pipeline utilization rather than per-core %."
+            "Apple GPU cores are homogeneous (no P/E split); macOS reports the 3 pipeline & memory histories above."
         },
         Style::default().fg(theme.text_muted),
     )));
     f.render_widget(Paragraph::new(topo_lines).wrap(Wrap { trim: true }), topo_inner);
+    }
 
-    if chunks[3].height >= 3 {
+    if chunks[4].height >= 3 {
         let guide_block = Block::default()
             .title(Span::styled(
                 if zh { " 大白话说明 " } else { " Parameter Guide " },
@@ -452,8 +541,8 @@ pub fn render_gpu_modal(
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.border))
             .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
-        let guide_inner = guide_block.inner(chunks[3]);
-        f.render_widget(guide_block, chunks[3]);
+        let guide_inner = guide_block.inner(chunks[4]);
+        f.render_widget(guide_block, chunks[4]);
 
         let guide_lines = if zh {
             if narrow {
@@ -556,5 +645,5 @@ pub fn render_gpu_modal(
         f.render_widget(Paragraph::new(guide_lines).wrap(Wrap { trim: true }), guide_inner);
     }
 
-    render_button_bar(f, chunks[4], &btns, theme.text_muted, hits);
+    render_button_bar(f, chunks[5], &btns, theme.text_muted, hits);
 }

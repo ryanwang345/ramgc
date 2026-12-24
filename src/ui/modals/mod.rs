@@ -19,21 +19,20 @@ mod net;
 mod ram;
 
 pub use cpu::render_cpu_modal;
-pub use disk::render_disk_modal;
+pub use disk::{render_disk_modal, DiskConfirmDeleteRequest, DiskModalContext};
 pub use fan::render_fan_modal;
 pub use gpu::render_gpu_modal;
 pub use info::{render_help_modal, render_system_modal};
-pub use net::render_net_modal;
+pub use net::{render_net_modal, NetModalContext};
 pub use ram::{render_ram_modal, ConfirmSignalRequest, RamInspectTarget, RamModalContext};
 
 use crate::ui::actions::{display_width, truncate_to_width, HitMap, UiAction};
 use crate::ui::cards::ToastKind;
-use crate::ui::stacked_chart::SegmentedBar;
 use crate::ui::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding};
 use ratatui::Frame;
 
 #[derive(Debug, Clone)]
@@ -159,48 +158,6 @@ pub(super) fn modal_frame(
         UiAction::CloseModal,
     );
     inner
-}
-
-fn render_bar_metric_row(
-    f: &mut Frame,
-    area: Rect,
-    label: &str,
-    ratio: f64,
-    color: Color,
-    val_text: &str,
-    theme: &Theme,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let lbl_w = display_width(label).max(4);
-    let val_w = (display_width(val_text) + 1).max(5);
-    let parts = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(lbl_w),
-            Constraint::Min(4),
-            Constraint::Length(val_w),
-        ])
-        .split(area);
-    f.render_widget(
-        Paragraph::new(Span::styled(label, Style::default().fg(theme.text_muted))),
-        parts[0],
-    );
-    f.render_widget(
-        SegmentedBar {
-            segments: &[(ratio.clamp(0.0, 1.0), color)],
-            track: theme.track,
-        },
-        parts[1],
-    );
-    f.render_widget(
-        Paragraph::new(Span::styled(
-            format!(" {}", val_text),
-            Style::default().fg(theme.text_primary),
-        )),
-        parts[2],
-    );
 }
 
 fn shorten_home_path(path: &str) -> String {

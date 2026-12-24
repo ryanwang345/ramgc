@@ -413,7 +413,7 @@ impl LinuxDiskCollector {
         }
 
         let (used_bytes, total_bytes) = read_statvfs_bytes("/");
-        let ssd_temp_c = read_linux_nvme_temp();
+        let (ssd_temp_c, ssd_power_watts) = read_linux_nvme_telemetry();
 
         DiskMetrics {
             volume_name: "/".to_string(),
@@ -422,6 +422,7 @@ impl LinuxDiskCollector {
             read_bytes_per_sec: read_bps,
             write_bytes_per_sec: write_bps,
             ssd_temp_c,
+            ssd_power_watts,
             ssd_health_pct: None,
             ssd_tbw_tb: None,
             smart_status: None,
@@ -486,8 +487,12 @@ fn enumerate_linux_volumes() -> Vec<VolumeInfo> {
     out
 }
 
-fn read_linux_nvme_temp() -> Option<f32> {
-    let entries = fs::read_dir("/sys/class/hwmon").ok()?;
+fn read_linux_nvme_telemetry() -> (Option<f32>, Option<f32>) {
+    let Ok(entries) = fs::read_dir("/sys/class/hwmon") else {
+        return (None, None);
+    };
+    let mut temp = None;
+    let mut power = None;
     for entry in entries.flatten() {
         let p = entry.path();
         let name = fs::read_to_string(p.join("name"))
@@ -495,17 +500,22 @@ fn read_linux_nvme_temp() -> Option<f32> {
             .trim()
             .to_ascii_lowercase();
         if name.contains("nvme") || name.contains("drivetemp") {
-            if let Ok(raw) = fs::read_to_string(p.join("temp1_input")) {
-                if let Ok(milli) = raw.trim().parse::<f32>() {
-                    let c = milli / 1000.0;
-                    if (5.0..=110.0).contains(&c) {
-                        return Some(c);
+            if temp.is_none() {
+                if let Ok(raw) = fs::read_to_string(p.join("temp1_input")) {
+                    if let Ok(milli) = raw.trim().parse::<f32>() {
+                        let c = milli / 1000.0;
+                        if (5.0..=110.0).contains(&c) {
+                            temp = Some(c);
+                        }
                     }
                 }
             }
+            if power.is_none() {
+                power = read_linux_hwmon_microwatts(&p);
+            }
         }
     }
-    None
+    (temp, power)
 }
 
 pub(super) struct LinuxNetCollector {
@@ -720,12 +730,19 @@ pub(super) fn sample_linux_fans() -> FanMetrics {
                             .ok()
                             .map(|s| s.trim() == "1")
                             .unwrap_or(false);
+                        let duty_pct = fs::read_to_string(p.join(format!("pwm{}", n)))
+                            .ok()
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .map(|v| (v / 255.0 * 100.0).clamp(0.0, 100.0));
                         fans.push(FanInfo {
                             index: fans.len(),
                             rpm,
                             min_rpm,
                             max_rpm,
                             target_rpm: None,
+                            duty_pct,
+                            power_watts: None,
+                            power_is_estimated: false,
                             manual_mode,
                         });
                     }

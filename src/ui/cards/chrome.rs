@@ -1,7 +1,7 @@
 //! Dashboard header, health status banner, and responsive bottom action bar.
 
 use super::ToastKind;
-use crate::state::{format_minutes, format_uptime, SystemSnapshot};
+use crate::state::{format_minutes, format_uptime, format_watts, SystemSnapshot};
 use crate::ui::actions::{
     display_width, render_button_bar, truncate_to_width, ActionButton, HitMap, UiAction,
 };
@@ -226,7 +226,7 @@ pub(super) fn render_top_bar(
                 let watts = snap
                     .system_power_watts
                     .or(bat.power_watts)
-                    .map(|pw| format!(" {:.1}W", pw))
+                    .map(|pw| format!(" {}", format_watts(pw)))
                     .unwrap_or_default();
                 let txt = format!("{}{:.0}%{} ", icon, bat.charge_pct, watts);
                 let rw = display_width(&txt);
@@ -239,7 +239,7 @@ pub(super) fn render_top_bar(
                     UiAction::OpenCpu,
                 )
             } else if let Some(pw) = snap.system_power_watts {
-                let txt = format!("⚡{:.1}W ", pw);
+                let txt = format!("⚡{} ", format_watts(pw));
                 let rw = display_width(&txt);
                 (
                     Line::from(Span::styled(
@@ -310,7 +310,7 @@ pub(super) fn render_top_bar(
                 let watts = snap
                     .system_power_watts
                     .or(bat.power_watts)
-                    .map(|pw| format!(" {:.1}W", pw))
+                    .map(|pw| format!(" {}", format_watts(pw)))
                     .unwrap_or_default();
                 let pwr = format!("{} {:.0}%{} ", icon, bat.charge_pct, watts);
                 rw += display_width(&pwr);
@@ -320,14 +320,15 @@ pub(super) fn render_top_bar(
                 ));
                 UiAction::OpenCpu
             } else if let Some(pw) = snap.system_power_watts {
+                let w_str = format_watts(pw);
                 let pwr = if w >= 96 {
                     if lang.is_zh() {
-                        format!("⚡ 总功耗 {:.1}W ", pw)
+                        format!("⚡ 总功耗 {} ", w_str)
                     } else {
-                        format!("⚡ Total {:.1}W ", pw)
+                        format!("⚡ Total {} ", w_str)
                     }
                 } else {
-                    format!("⚡ {:.1}W ", pw)
+                    format!("⚡ {} ", w_str)
                 };
                 rw += display_width(&pwr);
                 spans.push(Span::styled(
@@ -355,7 +356,12 @@ pub(super) fn render_top_bar(
             (Line::from(spans), rw, act)
         };
 
-    let right_len = right_w.saturating_add(1).min(w.saturating_sub(8));
+    let right_len = if w < 68 {
+        right_w
+    } else {
+        right_w.saturating_add(1)
+    }
+    .min(w.saturating_sub(8));
     let avail_left = w.saturating_sub(right_len + 1);
 
     let left_line = if w < 36 {

@@ -6,8 +6,8 @@ use super::{
     FocusCard, FAN_SPINNER,
 };
 use crate::state::{
-    format_gb_decimal, format_gib_short, format_rate, format_rate_short, SystemSnapshot,
-    TelemetryHistory,
+    format_fan_watts, format_gb_decimal, format_gib_short, format_rate, format_rate_short,
+    format_ssd_watts, format_watts, SystemSnapshot, TelemetryHistory,
 };
 use crate::ui::actions::{display_width, truncate_to_width, HitMap, UiAction};
 use crate::ui::i18n::{pressure_label, Lang};
@@ -185,7 +185,7 @@ fn render_mobile_cpu_card(
     let pwr_badge = if area.width >= 38 {
         snap.cpu
             .power_watts
-            .map(|w| format!(" · {:.1}W", w))
+            .map(|w| format!(" · {}", format_watts(w)))
             .unwrap_or_default()
     } else {
         String::new()
@@ -255,7 +255,7 @@ fn render_mobile_cpu_card(
         let mut cpu_right_w = 0u16;
         if let Some(w) = snap.cpu.power_watts {
             if chunks[0].width >= 26 {
-                let p_txt = format!("{:.1}W", w);
+                let p_txt = format_watts(w);
                 cpu_right_w += display_width(&p_txt) + 3;
                 cpu_right_spans.push(Span::styled(
                     p_txt,
@@ -421,7 +421,7 @@ fn render_mobile_gpu_card(
     let gpu_pwr_badge = if area.width >= 38 {
         snap.gpu
             .power_watts
-            .map(|w| format!(" · {:.1}W", w))
+            .map(|w| format!(" · {}", format_watts(w)))
             .unwrap_or_default()
     } else {
         String::new()
@@ -488,7 +488,7 @@ fn render_mobile_gpu_card(
         if let Some(w) = snap.gpu.power_watts {
             if chunks[0].width >= 28 {
                 gpu_parts.push((
-                    format!("{:.1}W", w),
+                    format_watts(w),
                     Style::default()
                         .fg(theme.amber)
                         .add_modifier(Modifier::BOLD),
@@ -866,10 +866,18 @@ fn render_mobile_disk_card(
     } else {
         0.0
     };
-    let cta = if lang.is_zh() { "查缓存>" } else { "Detail>" };
+    let cta = if lang.is_zh() { "管文件>" } else { "Files>" };
+    let ssd_w_prefix = if area.width >= 38 {
+        snap.disk
+            .ssd_power_watts
+            .map(|sw| format!("{} · ", format_ssd_watts(sw)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let badge_text = match snap.disk.ssd_temp_c {
-        Some(t) => format!(" {:.0}°C · {:.0}% ", t, pct),
-        None => format!(" {:.0}% ", pct),
+        Some(t) => format!(" {}{:.0}°C · {:.0}% ", ssd_w_prefix, t, pct),
+        None => format!(" {}{:.0}% ", ssd_w_prefix, pct),
     };
     let badge = Span::styled(
         badge_text,
@@ -878,7 +886,7 @@ fn render_mobile_disk_card(
             .add_modifier(Modifier::BOLD),
     );
     let title = if lang.is_zh() {
-        if area.width >= 40 {
+        if area.width >= 48 {
             format!("硬盘 · {}", truncate_to_width(&snap.disk.volume_name, 12))
         } else {
             "硬盘空间".to_string()
@@ -1134,7 +1142,7 @@ fn render_mobile_fan_card(
         .or_else(|| snap.battery.as_ref().and_then(|b| b.power_watts));
     let badge = if let Some(bat) = &snap.battery {
         let w = total_w
-            .map(|pw| format!(" {:.1}W", pw))
+            .map(|pw| format!(" {}", format_watts(pw)))
             .unwrap_or_default();
         Some(Span::styled(
             format!(" {:.0}%{} ", bat.charge_pct, w),
@@ -1143,7 +1151,7 @@ fn render_mobile_fan_card(
     } else {
         total_w.map(|pw| {
             Span::styled(
-                format!(" {:.1}W ", pw),
+                format!(" {} ", format_watts(pw)),
                 Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
             )
         })
@@ -1158,7 +1166,7 @@ fn render_mobile_fan_card(
 
     if snap.fan.fans.is_empty() {
         let right = total_w
-            .map(|w| format!("{:.1}W", w))
+            .map(format_watts)
             .unwrap_or_else(|| if lang.is_zh() { "插电中".to_string() } else { "AC".to_string() });
         render_split_line(
             f,
@@ -1204,11 +1212,16 @@ fn render_mobile_fan_card(
                         .add_modifier(Modifier::BOLD),
                 ),
             ]);
+            let right_s = if let Some(w) = fan.power_watts {
+                format!("{} {:.0}%", format_fan_watts(w, fan.power_is_estimated), pct)
+            } else {
+                format!("{:.0}%", pct)
+            };
             render_split_line_widget(
                 f,
                 rows[0],
                 left,
-                &format!("{:.0}%", pct),
+                &right_s,
                 Style::default().fg(theme.load_color(pct)),
             );
             f.render_widget(
@@ -1248,7 +1261,7 @@ fn render_mobile_fan_card(
                     };
                     let line = Line::from(vec![
                         Span::styled(
-                            format!("{:.1}W", w),
+                            format_watts(w),
                             Style::default()
                                 .fg(theme.amber)
                                 .add_modifier(Modifier::BOLD),
@@ -1275,7 +1288,7 @@ fn render_mobile_fan_card(
                         Style::default().fg(theme.text_muted),
                     ),
                     Span::styled(
-                        format!("{:.1}W", w),
+                        format_watts(w),
                         Style::default()
                             .fg(theme.amber)
                             .add_modifier(Modifier::BOLD),
@@ -1308,7 +1321,7 @@ fn render_mobile_fan_card(
                 ),
             ]);
             let right = if let Some(w) = total_w {
-                format!("{:.0}% · {:.1}W", pct, w)
+                format!("{:.0}% · {}", pct, format_watts(w))
             } else {
                 format!("{:.0}%", pct)
             };
@@ -1360,9 +1373,9 @@ fn render_mobile_net_fan_card(
         ),
     ]);
     let fan_str = if snap.fan.fans.is_empty() {
-        snap.battery
-            .as_ref()
-            .and_then(|b| b.power_watts.map(|w| format!("{:.1}W", w)))
+        snap.system_power_watts
+            .or_else(|| snap.battery.as_ref().and_then(|b| b.power_watts))
+            .map(format_watts)
             .unwrap_or_else(|| if lang.is_zh() { "静音".to_string() } else { "Silent".to_string() })
     } else {
         let fan = &snap.fan.fans[0];

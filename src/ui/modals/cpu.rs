@@ -1,40 +1,75 @@
 //! CPU per-core live utilization, battery/power telemetry, and parameter guide modal.
 
 use super::{modal_frame, modal_rect};
-use crate::state::{format_minutes, format_uptime, SystemSnapshot, ThermalState};
+use crate::state::{
+    calc_other_watts_precise, format_minutes, format_ssd_watts, format_uptime, format_watts,
+    SystemSnapshot, TelemetryHistory, ThermalState, HISTORY_LEN,
+};
 use crate::ui::actions::{button_bar_rows, render_button_bar, ActionButton, HitMap, UiAction};
 use crate::ui::i18n::Lang;
-use crate::ui::stacked_chart::SegmentedBar;
+use crate::ui::stacked_chart::CoreHistoryChart;
 use crate::ui::theme::Theme;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 use ratatui::Frame;
 
-/// CPU Per-Core live utilization, Battery/Power telemetry & Parameter Guide
+/// Choose balanced grid columns (like Windows Task Manager "Logical processors" view).
+fn pick_core_grid_cols(core_count: usize, avail_w: u16) -> usize {
+    if core_count <= 1 || avail_w < 24 {
+        return 1;
+    }
+    if avail_w >= 86 {
+        if core_count % 5 == 0 && core_count >= 10 {
+            5
+        } else if core_count >= 17 {
+            6
+        } else if core_count >= 12 {
+            4
+        } else if core_count >= 6 {
+            4
+        } else {
+            core_count.min(4)
+        }
+    } else if avail_w >= 66 {
+        if core_count % 5 == 0 && avail_w >= 75 {
+            5
+        } else {
+            4.min(core_count)
+        }
+    } else if avail_w >= 46 {
+        3.min(core_count)
+    } else {
+        2.min(core_count)
+    }
+}
+
+/// CPU Per-Core Windows Task Manager-style history grid, Power telemetry & Parameter Guide
+#[allow(clippy::too_many_arguments)]
 pub fn render_cpu_modal(
     f: &mut Frame,
     area: Rect,
     snap: &SystemSnapshot,
+    history: &TelemetryHistory,
     scroll: u16,
     lang: Lang,
     theme: &Theme,
     hits: &mut HitMap,
 ) {
     let zh = lang.is_zh();
-    let popup = modal_rect(90, 88, area);
+    let popup = modal_rect(94, 92, area);
     let narrow = popup.width < 64;
     let title = if zh {
         if narrow {
-            format!(" 处理器与电量 · {} ", snap.cpu.chip_name)
+            format!(" 处理器历史 · {} ", snap.cpu.chip_name)
         } else {
-            format!(" CPU 处理器核心状态与电池功耗 · {} ", snap.cpu.chip_name)
+            format!(" CPU 核心历史曲线与电池功耗 · {} ", snap.cpu.chip_name)
         }
     } else if narrow {
-        format!(" CPU · {} ", snap.cpu.chip_name)
+        format!(" CPU History · {} ", snap.cpu.chip_name)
     } else {
-        format!(" CPU Per-Core & Power Telemetry · {} ", snap.cpu.chip_name)
+        format!(" CPU Per-Core History & Power · {} ", snap.cpu.chip_name)
     };
     let inner = modal_frame(f, popup, title, theme, hits);
     if inner.width == 0 || inner.height < 4 {
@@ -76,15 +111,13 @@ pub fn render_cpu_modal(
     } else {
         0
     };
-    let show_guide = if narrow { inner.height >= 24 } else { inner.height >= 18 };
+    let show_guide = if narrow { inner.height >= 26 } else { inner.height >= 24 };
     let guide_h = if !show_guide {
         0
-    } else if narrow {
-        6
     } else {
         6
     };
-    let hdr_h = if narrow { 2 } else { 2 };
+    let hdr_h = if narrow { 2 } else { 1 };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -98,7 +131,13 @@ pub fn render_cpu_modal(
         .split(inner);
 
     let pe_info = match (snap.cpu.p_core_count, snap.cpu.e_core_count) {
-        (Some(p), Some(e)) => format!("{}c ({}P+{}E)", snap.cpu.core_count, p, e),
+        (Some(p), Some(e)) => {
+            if narrow && inner.width < 38 {
+                format!("{}c({}P+{}E)", snap.cpu.core_count, p, e)
+            } else {
+                format!("{}c ({}P+{}E)", snap.cpu.core_count, p, e)
+            }
+        }
         _ => format!("{} cores", snap.cpu.core_count),
     };
     let temp_str = snap
@@ -129,7 +168,7 @@ pub fn render_cpu_modal(
         if let Some(w) = snap.cpu.power_watts {
             l1_spans.push(Span::styled(sep, Style::default().fg(theme.text_muted)));
             l1_spans.push(Span::styled(
-                format!("{:.1}W", w),
+                format_watts(w),
                 Style::default()
                     .fg(theme.amber)
                     .add_modifier(Modifier::BOLD),
@@ -173,6 +212,8 @@ pub fn render_cpu_modal(
         ]);
         f.render_widget(Paragraph::new(vec![l1, l2]), chunks[0]);
     } else {
+        let compact_hdr = inner.width < 94;
+        let sep = if compact_hdr { " · " } else { "  │  " };
         let mut hdr_spans = vec![Span::styled(
             pe_info,
             Style::default()
@@ -181,11 +222,17 @@ pub fn render_cpu_modal(
         )];
         if let Some(w) = snap.cpu.power_watts {
             hdr_spans.push(Span::styled(
-                if zh { "  │  功耗 " } else { "  │  Power " },
+                if compact_hdr {
+                    sep.to_string()
+                } else if zh {
+                    format!("{}功耗 ", sep)
+                } else {
+                    format!("{}Power ", sep)
+                },
                 Style::default().fg(theme.text_muted),
             ));
             hdr_spans.push(Span::styled(
-                format!("{:.1}W", w),
+                format_watts(w),
                 Style::default()
                     .fg(theme.amber)
                     .add_modifier(Modifier::BOLD),
@@ -193,7 +240,13 @@ pub fn render_cpu_modal(
         }
         hdr_spans.extend([
             Span::styled(
-                if zh { "  │  温度 " } else { "  │  Temp " },
+                if compact_hdr {
+                    sep.to_string()
+                } else if zh {
+                    format!("{}温度 ", sep)
+                } else {
+                    format!("{}Temp ", sep)
+                },
                 Style::default().fg(theme.text_muted),
             ),
             Span::styled(
@@ -211,20 +264,35 @@ pub fn render_cpu_modal(
             ),
             Span::styled("]", Style::default().fg(theme.text_muted)),
             Span::styled(
-                if zh {
+                if compact_hdr {
                     format!(
-                        "  │  负载 {:.2} / {:.2} / {:.2}  │  已开机 {}",
+                        "{}{} {:.2}/{:.2}/{:.2}{}{}",
+                        sep,
+                        if zh { "负载" } else { "Load" },
                         snap.cpu.load_avg[0],
                         snap.cpu.load_avg[1],
                         snap.cpu.load_avg[2],
+                        sep,
+                        format_uptime(snap.cpu.uptime_secs)
+                    )
+                } else if zh {
+                    format!(
+                        "{}负载 {:.2} / {:.2} / {:.2}{}已开机 {}",
+                        sep,
+                        snap.cpu.load_avg[0],
+                        snap.cpu.load_avg[1],
+                        snap.cpu.load_avg[2],
+                        sep,
                         format_uptime(snap.cpu.uptime_secs)
                     )
                 } else {
                     format!(
-                        "  │  Load {:.2} / {:.2} / {:.2}  │  Up {}",
+                        "{}Load {:.2} / {:.2} / {:.2}{}Up {}",
+                        sep,
                         snap.cpu.load_avg[0],
                         snap.cpu.load_avg[1],
                         snap.cpu.load_avg[2],
+                        sep,
                         format_uptime(snap.cpu.uptime_secs)
                     )
                 },
@@ -232,115 +300,162 @@ pub fn render_cpu_modal(
             ),
         ]);
         let hdr = Line::from(hdr_spans);
-        f.render_widget(Paragraph::new(hdr), chunks[0]);
+        f.render_widget(Paragraph::new(hdr).wrap(Wrap { trim: true }), chunks[0]);
     }
 
+    // Windows Task Manager-style per-core history graph grid
     let cores = &snap.cpu.per_core_pct;
-    // Use 2-column per-core grid down to 34 cols so all 15+ cores display simultaneously like desktop!
-    let single_col = inner.width < 34;
-    if single_col {
-        let start = (scroll as usize).min(cores.len().saturating_sub(1));
-        for (row_off, (idx, &pct)) in cores.iter().enumerate().skip(start).enumerate() {
-            let row_i = row_off as u16;
-            if row_i >= chunks[1].height {
+    let grid_area = chunks[1];
+    if !cores.is_empty() && grid_area.height > 0 && grid_area.width > 0 {
+        let cols = pick_core_grid_cols(cores.len(), grid_area.width);
+        let total_rows = (cores.len() + cols - 1) / cols;
+        let bordered_h = if grid_area.height >= (total_rows as u16) * 5 {
+            5u16
+        } else if grid_area.height >= (total_rows as u16) * 4 {
+            4u16
+        } else if grid_area.height >= (total_rows as u16) * 3 {
+            3u16
+        } else if grid_area.height >= (total_rows as u16) * 2 {
+            2u16
+        } else {
+            1u16
+        };
+        let use_border = bordered_h >= 3;
+        let vis_rows = (grid_area.height / bordered_h).max(1) as usize;
+        let max_scroll = total_rows.saturating_sub(vis_rows);
+        let start_row = (scroll as usize).min(max_scroll);
+
+        let col_gap: u16 = if cols > 1 && grid_area.width >= (cols as u16) * 12 { 1 } else { 0 };
+        let usable_w = grid_area.width.saturating_sub(col_gap * (cols as u16 - 1));
+        let base_col_w = usable_w / cols as u16;
+        let rem_w = usable_w % cols as u16;
+
+        let mut core_buf = [0.0f32; HISTORY_LEN];
+
+        for vis_r in 0..vis_rows {
+            let gr = start_row + vis_r;
+            if gr >= total_rows {
                 break;
             }
-            let line_rect = Rect::new(chunks[1].x, chunks[1].y + row_i, chunks[1].width, 1);
-            let parts = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Length(4),
-                    Constraint::Min(4),
-                    Constraint::Length(5),
-                ])
-                .split(line_rect);
-            let kind_tag = match snap.cpu.e_core_count {
-                Some(e) if idx < e => "E",
-                Some(_) => "P",
-                None => "C",
-            };
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    format!("{}{:02}", kind_tag, idx),
-                    Style::default().fg(theme.text_muted),
-                )),
-                parts[0],
-            );
-            f.render_widget(
-                SegmentedBar {
-                    segments: &[((pct as f64 / 100.0).clamp(0.0, 1.0), theme.load_color(pct))],
-                    track: theme.track,
-                },
-                parts[1],
-            );
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    format!(" {:>3.0}%", pct.round()),
-                    Style::default().fg(theme.text_primary),
-                )),
-                parts[2],
-            );
-        }
-    } else {
-        let half = (cores.len() + 1) / 2;
-        let gap = if inner.width < 60 { 1 } else { 2 };
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(49),
-                Constraint::Length(gap),
-                Constraint::Percentage(49),
-            ])
-            .split(chunks[1]);
+            let ty = grid_area.y + (vis_r as u16) * bordered_h;
+            let mut tx = grid_area.x;
+            for gc in 0..cols {
+                let idx = gr * cols + gc;
+                let tw = base_col_w + if (gc as u16) < rem_w { 1 } else { 0 };
+                if idx >= cores.len() || tw == 0 {
+                    tx = tx.saturating_add(tw + col_gap);
+                    continue;
+                }
+                let tile_rect = Rect::new(tx, ty, tw, bordered_h);
+                let pct = cores[idx];
+                history.copy_core_ordered(idx, pct, &mut core_buf);
 
-        let lbl_w = if inner.width < 60 { 4 } else { 6 };
-        let pct_w = if inner.width < 60 { 5 } else { 6 };
+                let (is_p, kind_tag) = match snap.cpu.e_core_count {
+                    Some(e) if idx < e => (false, "E"),
+                    Some(_) => (true, "P"),
+                    None => (true, "C"),
+                };
+                let core_label = format!("{}{:02}", kind_tag, idx);
+                let graph_fg = if pct >= 85.0 {
+                    theme.red
+                } else if pct >= 60.0 {
+                    theme.amber
+                } else if is_p {
+                    theme.blue
+                } else {
+                    theme.teal
+                };
+                let border_fg: Color = if pct >= 85.0 {
+                    theme.red
+                } else if pct >= 60.0 {
+                    theme.amber
+                } else if is_p && pct >= 20.0 {
+                    theme.blue
+                } else {
+                    theme.border
+                };
+                let pct_fg = if pct >= 85.0 {
+                    theme.red
+                } else if pct >= 60.0 {
+                    theme.amber
+                } else if pct >= 1.0 {
+                    theme.text_primary
+                } else {
+                    theme.text_muted
+                };
 
-        for (idx, &pct) in cores.iter().enumerate() {
-            let (col_rect, row_i) = if idx < half {
-                (cols[0], idx as u16)
-            } else {
-                (cols[2], (idx - half) as u16)
-            };
-            if row_i >= col_rect.height {
-                continue;
+                if use_border {
+                    let block = Block::default()
+                        .title_top(
+                            Line::from(Span::styled(
+                                format!(" {} ", core_label),
+                                Style::default()
+                                    .fg(if is_p { theme.blue } else { theme.teal })
+                                    .add_modifier(Modifier::BOLD),
+                            ))
+                            .alignment(Alignment::Left),
+                        )
+                        .title_top(
+                            Line::from(Span::styled(
+                                format!(" {:>2.0}% ", pct.round()),
+                                Style::default()
+                                    .fg(pct_fg)
+                                    .add_modifier(Modifier::BOLD),
+                            ))
+                            .alignment(Alignment::Right),
+                        )
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(border_fg))
+                        .style(Style::default().bg(theme.chart_bg));
+                    let chart_inner = block.inner(tile_rect);
+                    f.render_widget(block, tile_rect);
+                    f.render_widget(
+                        CoreHistoryChart {
+                            data: &core_buf,
+                            fg: graph_fg,
+                            bg: theme.chart_bg,
+                            gridline: theme.gridline,
+                        },
+                        chart_inner,
+                    );
+                } else {
+                    // Ultra-compact borderless history tile (tiny terminal heights)
+                    let label_rect = Rect::new(tile_rect.x, tile_rect.y, tile_rect.width, 1);
+                    let pct_s = format!("{:>3.0}%", pct.round());
+                    let pad = tile_rect
+                        .width
+                        .saturating_sub(core_label.len() as u16 + pct_s.len() as u16)
+                        as usize;
+                    f.render_widget(
+                        Paragraph::new(Line::from(vec![
+                            Span::styled(
+                                core_label,
+                                Style::default()
+                                    .fg(if is_p { theme.blue } else { theme.teal })
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(" ".repeat(pad)),
+                            Span::styled(pct_s, Style::default().fg(pct_fg)),
+                        ])),
+                        label_rect,
+                    );
+                    if tile_rect.height >= 2 {
+                        let chart_rect =
+                            Rect::new(tile_rect.x, tile_rect.y + 1, tile_rect.width, 1);
+                        f.render_widget(
+                            CoreHistoryChart {
+                                data: &core_buf,
+                                fg: graph_fg,
+                                bg: theme.chart_bg,
+                                gridline: theme.gridline,
+                            },
+                            chart_rect,
+                        );
+                    }
+                }
+                tx = tx.saturating_add(tw + col_gap);
             }
-            let line_rect = Rect::new(col_rect.x, col_rect.y + row_i, col_rect.width, 1);
-            let parts = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Length(lbl_w),
-                    Constraint::Min(4),
-                    Constraint::Length(pct_w),
-                ])
-                .split(line_rect);
-
-            let kind_tag = match snap.cpu.e_core_count {
-                Some(e) if idx < e => "E",
-                Some(_) => "P",
-                None => "C",
-            };
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    format!("{}{:02} ", kind_tag, idx),
-                    Style::default().fg(theme.text_muted),
-                )),
-                parts[0],
-            );
-            f.render_widget(
-                SegmentedBar {
-                    segments: &[((pct as f64 / 100.0).clamp(0.0, 1.0), theme.load_color(pct))],
-                    track: theme.track,
-                },
-                parts[1],
-            );
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    format!(" {:>3.0}%", pct.round()),
-                    Style::default().fg(theme.text_primary),
-                )),
-                parts[2],
-            );
         }
     }
 
@@ -371,15 +486,44 @@ pub fn render_cpu_modal(
             };
             let total_opt = snap.system_power_watts.or(bat.power_watts);
             let sys_w = total_opt
-                .map(|w| format!("{:.1}W", w))
+                .map(format_watts)
                 .unwrap_or_else(|| "N/A".to_string());
             let breakdown = match (total_opt, snap.cpu.power_watts, snap.gpu.power_watts) {
                 (Some(tw), Some(cw), Some(gw)) if !narrow => {
-                    let other = (tw - cw - gw).max(0.0);
-                    if zh {
-                        format!(" (CPU {:.1}W · GPU {:.1}W · 其它 {:.1}W)", cw, gw, other)
+                    let sw = snap.disk.ssd_power_watts.unwrap_or(0.0);
+                    let other = calc_other_watts_precise(tw, cw, gw, sw);
+                    if let Some(ssd_w) = snap.disk.ssd_power_watts {
+                        if zh {
+                            format!(
+                                " (CPU {} · GPU {} · SSD {} · 其它 {})",
+                                format_watts(cw),
+                                format_watts(gw),
+                                format_ssd_watts(ssd_w),
+                                format_watts(other)
+                            )
+                        } else {
+                            format!(
+                                " (CPU {} · GPU {} · SSD {} · Other {})",
+                                format_watts(cw),
+                                format_watts(gw),
+                                format_ssd_watts(ssd_w),
+                                format_watts(other)
+                            )
+                        }
+                    } else if zh {
+                        format!(
+                            " (CPU {} · GPU {} · 其它 {})",
+                            format_watts(cw),
+                            format_watts(gw),
+                            format_watts(other)
+                        )
                     } else {
-                        format!(" (CPU {:.1}W · GPU {:.1}W · Other {:.1}W)", cw, gw, other)
+                        format!(
+                            " (CPU {} · GPU {} · Other {})",
+                            format_watts(cw),
+                            format_watts(gw),
+                            format_watts(other)
+                        )
                     }
                 }
                 _ => String::new(),
@@ -485,24 +629,27 @@ pub fn render_cpu_modal(
 
         let tot_s = snap
             .system_power_watts
-            .map(|w| format!("{:.1}W", w))
+            .map(format_watts)
             .unwrap_or_else(|| "N/A".to_string());
         let cpu_s = snap
             .cpu
             .power_watts
-            .map(|w| format!("{:.1}W", w))
+            .map(format_watts)
             .unwrap_or_else(|| "N/A".to_string());
         let gpu_s = snap
             .gpu
             .power_watts
-            .map(|w| format!("{:.1}W", w))
+            .map(format_watts)
             .unwrap_or_else(|| "N/A".to_string());
         let other_s = match (
             snap.system_power_watts,
             snap.cpu.power_watts,
             snap.gpu.power_watts,
         ) {
-            (Some(tw), Some(cw), Some(gw)) => format!("{:.1}W", (tw - cw - gw).max(0.0)),
+            (Some(tw), Some(cw), Some(gw)) => {
+                let sw = snap.disk.ssd_power_watts.unwrap_or(0.0);
+                format_watts(calc_other_watts_precise(tw, cw, gw, sw))
+            }
             _ => "-".to_string(),
         };
 
@@ -519,22 +666,39 @@ pub fn render_cpu_modal(
                         .add_modifier(Modifier::BOLD),
                 ),
             ]);
-            let l2 = Line::from(vec![
+            let mut l2_spans = vec![
                 Span::styled("CPU ", Style::default().fg(theme.text_muted)),
                 Span::styled(cpu_s, Style::default().fg(theme.text_primary)),
                 Span::styled(" · GPU ", Style::default().fg(theme.text_muted)),
                 Span::styled(gpu_s, Style::default().fg(theme.text_primary)),
-                Span::styled(
+            ];
+            if let Some(sw) = snap.disk.ssd_power_watts {
+                l2_spans.push(Span::styled(" · SSD ", Style::default().fg(theme.text_muted)));
+                l2_spans.push(Span::styled(
+                    format_ssd_watts(sw),
+                    Style::default().fg(theme.text_primary),
+                ));
+            } else {
+                l2_spans.push(Span::styled(
                     if zh { " · 其它 " } else { " · Other " },
                     Style::default().fg(theme.text_muted),
-                ),
-                Span::styled(other_s, Style::default().fg(theme.text_muted)),
-            ]);
+                ));
+                l2_spans.push(Span::styled(other_s, Style::default().fg(theme.text_muted)));
+            }
+            let l2 = Line::from(l2_spans);
             f.render_widget(Paragraph::new(vec![l1, l2]), pwr_inner);
         } else {
-            let line = Line::from(vec![
+            let compact_pwr = pwr_inner.width < 88;
+            let sep = if compact_pwr { " · " } else { "  │  " };
+            let mut spans = vec![
                 Span::styled(
-                    if zh { "整机总功耗: " } else { "Total Power: " },
+                    if compact_pwr {
+                        if zh { "总功耗 " } else { "Total " }
+                    } else if zh {
+                        "整机总功耗: "
+                    } else {
+                        "Total Power: "
+                    },
                     Style::default().fg(theme.text_muted),
                 ),
                 Span::styled(
@@ -544,7 +708,13 @@ pub fn render_cpu_modal(
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    if zh { " (交流电源)  │  CPU: " } else { " (AC)  │  CPU: " },
+                    if compact_pwr {
+                        format!("{}CPU ", sep)
+                    } else if zh {
+                        format!(" (交流电源){}CPU: ", sep)
+                    } else {
+                        format!(" (AC){}CPU: ", sep)
+                    },
                     Style::default().fg(theme.text_muted),
                 ),
                 Span::styled(
@@ -553,24 +723,41 @@ pub fn render_cpu_modal(
                         .fg(theme.text_primary)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("  │  GPU: ", Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    if compact_pwr { format!("{}GPU ", sep) } else { format!("{}GPU: ", sep) },
+                    Style::default().fg(theme.text_muted),
+                ),
                 Span::styled(
                     gpu_s,
                     Style::default()
                         .fg(theme.text_primary)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    if zh {
-                        "  │  内存/外设: "
-                    } else {
-                        "  │  Other (DRAM/IO): "
-                    },
+            ];
+            if let Some(sw) = snap.disk.ssd_power_watts {
+                spans.push(Span::styled(
+                    if compact_pwr { format!("{}SSD ", sep) } else { format!("{}SSD: ", sep) },
                     Style::default().fg(theme.text_muted),
-                ),
-                Span::styled(other_s, Style::default().fg(theme.text_primary)),
-            ]);
-            f.render_widget(Paragraph::new(line), pwr_inner);
+                ));
+                spans.push(Span::styled(
+                    format_ssd_watts(sw),
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            spans.push(Span::styled(
+                if compact_pwr {
+                    if zh { format!("{}其它 ", sep) } else { format!("{}Other ", sep) }
+                } else if zh {
+                    format!("{}内存/外设: ", sep)
+                } else {
+                    format!("{}Other (DRAM/IO): ", sep)
+                },
+                Style::default().fg(theme.text_muted),
+            ));
+            spans.push(Span::styled(other_s, Style::default().fg(theme.text_primary)));
+            f.render_widget(Paragraph::new(Line::from(spans)).wrap(Wrap { trim: true }), pwr_inner);
         }
     }
 

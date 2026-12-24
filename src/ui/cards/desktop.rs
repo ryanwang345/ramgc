@@ -1,11 +1,12 @@
 //! Desktop 2x3 telemetry card renderers (CPU, GPU, Disk, RAM, Fan, Network).
 
 use super::{
-    card_block, gpu_fallback_badge, render_legend_row, render_split_line,
+    card_block, card_block_line, gpu_fallback_badge, render_legend_row, render_split_line,
     render_split_line_right_spans, FAN_SPINNER,
 };
 use crate::state::{
-    format_gb_decimal, format_gib, format_gib_short, format_rate, SystemSnapshot, TelemetryHistory,
+    calc_other_watts_precise, format_fan_watts, format_gb_decimal, format_gib, format_gib_short,
+    format_rate, format_ssd_watts, format_watts, SystemSnapshot, TelemetryHistory,
 };
 use crate::ui::actions::{display_width, HitMap, UiAction};
 use crate::ui::i18n::{pressure_label, Lang};
@@ -74,7 +75,7 @@ pub(super) fn render_cpu_card(
     let mut cpu_right_spans = Vec::with_capacity(3);
     let mut cpu_right_w = 0u16;
     if let Some(w) = snap.cpu.power_watts {
-        let p_txt = format!("{:.1}W", w);
+        let p_txt = format_watts(w);
         cpu_right_w += display_width(&p_txt) + 3;
         cpu_right_spans.push(Span::styled(
             p_txt,
@@ -185,7 +186,7 @@ pub(super) fn render_gpu_card(
     }
     if let Some(w) = snap.gpu.power_watts {
         gpu_parts.push((
-            format!("{:.1}W", w),
+            format_watts(w),
             Style::default()
                 .fg(theme.amber)
                 .add_modifier(Modifier::BOLD),
@@ -270,17 +271,36 @@ pub(super) fn render_disk_card(
     } else {
         0.0
     };
-    let badge_text = match snap.disk.ssd_temp_c {
-        Some(t) => format!(" {:.0}°C · {:.0}% ", t, pct),
-        None => format!(" {:.0}% ", pct),
-    };
-    let badge = Span::styled(badge_text, Style::default().fg(theme.load_color(pct as f32)));
+    let load_col = theme.load_color(pct as f32);
+    let mut badge_spans = vec![Span::raw(" ")];
+    if area.width >= 38 {
+        if let Some(sw) = snap.disk.ssd_power_watts {
+            badge_spans.push(Span::styled(
+                format_ssd_watts(sw),
+                Style::default()
+                    .fg(theme.amber)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            badge_spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
+        }
+    }
+    if let Some(t) = snap.disk.ssd_temp_c {
+        badge_spans.push(Span::styled(
+            format!("{:.0}°C · {:.0}% ", t, pct),
+            Style::default().fg(load_col),
+        ));
+    } else {
+        badge_spans.push(Span::styled(
+            format!("{:.0}% ", pct),
+            Style::default().fg(load_col),
+        ));
+    }
     let title = if lang.is_zh() {
         "硬盘空间"
     } else {
         snap.disk.volume_name.as_str()
     };
-    let block = card_block(title, Some(badge), theme, focused);
+    let block = card_block_line(title, Some(Line::from(badge_spans)), theme, focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -322,6 +342,50 @@ pub(super) fn render_disk_card(
         chunks[1],
     );
 
+    if chunks[2].height >= 2 {
+        let mut info_lines = Vec::with_capacity(2);
+        let avail_bytes = snap.disk.total_bytes.saturating_sub(snap.disk.used_bytes);
+        let ssd_pwr_tag = snap
+            .disk
+            .ssd_power_watts
+            .map(|sw| {
+                if lang.is_zh() {
+                    format!(" · 功耗 {}", format_ssd_watts(sw))
+                } else {
+                    format!(" · SSD {}", format_ssd_watts(sw))
+                }
+            })
+            .unwrap_or_default();
+        let avail_line = if lang.is_zh() {
+            format!(
+                "可用 {} · {} 个挂载卷{}",
+                format_gb_decimal(avail_bytes),
+                snap.disk.volumes.len().max(1),
+                ssd_pwr_tag
+            )
+        } else {
+            format!(
+                "Free {} · {} vol(s){}",
+                format_gb_decimal(avail_bytes),
+                snap.disk.volumes.len().max(1),
+                ssd_pwr_tag
+            )
+        };
+        info_lines.push(Line::from(Span::styled(
+            avail_line,
+            Style::default().fg(theme.text_muted),
+        )));
+        info_lines.push(Line::from(Span::styled(
+            if lang.is_zh() {
+                "缓存 · 大文件 · 系统文件 · 全盘浏览 [d]"
+            } else {
+                "Cache · Large · System · File Browser [d]"
+            },
+            Style::default().fg(theme.teal),
+        )));
+        f.render_widget(Paragraph::new(info_lines), chunks[2]);
+    }
+
     let rw = if lang.is_zh() {
         format!(
             "读 {:>7} 写 {:>7}",
@@ -340,7 +404,7 @@ pub(super) fn render_disk_card(
         chunks[3],
         &rw,
         Style::default().fg(theme.text_muted),
-        if lang.is_zh() { "查缓存>" } else { "Detail>" },
+        if lang.is_zh() { "管文件>" } else { "Files>" },
         Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
     );
 }
@@ -606,16 +670,37 @@ pub(super) fn render_fan_card(
     } else {
         format!("Fan {}  {:>4.0} RPM", fan.index + 1, fan.rpm)
     };
-    let right = format!("{:.0}%", ratio * 100.0);
-    render_split_line(
+    let right_spans = if let Some(w) = fan.power_watts {
+        let pwr_s = format_fan_watts(w, fan.power_is_estimated);
+        Line::from(vec![
+            Span::styled(
+                pwr_s,
+                Style::default()
+                    .fg(theme.amber)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", Style::default().fg(theme.text_muted)),
+            Span::styled(
+                format!("{:.0}%", ratio * 100.0),
+                Style::default().fg(theme.load_color((ratio * 100.0) as f32)),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(
+            format!("{:.0}%", ratio * 100.0),
+            Style::default().fg(theme.load_color((ratio * 100.0) as f32)),
+        ))
+    };
+    let right_w = right_spans.width() as u16;
+    render_split_line_right_spans(
         f,
         rows[0],
         &left,
         Style::default()
             .fg(theme.text_primary)
             .add_modifier(Modifier::BOLD),
-        &right,
-        Style::default().fg(theme.load_color((ratio * 100.0) as f32)),
+        right_spans,
+        right_w,
     );
     f.render_widget(
         SegmentedBar {
@@ -641,7 +726,7 @@ pub(super) fn render_fan_card(
             };
             if rows[2].height >= 2 {
                 let top_sub = Rect::new(rows[2].x, rows[2].y, rows[2].width, 1);
-                let line = Line::from(vec![
+                let mut f2_spans = vec![
                     Span::styled(
                         if lang.is_zh() {
                             format!("风扇 {}  ", f2.index + 1)
@@ -654,16 +739,23 @@ pub(super) fn render_fan_card(
                         format!("{:>4.0} RPM", f2.rpm),
                         Style::default().fg(theme.text_primary),
                     ),
-                ]);
-                f.render_widget(Paragraph::new(line), top_sub);
+                ];
+                if let Some(w) = f2.power_watts {
+                    f2_spans.push(Span::styled("  ", Style::default()));
+                    f2_spans.push(Span::styled(
+                        format_fan_watts(w, f2.power_is_estimated),
+                        Style::default().fg(theme.amber),
+                    ));
+                }
+                f.render_widget(Paragraph::new(Line::from(f2_spans)), top_sub);
                 if let Some(w) = total_w {
                     render_total_power_row(f, bottom_row, w, pwr_state, snap, theme, lang);
                 }
             } else if let Some(w) = total_w {
                 let p_lbl = if lang.is_zh() {
-                    format!("整机 {:.1}W", w)
+                    format!("整机 {}", format_watts(w))
                 } else {
-                    format!("Total {:.1}W", w)
+                    format!("Total {}", format_watts(w))
                 };
                 render_split_line(
                     f,
@@ -702,7 +794,7 @@ fn render_total_power_row(
             Style::default().fg(theme.text_muted),
         ),
         Span::styled(
-            format!("{:.1}W", total_w),
+            format_watts(total_w),
             Style::default()
                 .fg(theme.amber)
                 .add_modifier(Modifier::BOLD),
@@ -714,11 +806,12 @@ fn render_total_power_row(
     ]);
     let other_str = match (snap.cpu.power_watts, snap.gpu.power_watts) {
         (Some(cw), Some(gw)) if area.width >= 36 => {
-            let other = (total_w - cw - gw).max(0.0);
+            let sw = snap.disk.ssd_power_watts.unwrap_or(0.0);
+            let other = calc_other_watts_precise(total_w, cw, gw, sw);
             if lang.is_zh() {
-                format!("其它 {:.1}W", other)
+                format!("其它 {}", format_watts(other))
             } else {
-                format!("Other {:.1}W", other)
+                format!("Other {}", format_watts(other))
             }
         }
         _ => String::new(),
@@ -750,9 +843,9 @@ pub(super) fn render_net_card(
     hits.push(area, UiAction::OpenNet);
     let badge = Span::styled(
         if lang.is_zh() {
-            format!(" {} · 看端口> ", snap.net.primary_iface)
+            format!(" {} · Wi-Fi/端口> ", snap.net.primary_iface)
         } else {
-            format!(" {} · Ports> ", snap.net.primary_iface)
+            format!(" {} · Wi-Fi/Ports> ", snap.net.primary_iface)
         },
         Style::default().fg(theme.text_muted),
     );

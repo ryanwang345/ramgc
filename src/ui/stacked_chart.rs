@@ -106,7 +106,66 @@ impl<'a> Widget for StackedAreaChart<'a> {
     }
 }
 
-/// Seamless solid-background segmented progress bar (up to 4 colored segments on a track).
+/// High-resolution single-series Braille filled area chart for Windows Task Manager-style
+/// per-core CPU history cells (`0..=100%`, oldest on left -> newest on right).
+pub struct CoreHistoryChart<'a> {
+    pub data: &'a [f32],
+    pub fg: Color,
+    pub bg: Color,
+    pub gridline: Color,
+}
+
+impl<'a> Widget for CoreHistoryChart<'a> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.width == 0 || area.height == 0 || self.data.is_empty() {
+            return;
+        }
+        let px_w = ((area.width as usize) * 2).min(MAX_PX_W);
+        let px_h = (area.height as usize) * 4;
+        let n = self.data.len();
+
+        let mut cols = [0u16; MAX_PX_W];
+        for x in 0..px_w {
+            let idx = if px_w <= 1 {
+                n - 1
+            } else {
+                (x * (n - 1)) / (px_w - 1)
+            };
+            let v = self.data[idx].clamp(0.0, 100.0);
+            let h = ((v / 100.0) * px_h as f32).round() as u16;
+            cols[x] = if v >= 1.0 { h.max(1) } else { 0 };
+        }
+
+        let mid_row = area.height as usize / 2;
+        for cy in 0..area.height as usize {
+            for cx in 0..(px_w / 2) {
+                let mut mask: u8 = 0;
+                for dx in 0..2 {
+                    let h = cols[cx * 2 + dx] as usize;
+                    for dy in 0..4 {
+                        let py_from_bottom = px_h - 1 - (cy * 4 + dy);
+                        if py_from_bottom < h {
+                            mask |= BRAILLE_DOTS[dx][dy];
+                        }
+                    }
+                }
+                let cell = &mut buf[(area.x + cx as u16, area.y + cy as u16)];
+                if mask == 0 {
+                    if area.height >= 2 && cy == mid_row && cx % 2 == 0 {
+                        cell.set_char('·').set_fg(self.gridline).set_bg(self.bg);
+                    } else {
+                        cell.set_char(' ').set_bg(self.bg);
+                    }
+                } else {
+                    let ch = char::from_u32(0x2800 + mask as u32).unwrap_or('⣿');
+                    cell.set_char(ch).set_fg(self.fg).set_bg(self.bg);
+                }
+            }
+        }
+    }
+}
+
+/// Seamless solid-background segmented progress bar (up to 16 colored segments on a track).
 /// Uses pure terminal cell background fills (`' '` + `bg`) instead of Unicode block/sub-block
 /// glyphs (`█`, `▏`..`▉`) so mobile SSH clients (iOS/Android) and HiDPI fonts never render
 /// vertical hairline seams, broken gaps, or mismatched glyph heights between cells.
@@ -123,21 +182,31 @@ impl<'a> Widget for SegmentedBar<'a> {
         }
         let w = area.width as usize;
 
-        // Compute contiguous integer cell end positions on the stack (max 4 segments).
-        // Using cumulative cell rounding guarantees segments touch edge-to-edge with zero track gaps.
-        let mut ends = [(0usize, Color::Reset); 4];
+        // Compute contiguous integer cell end positions on the stack (max 16 segments).
+        // Anchor the total filled width exactly to `sum(fractions) * w` so the used/free boundary
+        // is always mathematically accurate even when small categories are present.
+        let total_frac: f64 = self
+            .segments
+            .iter()
+            .take(16)
+            .filter(|(f, _)| f.is_finite() && *f > 0.0)
+            .map(|(f, _)| *f)
+            .sum();
+        let target_filled = (total_frac.clamp(0.0, 1.0) * w as f64).round() as usize;
+
+        let mut ends = [(0usize, Color::Reset); 16];
         let mut seg_count = 0usize;
         let mut acc = 0.0f64;
         let mut prev_end = 0usize;
 
-        for &(frac, color) in self.segments.iter().take(4) {
+        for &(frac, color) in self.segments.iter().take(16) {
             if !frac.is_finite() || frac <= 0.0 {
                 continue;
             }
             acc = (acc + frac).clamp(0.0, 1.0);
-            let mut end_col = ((acc * w as f64).round() as usize).min(w);
-            // Preserve visibility for small but real non-zero segments (e.g. >= 1.5%)
-            if end_col == prev_end && frac >= 0.015 && prev_end < w {
+            let mut end_col = ((acc * w as f64).round() as usize).min(target_filled.max(1).min(w));
+            // Preserve 1-cell visibility for real non-zero segments (>= 0.5%) without overshooting total
+            if end_col == prev_end && frac >= 0.005 && prev_end < target_filled {
                 end_col = prev_end + 1;
             }
             if end_col > prev_end {
@@ -146,21 +215,26 @@ impl<'a> Widget for SegmentedBar<'a> {
                 prev_end = end_col;
             }
         }
+        // Snap the last rendered segment cleanly to target_filled so used/free never drifts
+        if seg_count > 0 && target_filled > ends[seg_count - 1].0 {
+            ends[seg_count - 1].0 = target_filled.min(w);
+        }
 
-        let y = area.y;
-        let mut seg_idx = 0usize;
-        for cx in 0..w {
-            while seg_idx < seg_count && cx >= ends[seg_idx].0 {
-                seg_idx += 1;
+        for cy in area.y..area.y + area.height {
+            let mut seg_idx = 0usize;
+            for cx in 0..w {
+                while seg_idx < seg_count && cx >= ends[seg_idx].0 {
+                    seg_idx += 1;
+                }
+                let bg = if seg_idx < seg_count {
+                    ends[seg_idx].1
+                } else {
+                    self.track
+                };
+                let cell = &mut buf[(area.x + cx as u16, cy)];
+                cell.reset();
+                cell.set_char(' ').set_bg(bg);
             }
-            let bg = if seg_idx < seg_count {
-                ends[seg_idx].1
-            } else {
-                self.track
-            };
-            let cell = &mut buf[(area.x + cx as u16, y)];
-            cell.reset();
-            cell.set_char(' ').set_bg(bg);
         }
     }
 }
@@ -294,5 +368,30 @@ mod tests {
         }
         assert!(counts.0 > 0 && counts.1 > 0 && counts.2 > 0 && counts.3 > 0);
         assert_eq!(counts.0 + counts.1 + counts.2 + counts.3, 40);
+    }
+
+    #[test]
+    fn segmented_bar_renders_more_than_four_segments_accurately() {
+        let track = Color::Rgb(30, 30, 36);
+        let area = Rect::new(0, 0, 100, 1);
+        let mut buf = Buffer::empty(area);
+        let segs = [
+            (0.20, Color::Rgb(255, 99, 106)),
+            (0.05, Color::Rgb(255, 198, 66)),
+            (0.03, Color::Rgb(92, 168, 255)),
+            (0.02, Color::Rgb(102, 204, 255)),
+            (0.02, Color::Rgb(72, 148, 255)),
+            (0.07, Color::Rgb(156, 166, 184)),
+            (0.20, Color::Rgb(108, 118, 138)),
+        ];
+        // Total = 0.59 -> 59 filled cells, 41 track cells
+        SegmentedBar {
+            segments: &segs,
+            track,
+        }
+        .render(area, &mut buf);
+
+        let filled = (0..100).filter(|&x| buf[(x, 0)].bg != track).count();
+        assert_eq!(filled, 59, "expected 59% filled, got {}%", filled);
     }
 }

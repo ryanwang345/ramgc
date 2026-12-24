@@ -3,7 +3,7 @@
 use super::FocusCard;
 use crate::state::{
     format_gb_decimal, format_gib, format_gib_short, format_rate, format_rate_short,
-    SystemSnapshot,
+    format_ssd_watts, format_watts, SystemSnapshot,
 };
 use crate::ui::actions::{display_width, truncate_to_width, HitMap, UiAction};
 use crate::ui::i18n::Lang;
@@ -73,7 +73,7 @@ pub(super) fn render_compact_hud(
     let cpu_pwr_str = snap
         .cpu
         .power_watts
-        .map(|w| format!(" {:.1}W", w))
+        .map(|w| format!(" {}", format_watts(w)))
         .unwrap_or_default();
     let temp_str = snap
         .cpu
@@ -133,7 +133,7 @@ pub(super) fn render_compact_hud(
     let gpu_pwr_str = snap
         .gpu
         .power_watts
-        .map(|w| format!(" {:.1}W", w))
+        .map(|w| format!(" {}", format_watts(w)))
         .unwrap_or_default();
     let gpu_temp_str = snap
         .gpu
@@ -255,6 +255,16 @@ pub(super) fn render_compact_hud(
             focus == FocusCard::Disk,
         );
     } else {
+        let ssd_pwr_str = snap
+            .disk
+            .ssd_power_watts
+            .map(|sw| format!("  {}", format_ssd_watts(sw)))
+            .unwrap_or_default();
+        let ssd_temp_str = snap
+            .disk
+            .ssd_temp_c
+            .map(|t| format!(" {:.0}°C", t))
+            .unwrap_or_default();
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
@@ -272,6 +282,16 @@ pub(super) fn render_compact_hud(
                         format_rate(snap.disk.write_bytes_per_sec)
                     ),
                     Style::default().fg(theme.text_primary),
+                ),
+                Span::styled(ssd_pwr_str, Style::default().fg(theme.amber)),
+                Span::styled(
+                    ssd_temp_str,
+                    Style::default().fg(
+                        snap.disk
+                            .ssd_temp_c
+                            .map(|t| theme.temp_color(t))
+                            .unwrap_or(theme.text_muted),
+                    ),
                 ),
             ])),
             rows[3],
@@ -325,7 +345,7 @@ pub(super) fn render_compact_hud(
         .or_else(|| snap.battery.as_ref().and_then(|b| b.power_watts));
     if let Some(bat) = &snap.battery {
         let w = total_w
-            .map(|v| format!(" · {:.1}W", v))
+            .map(|v| format!(" · {}", format_watts(v)))
             .unwrap_or_default();
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -340,9 +360,9 @@ pub(super) fn render_compact_hud(
         hits.push(rows[6], UiAction::OpenCpu);
     } else if let Some(w) = total_w {
         let label = if lang.is_zh() {
-            format!("整机 {:.1}W (交流电)", w)
+            format!("整机 {} (交流电)", format_watts(w))
         } else {
-            format!("Total {:.1}W (AC)", w)
+            format!("Total {} (AC)", format_watts(w))
         };
         f.render_widget(
             Paragraph::new(Line::from(vec![

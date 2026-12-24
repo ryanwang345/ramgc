@@ -1,7 +1,9 @@
 //! Interactive Smart Fan & Cooling Control modal (`[v]` or click FAN card).
 
 use super::{modal_frame, modal_rect};
-use crate::state::{FanControlMode, SystemSnapshot};
+use crate::state::{
+    format_fan_watts, format_ssd_watts, format_watts, FanControlMode, SystemSnapshot,
+};
 use crate::ui::actions::{
     button_bar_rows, display_width, render_button_bar, ActionButton, HitMap, UiAction,
 };
@@ -111,6 +113,24 @@ pub fn render_fan_modal(
         Span::styled("  ·  SSD ", Style::default().fg(theme.text_muted)),
         Span::styled(fmt_t(snap.disk.ssd_temp_c), Style::default().fg(theme.text_primary)),
     ];
+    if let Some(sw) = snap.disk.ssd_power_watts {
+        therm_spans.push(Span::styled(
+            format!(" ({})", format_ssd_watts(sw)),
+            Style::default().fg(theme.amber),
+        ));
+    }
+    if let Some((fw, est)) = snap.fan.total_power_watts() {
+        therm_spans.push(Span::styled(
+            if zh { "  ·  风扇 " } else { "  ·  Fan " },
+            Style::default().fg(theme.text_muted),
+        ));
+        therm_spans.push(Span::styled(
+            format_fan_watts(fw, est),
+            Style::default()
+                .fg(theme.amber)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if let Some(tw) = snap
         .system_power_watts
         .or_else(|| snap.battery.as_ref().and_then(|b| b.power_watts))
@@ -120,7 +140,7 @@ pub fn render_fan_modal(
             Style::default().fg(theme.text_muted),
         ));
         therm_spans.push(Span::styled(
-            format!("{:.1}W", tw),
+            format_watts(tw),
             Style::default()
                 .fg(theme.amber)
                 .add_modifier(Modifier::BOLD),
@@ -210,10 +230,19 @@ pub fn render_fan_modal(
                     }
                 })
                 .unwrap_or_default();
+            let pwr_tag = fan
+                .power_watts
+                .map(|w| format!(" · {}", format_fan_watts(w, fan.power_is_estimated)))
+                .unwrap_or_default();
+            let duty_tag = fan
+                .duty_pct
+                .filter(|_| !narrow)
+                .map(|d| format!(" · PWM {:.1}%", d))
+                .unwrap_or_default();
             let left_s = if zh {
-                format!("风扇 {}  {:.0} RPM{}", fan.index + 1, fan.rpm, tg)
+                format!("风扇 {}  {:.0} RPM{}{}{}", fan.index + 1, fan.rpm, tg, duty_tag, pwr_tag)
             } else {
-                format!("Fan {}  {:.0} RPM{}", fan.index + 1, fan.rpm, tg)
+                format!("Fan {}  {:.0} RPM{}{}{}", fan.index + 1, fan.rpm, tg, duty_tag, pwr_tag)
             };
             let right_s = if narrow {
                 format!("{:.0}%", pct)
@@ -286,9 +315,16 @@ pub fn render_fan_modal(
             Style::default().fg(theme.green),
         ))
     };
+    let has_est_fan_pwr = snap.fan.fans.iter().any(|f| f.power_watts.is_some() && f.power_is_estimated);
     let curve_line = Line::from(Span::styled(
         if zh {
-            "智能温控曲线: <48°C→25% · 48~80°C 线性加速 · ≥80°C→100% 满速 · ≥92°C 硬件强制满速保护"
+            if has_est_fan_pwr {
+                "智能曲线: <48°C→25% · 48~80°C 线性加速 · ≥92°C 强冷  │  风扇 ~W 按真实 PWM 占空比与转速立方律估算"
+            } else {
+                "智能温控曲线: <48°C→25% · 48~80°C 线性加速 · ≥80°C→100% 满速 · ≥92°C 硬件强制满速保护"
+            }
+        } else if has_est_fan_pwr {
+            "Smart: <48°C→25% · 48-80°C ramp · ≥92°C max  │  ~W = estimated from real PWM duty & RPM³ law"
         } else {
             "Smart Curve: <48°C→25% · 48-80°C linear ramp · ≥80°C→100% max · ≥92°C safety override"
         },

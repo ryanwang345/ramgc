@@ -2,9 +2,16 @@
 //! threshold alerts, macOS notifications, and background dev-cache scanning.
 
 use crate::collectors::disk::scan_dev_junk;
+use crate::collectors::files::{
+    calc_dir_sizes, scan_large_files, scan_storage_categories_streaming, scan_system_files,
+};
+use crate::collectors::wifi::scan_wifi_and_devices_streaming;
 use crate::collectors::SystemCollector;
-use crate::state::{format_gib, DevJunkEntry, ProcessGroup, SystemSnapshot};
-use crate::ui::actions::{ProcFilterPreset, SortMode};
+use crate::state::{
+    format_gib, DevJunkEntry, DirItemEntry, LanDevice, LargeFileEntry, ProcessGroup,
+    StorageCategoryData, StorageItemEntry, SystemFileEntry, SystemSnapshot, WifiStatus,
+};
+use crate::ui::actions::{FileSortMode, ProcFilterPreset, SortMode};
 use crate::ui::cards::ToastKind;
 use crate::ui::i18n::Lang;
 use crate::ui::modals::{FreeUpBanner, RamInspectTarget};
@@ -543,12 +550,276 @@ pub fn build_process_groups(
     });
 }
 
-pub(super) fn start_junk_scan(tx: &mpsc::Sender<Vec<DevJunkEntry>>, scanning: &mut bool) {
+pub(super) type WifiScanResult = (Option<WifiStatus>, Vec<LanDevice>, bool);
+
+pub(super) fn start_wifi_scan(
+    tx: &mpsc::Sender<WifiScanResult>,
+    scanning: &mut bool,
+    local_ip: String,
+    primary_iface: String,
+) {
+    *scanning = true;
+    let tx_clone = tx.clone();
+    std::thread::spawn(move || {
+        scan_wifi_and_devices_streaming(&local_ip, &primary_iface, |wifi, devs, done| {
+            let _ = tx_clone.send((wifi, devs, done));
+        });
+    });
+}
+
+pub(super) enum DiskScanMsg {
+    StorageCategory(StorageCategoryData),
+    StorageDone,
+    DevJunk(Vec<DevJunkEntry>),
+    LargeFiles(Vec<LargeFileEntry>),
+    SystemFiles(Vec<SystemFileEntry>),
+    DirSizes(String, Vec<(String, u64)>),
+}
+
+pub(super) fn start_storage_scan(tx: &mpsc::Sender<DiskScanMsg>, scanning: &mut bool, disk_used_bytes: u64) {
+    *scanning = true;
+    let tx_clone = tx.clone();
+    std::thread::spawn(move || {
+        scan_storage_categories_streaming(disk_used_bytes, |cat| {
+            let _ = tx_clone.send(DiskScanMsg::StorageCategory(cat));
+        });
+        let _ = tx_clone.send(DiskScanMsg::StorageDone);
+    });
+}
+
+pub(super) fn fill_storage_item_indices(
+    items: &[StorageItemEntry],
+    filter: &str,
+    sort_mode: FileSortMode,
+    sort_asc: bool,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    let q = filter.trim().to_ascii_lowercase();
+    for (idx, it) in items.iter().enumerate() {
+        if q.is_empty()
+            || it.name.to_ascii_lowercase().contains(&q)
+            || it.kind.to_ascii_lowercase().contains(&q)
+            || it.path.to_ascii_lowercase().contains(&q)
+        {
+            out.push(idx);
+        }
+    }
+    out.sort_by(|&a, &b| {
+        let ia = &items[a];
+        let ib = &items[b];
+        let ord = match sort_mode {
+            FileSortMode::Size => ia.size_bytes.cmp(&ib.size_bytes),
+            FileSortMode::Name => ia.name.to_ascii_lowercase().cmp(&ib.name.to_ascii_lowercase()),
+            FileSortMode::Modified => ia
+                .accessed_secs
+                .or(ia.modified_secs)
+                .unwrap_or(0)
+                .cmp(&ib.accessed_secs.or(ib.modified_secs).unwrap_or(0)),
+            FileSortMode::Kind => ia.kind.to_ascii_lowercase().cmp(&ib.kind.to_ascii_lowercase()),
+        };
+        let d = if sort_asc { ord } else { ord.reverse() };
+        d.then_with(|| ib.size_bytes.cmp(&ia.size_bytes))
+    });
+}
+
+pub(super) fn start_junk_scan(tx: &mpsc::Sender<DiskScanMsg>, scanning: &mut bool) {
     *scanning = true;
     let tx_clone = tx.clone();
     std::thread::spawn(move || {
         let found = scan_dev_junk();
-        let _ = tx_clone.send(found);
+        let _ = tx_clone.send(DiskScanMsg::DevJunk(found));
+    });
+}
+
+pub(super) fn start_large_scan(
+    tx: &mpsc::Sender<DiskScanMsg>,
+    scanning: &mut bool,
+    root: std::path::PathBuf,
+    min_bytes: u64,
+    include_hidden: bool,
+) {
+    *scanning = true;
+    let tx_clone = tx.clone();
+    std::thread::spawn(move || {
+        let found = scan_large_files(&root, min_bytes, include_hidden, 150);
+        let _ = tx_clone.send(DiskScanMsg::LargeFiles(found));
+    });
+}
+
+pub(super) fn start_system_scan(tx: &mpsc::Sender<DiskScanMsg>, scanning: &mut bool) {
+    *scanning = true;
+    let tx_clone = tx.clone();
+    std::thread::spawn(move || {
+        let found = scan_system_files();
+        let _ = tx_clone.send(DiskScanMsg::SystemFiles(found));
+    });
+}
+
+pub(super) fn start_dir_size_calc(
+    tx: &mpsc::Sender<DiskScanMsg>,
+    busy: &mut bool,
+    browse_dir: String,
+    dir_paths: Vec<String>,
+) {
+    if dir_paths.is_empty() {
+        return;
+    }
+    *busy = true;
+    let tx_clone = tx.clone();
+    std::thread::spawn(move || {
+        let sizes = calc_dir_sizes(dir_paths);
+        let _ = tx_clone.send(DiskScanMsg::DirSizes(browse_dir, sizes));
+    });
+}
+
+pub(super) fn fill_junk_indices(
+    items: &[DevJunkEntry],
+    filter: &str,
+    sort_mode: FileSortMode,
+    sort_asc: bool,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    let q = filter.trim().to_ascii_lowercase();
+    for (idx, it) in items.iter().enumerate() {
+        if q.is_empty()
+            || it.path.to_ascii_lowercase().contains(&q)
+            || it.kind.to_ascii_lowercase().contains(&q)
+        {
+            out.push(idx);
+        }
+    }
+    out.sort_by(|&a, &b| {
+        let ia = &items[a];
+        let ib = &items[b];
+        let ord = match sort_mode {
+            FileSortMode::Size | FileSortMode::Modified => ia.size_bytes.cmp(&ib.size_bytes),
+            FileSortMode::Name => ia
+                .path
+                .to_ascii_lowercase()
+                .cmp(&ib.path.to_ascii_lowercase()),
+            FileSortMode::Kind => ia
+                .kind
+                .to_ascii_lowercase()
+                .cmp(&ib.kind.to_ascii_lowercase()),
+        };
+        if sort_asc { ord } else { ord.reverse() }
+    });
+}
+
+pub(super) fn fill_large_indices(
+    items: &[LargeFileEntry],
+    filter: &str,
+    sort_mode: FileSortMode,
+    sort_asc: bool,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    let q = filter.trim().to_ascii_lowercase();
+    for (idx, it) in items.iter().enumerate() {
+        if q.is_empty()
+            || it.name.to_ascii_lowercase().contains(&q)
+            || it.path.to_ascii_lowercase().contains(&q)
+            || it.category.to_ascii_lowercase().contains(&q)
+        {
+            out.push(idx);
+        }
+    }
+    out.sort_by(|&a, &b| {
+        let ia = &items[a];
+        let ib = &items[b];
+        let ord = match sort_mode {
+            FileSortMode::Size => ia.size_bytes.cmp(&ib.size_bytes),
+            FileSortMode::Name => ia
+                .name
+                .to_ascii_lowercase()
+                .cmp(&ib.name.to_ascii_lowercase()),
+            FileSortMode::Modified => ia
+                .modified_secs
+                .unwrap_or(0)
+                .cmp(&ib.modified_secs.unwrap_or(0)),
+            FileSortMode::Kind => ia
+                .category
+                .to_ascii_lowercase()
+                .cmp(&ib.category.to_ascii_lowercase()),
+        };
+        let d = if sort_asc { ord } else { ord.reverse() };
+        d.then_with(|| ib.size_bytes.cmp(&ia.size_bytes))
+    });
+}
+
+pub(super) fn fill_sys_indices(
+    items: &[SystemFileEntry],
+    filter: &str,
+    sort_mode: FileSortMode,
+    sort_asc: bool,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    let q = filter.trim().to_ascii_lowercase();
+    for (idx, it) in items.iter().enumerate() {
+        if q.is_empty()
+            || it.path.to_ascii_lowercase().contains(&q)
+            || it.label.to_ascii_lowercase().contains(&q)
+            || it.label_zh.to_ascii_lowercase().contains(&q)
+            || it.scope.to_ascii_lowercase().contains(&q)
+        {
+            out.push(idx);
+        }
+    }
+    out.sort_by(|&a, &b| {
+        let ia = &items[a];
+        let ib = &items[b];
+        let ord = match sort_mode {
+            FileSortMode::Size | FileSortMode::Modified => ia.size_bytes.cmp(&ib.size_bytes),
+            FileSortMode::Name => ia
+                .label
+                .to_ascii_lowercase()
+                .cmp(&ib.label.to_ascii_lowercase()),
+            FileSortMode::Kind => ia.scope.cmp(&ib.scope),
+        };
+        let d = if sort_asc { ord } else { ord.reverse() };
+        d.then_with(|| ib.size_bytes.cmp(&ia.size_bytes))
+    });
+}
+
+pub(super) fn fill_browse_indices(
+    items: &[DirItemEntry],
+    filter: &str,
+    sort_mode: FileSortMode,
+    sort_asc: bool,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    let q = filter.trim().to_ascii_lowercase();
+    for (idx, it) in items.iter().enumerate() {
+        if q.is_empty() || it.name.to_ascii_lowercase().contains(&q) {
+            out.push(idx);
+        }
+    }
+    out.sort_by(|&a, &b| {
+        let ia = &items[a];
+        let ib = &items[b];
+        // Keep folders grouped ahead of files when sorting by Name/Kind
+        let ord = match sort_mode {
+            FileSortMode::Size => ia.size_bytes.cmp(&ib.size_bytes),
+            FileSortMode::Name => ib
+                .is_dir
+                .cmp(&ia.is_dir)
+                .then_with(|| ia.name.to_ascii_lowercase().cmp(&ib.name.to_ascii_lowercase())),
+            FileSortMode::Modified => ia
+                .modified_secs
+                .unwrap_or(0)
+                .cmp(&ib.modified_secs.unwrap_or(0)),
+            FileSortMode::Kind => ib
+                .is_dir
+                .cmp(&ia.is_dir)
+                .then_with(|| ia.is_symlink.cmp(&ib.is_symlink))
+                .then_with(|| ia.name.to_ascii_lowercase().cmp(&ib.name.to_ascii_lowercase())),
+        };
+        let d = if sort_asc { ord } else { ord.reverse() };
+        d.then_with(|| ia.name.to_ascii_lowercase().cmp(&ib.name.to_ascii_lowercase()))
     });
 }
 

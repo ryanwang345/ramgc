@@ -4,7 +4,7 @@ use super::*;
 use crate::state::{
     BatteryMetrics, CpuMetrics, DiskMetrics, FanInfo, FanMetrics, GpuMetrics, ListeningPort,
     MemoryPressure, NetInterfaceInfo, NetMetrics, OsInfo, ProcessEntry, RamMetrics,
-    ThermalState, VolumeInfo,
+    StorageItemEntry, ThermalState, VolumeInfo,
 };
 use ratatui::backend::TestBackend;
 
@@ -69,6 +69,7 @@ fn sample_snapshot() -> SystemSnapshot {
             read_bytes_per_sec: 1_500_000.0,
             write_bytes_per_sec: 640_000.0,
             ssd_temp_c: Some(41.0),
+            ssd_power_watts: Some(0.42),
             ssd_health_pct: Some(98),
             ssd_tbw_tb: Some(18.42),
             smart_status: Some("Verified".to_string()),
@@ -124,6 +125,9 @@ fn sample_snapshot() -> SystemSnapshot {
                 min_rpm: Some(1200.0),
                 max_rpm: Some(5500.0),
                 target_rpm: Some(2200.0),
+                duty_pct: Some(18.5),
+                power_watts: Some(0.38),
+                power_is_estimated: true,
                 manual_mode: false,
             }],
         },
@@ -381,7 +385,7 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                 assert!(rendered.contains("vitals"), "missing header at {}x{}", w, h);
                 if !compact && w >= 100 && h >= 28 {
                     assert!(
-                        rendered.contains("6.4W · 52.4°C"),
+                        rendered.contains("6.40W · 52.4°C"),
                         "Desktop CPU card missing power+temp at {}x{} ({:?}):\n{}",
                         w,
                         h,
@@ -389,9 +393,9 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                         rendered
                     );
                     let expected_gpu = if lang.is_zh() {
-                        "18 核 · 3.8W · 49°C"
+                        "18 核 · 3.80W · 49°C"
                     } else {
-                        "18 Core · 3.8W · 49°C"
+                        "18 Core · 3.80W · 49°C"
                     };
                     assert!(
                         rendered.contains(expected_gpu),
@@ -403,9 +407,9 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                         rendered
                     );
                     let expected_total = if lang.is_zh() {
-                        "整机功耗 14.6W"
+                        "整机功耗 14.60W"
                     } else {
-                        "Total Power 14.6W"
+                        "Total Power 14.60W"
                     };
                     assert!(
                         rendered.contains(expected_total),
@@ -431,12 +435,12 @@ fn render_mobile_and_desktop_sizes_without_panic() {
 
             // All 6 modals
             terminal
-                .draw(|f| render_cpu_modal(f, f.area(), &snap, 0, lang, &theme, &mut hits))
+                .draw(|f| render_cpu_modal(f, f.area(), &snap, &history, 0, lang, &theme, &mut hits))
                 .unwrap();
             assert!(buffer_to_text(terminal.backend().buffer()).contains("[Esc]"));
 
             terminal
-                .draw(|f| render_gpu_modal(f, f.area(), &snap, lang, &theme, &mut hits))
+                .draw(|f| render_gpu_modal(f, f.area(), &snap, &history, lang, &theme, &mut hits))
                 .unwrap();
             assert!(buffer_to_text(terminal.backend().buffer()).contains("[Esc]"));
 
@@ -516,16 +520,57 @@ fn render_mobile_and_desktop_sizes_without_panic() {
             let conf_text = buffer_to_text(terminal.backend().buffer());
             assert!(conf_text.contains("Google Chrome"), "Confirm missing target at {}x{}", w, h);
 
+            let empty_cats: Vec<StorageCategoryData> = Vec::new();
+            let empty_large: Vec<LargeFileEntry> = Vec::new();
+            let empty_sys: Vec<SystemFileEntry> = Vec::new();
+            let empty_browse: Vec<DirItemEntry> = Vec::new();
+            let junk_idx: Vec<usize> = (0..junk.len()).collect();
+            let empty_idx: Vec<usize> = Vec::new();
+            let empty_chk: HashSet<String> = HashSet::new();
+            let disk_ctx = DiskModalContext {
+                tab: DiskModalTab::DevCache,
+                categories: &empty_cats,
+                active_category: None,
+                category_indices: &empty_idx,
+                storage_scanning: false,
+                category_selected: 0,
+                junk: &junk,
+                junk_indices: &junk_idx,
+                junk_scanning: false,
+                large_files: &empty_large,
+                large_indices: &empty_idx,
+                large_scanning: false,
+                large_min_bytes: 100 * 1024 * 1024,
+                large_root: "/Users/dev",
+                sys_files: &empty_sys,
+                sys_indices: &empty_idx,
+                sys_scanning: false,
+                browse_dir: "/Users/dev",
+                browse_items: &empty_browse,
+                browse_indices: &empty_idx,
+                browse_error: None,
+                sizing_busy: false,
+                show_hidden: false,
+                sort_mode: FileSortMode::Size,
+                sort_asc: false,
+                checked_paths: &empty_chk,
+                filter: "",
+                filtering: false,
+                rename_target: None,
+                rename_input: "",
+                banner: None,
+                inspect: None,
+                confirm: None,
+                lang,
+            };
             terminal
                 .draw(|f| {
                     render_disk_modal(
                         f,
                         f.area(),
                         &snap,
-                        &junk,
-                        false,
                         &mut disk_ts,
-                        lang,
+                        &disk_ctx,
                         &theme,
                         &mut hits,
                     )
@@ -533,6 +578,15 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                 .unwrap();
             assert!(buffer_to_text(terminal.backend().buffer()).contains("[Esc]"));
 
+            let mut dev_ts = TableState::default().with_selected(Some(0));
+            let net_ctx = NetModalContext {
+                tab: NetModalTab::Ports,
+                wifi: None,
+                devices: &[],
+                scanning: false,
+                lang,
+                toast: None,
+            };
             terminal
                 .draw(|f| {
                     render_net_modal(
@@ -540,9 +594,9 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                         f.area(),
                         &snap,
                         &mut net_ts,
-                        lang,
+                        &mut dev_ts,
+                        &net_ctx,
                         &theme,
-                        None,
                         &mut hits,
                     )
                 })
@@ -567,8 +621,8 @@ fn render_mobile_and_desktop_sizes_without_panic() {
     let mut desktop_mac = snap.clone();
     desktop_mac.battery = None;
     for (lang, exp_top, exp_card, exp_modal) in [
-        (Lang::En, "⚡ Total 14.6W", "Total Power 14.6W (AC)", "System & Silicon Power"),
-        (Lang::Zh, "⚡ 总功耗 14.6W", "整机功耗 14.6W (交流电)", "整机与芯片功耗"),
+        (Lang::En, "⚡ Total 14.60W", "Total Power 14.60W (AC)", "System & Silicon Power"),
+        (Lang::Zh, "⚡ 总功耗 14.60W", "整机功耗 14.60W (交流电)", "整机与芯片功耗"),
     ] {
         let backend = TestBackend::new(120, 38);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -596,12 +650,23 @@ fn render_mobile_and_desktop_sizes_without_panic() {
         let txt = buffer_to_text(terminal.backend().buffer());
         assert!(txt.contains(exp_top), "Top bar missing '{}':\n{}", exp_top, txt);
         assert!(txt.contains(exp_card), "FAN card missing '{}':\n{}", exp_card, txt);
+        assert!(
+            txt.contains("0.42W · 41°C · 57%"),
+            "Disk card missing SSD power badge:\n{}",
+            txt
+        );
+        assert!(
+            txt.contains("~0.38W"),
+            "FAN card missing separate fan power:\n{}",
+            txt
+        );
 
         terminal
-            .draw(|f| render_cpu_modal(f, f.area(), &desktop_mac, 0, lang, &theme, &mut hits))
+            .draw(|f| render_cpu_modal(f, f.area(), &desktop_mac, &history, 0, lang, &theme, &mut hits))
             .unwrap();
         let mtxt = buffer_to_text(terminal.backend().buffer());
         assert!(mtxt.contains(exp_modal), "CPU modal missing '{}':\n{}", exp_modal, mtxt);
+        assert!(mtxt.contains("SSD") && mtxt.contains("0.42W"), "CPU modal missing SSD power breakdown:\n{}", mtxt);
     }
 }
 
@@ -807,8 +872,9 @@ fn test_mobile_and_desktop_information_parity() {
         "nova.local",
         "2d 5h",
         "Apple M3 Pro",
-        "6.4W",
-        "3.8W",
+        "6.40W",
+        "3.80W",
+        "0.42W",
         "18 核",
         "45m",
         "96%(112c)",
@@ -871,36 +937,265 @@ fn test_mobile_and_desktop_information_parity() {
         assert!(insp_txt.contains(needle), "Mobile Inspector missing '{}':\n{}", needle, insp_txt);
     }
 
-    // 4. Mobile CPU modal parity — 2-column grid shows ALL 12 cores (E00..P11) simultaneously!
+    // 4. Mobile CPU modal parity — grid shows ALL 12 cores (E00..P11) with history sparklines!
     terminal
-        .draw(|f| render_cpu_modal(f, f.area(), &snap, 0, Lang::Zh, &theme, &mut hits))
+        .draw(|f| render_cpu_modal(f, f.area(), &snap, &history, 0, Lang::Zh, &theme, &mut hits))
         .unwrap();
     let cpu_txt = buffer_to_text(terminal.backend().buffer());
-    for needle in ["6.4W", "散热正常", "负载", "E00", "P11", "电池与功耗", "健康", "循环", "预计剩余"] {
+    for needle in ["6.40W", "散热正常", "负载", "E00", "P11", "电池与功耗", "健康", "循环", "预计剩余"] {
         assert!(cpu_txt.contains(needle), "Mobile CPU modal missing '{}':\n{}", needle, cpu_txt);
     }
 
     // 5. Mobile GPU modal parity — full load avg, GP count, mGPU mask, pipelines & guide
     terminal
-        .draw(|f| render_gpu_modal(f, f.area(), &snap, Lang::Zh, &theme, &mut hits))
+        .draw(|f| render_gpu_modal(f, f.area(), &snap, &history, Lang::Zh, &theme, &mut hits))
         .unwrap();
     let gpu_txt = buffer_to_text(terminal.backend().buffer());
-    for needle in ["2GP", "3.8W", "2.14 1.88 1.62", "0x3FF", "几何", "显存"] {
+    for needle in ["2GP", "3.80W", "2.14 1.88 1.62", "0x3FF", "几何", "显存"] {
         assert!(gpu_txt.contains(needle), "Mobile GPU modal missing '{}':\n{}", needle, gpu_txt);
     }
 
     // 6. Mobile Disk modal parity — volumes + 2-line dev cache rows (size, type, path) + guide
+    let junk_idx: Vec<usize> = (0..junk.len()).collect();
+    let empty_idx: Vec<usize> = Vec::new();
+    let empty_chk: HashSet<String> = HashSet::new();
+    let large_sample = vec![LargeFileEntry {
+        path: "/Users/dev/Movies/demo.mp4".to_string(),
+        name: "demo.mp4".to_string(),
+        category: "Video".to_string(),
+        size_bytes: 2_500_000_000,
+        modified_secs: Some(1_760_000_000),
+        safety: crate::state::FileSafety::Caution,
+    }];
+    let large_idx = vec![0usize];
+    let sys_sample = vec![SystemFileEntry {
+        path: "/Users/dev/Library/Caches".to_string(),
+        label: "User App Caches".to_string(),
+        label_zh: "用户应用缓存".to_string(),
+        scope: "USER".to_string(),
+        size_bytes: 3_200_000_000,
+        size_known: true,
+        safety: crate::state::FileSafety::Safe,
+        exists: true,
+        is_dir: true,
+    }];
+    let sys_idx = vec![0usize];
+    let browse_sample = vec![DirItemEntry {
+        path: "/Users/dev/Downloads/archive.zip".to_string(),
+        name: "archive.zip".to_string(),
+        is_dir: false,
+        is_symlink: false,
+        is_hidden: false,
+        size_bytes: 420_000_000,
+        size_known: true,
+        modified_secs: Some(1_760_000_000),
+        mode: 0o100644,
+        safety: crate::state::FileSafety::Caution,
+    }];
+    let browse_idx = vec![0usize];
+
+    let sample_cats = vec![
+        StorageCategoryData {
+            kind: StorageCategoryKind::Applications,
+            size_bytes: 116_120_000_000,
+            ready: true,
+            items: vec![
+                StorageItemEntry {
+                    path: "/Users/dev/Library/Application Support/Steam/steamapps/common/Cyberpunk 2077".to_string(),
+                    name: "Cyberpunk 2077".to_string(),
+                    kind: "Other".to_string(),
+                    size_bytes: 86_710_000_000,
+                    accessed_secs: Some(1_760_000_000),
+                    modified_secs: Some(1_760_000_000),
+                    is_dir: true,
+                    safety: crate::state::FileSafety::Caution,
+                },
+                StorageItemEntry {
+                    path: "/Applications/Final Cut Pro.app".to_string(),
+                    name: "Final Cut Pro".to_string(),
+                    kind: "Universal".to_string(),
+                    size_bytes: 7_390_000_000,
+                    accessed_secs: Some(1_759_900_000),
+                    modified_secs: Some(1_759_900_000),
+                    is_dir: true,
+                    safety: crate::state::FileSafety::Caution,
+                },
+            ],
+            root_dir: Some("/Applications".to_string()),
+        },
+        StorageCategoryData {
+            kind: StorageCategoryKind::SystemData,
+            size_bytes: 45_910_000_000,
+            ready: true,
+            items: Vec::new(),
+            root_dir: Some("/Library".to_string()),
+        },
+    ];
+    let cat_idx = vec![0usize, 1usize];
+    let disk_ctx_cache = DiskModalContext {
+        tab: DiskModalTab::DevCache,
+        categories: &sample_cats,
+        active_category: None,
+        category_indices: &cat_idx,
+        storage_scanning: false,
+        category_selected: 0,
+        junk: &junk,
+        junk_indices: &junk_idx,
+        junk_scanning: false,
+        large_files: &large_sample,
+        large_indices: &empty_idx,
+        large_scanning: false,
+        large_min_bytes: 100 * 1024 * 1024,
+        large_root: "/Users/dev",
+        sys_files: &sys_sample,
+        sys_indices: &empty_idx,
+        sys_scanning: false,
+        browse_dir: "/Users/dev/Downloads",
+        browse_items: &browse_sample,
+        browse_indices: &empty_idx,
+        browse_error: None,
+        sizing_busy: false,
+        show_hidden: false,
+        sort_mode: FileSortMode::Size,
+        sort_asc: false,
+        checked_paths: &empty_chk,
+        filter: "",
+        filtering: false,
+        rename_target: None,
+        rename_input: "",
+        banner: None,
+        inspect: None,
+        confirm: None,
+        lang: Lang::Zh,
+    };
     terminal
-        .draw(|f| render_disk_modal(f, f.area(), &snap, &junk, false, &mut disk_ts, Lang::Zh, &theme, &mut hits))
+        .draw(|f| render_disk_modal(f, f.area(), &snap, &mut disk_ts, &disk_ctx_cache, &theme, &mut hits))
         .unwrap();
     let disk_txt = buffer_to_text(terminal.backend().buffer());
-    for needle in ["Macintosh HD", "Samsung T9", "apfs", "exfat", "[node_modules]", "node_modules", "参数说明"] {
+    for needle in ["0.42W", "Macintosh HD", "Samsung T9", "apfs", "exfat", "[node_modules]", "node_modules", "参数说明"] {
         assert!(disk_txt.contains(needle), "Mobile Disk modal missing '{}':\n{}", needle, disk_txt);
     }
 
-    // 7. Mobile Net modal parity — 2-line interface rows + 2-line port rows (Port, Bind, PID, Process, RAM, Tag)
+    // 6b. Apple-style Storage Overview & Applications Drill-Down (Screenshot 1 & 2 parity)
+    let disk_ctx_storage = DiskModalContext {
+        tab: DiskModalTab::Storage,
+        active_category: None,
+        ..disk_ctx_cache
+    };
     terminal
-        .draw(|f| render_net_modal(f, f.area(), &snap, &mut net_ts, Lang::Zh, &theme, None, &mut hits))
+        .draw(|f| render_disk_modal(f, f.area(), &snap, &mut disk_ts, &disk_ctx_storage, &theme, &mut hits))
+        .unwrap();
+    let stor_txt = buffer_to_text(terminal.backend().buffer());
+    for needle in ["应用程序", "116.12 GB", "系统数据", "45.91 GB", "废纸篓"] {
+        assert!(stor_txt.contains(needle), "Storage Overview missing '{}':\n{}", needle, stor_txt);
+    }
+
+    let disk_ctx_apps = DiskModalContext {
+        tab: DiskModalTab::Storage,
+        active_category: Some(StorageCategoryKind::Applications),
+        ..disk_ctx_cache
+    };
+    terminal
+        .draw(|f| render_disk_modal(f, f.area(), &snap, &mut disk_ts, &disk_ctx_apps, &theme, &mut hits))
+        .unwrap();
+    let apps_txt = buffer_to_text(terminal.backend().buffer());
+    for needle in ["Cyberpunk 2077", "86.71 GB", "Final Cut Pro", "Universal"] {
+        assert!(apps_txt.contains(needle), "Applications drill-down missing '{}':\n{}", needle, apps_txt);
+    }
+
+    // 6c. Mobile Disk tabs: Large Files, System Files, File Browser
+    let disk_ctx_large = DiskModalContext {
+        tab: DiskModalTab::LargeFiles,
+        large_indices: &large_idx,
+        ..disk_ctx_cache
+    };
+    terminal
+        .draw(|f| render_disk_modal(f, f.area(), &snap, &mut disk_ts, &disk_ctx_large, &theme, &mut hits))
+        .unwrap();
+    let large_txt = buffer_to_text(terminal.backend().buffer());
+    assert!(large_txt.contains("demo.mp4"), "Large Files tab missing item:\n{}", large_txt);
+
+    let disk_ctx_sys = DiskModalContext {
+        tab: DiskModalTab::SystemFiles,
+        sys_indices: &sys_idx,
+        ..disk_ctx_cache
+    };
+    terminal
+        .draw(|f| render_disk_modal(f, f.area(), &snap, &mut disk_ts, &disk_ctx_sys, &theme, &mut hits))
+        .unwrap();
+    let sys_f_txt = buffer_to_text(terminal.backend().buffer());
+    assert!(sys_f_txt.contains("用户应用缓存"), "System Files tab missing label:\n{}", sys_f_txt);
+
+    let disk_ctx_browse = DiskModalContext {
+        tab: DiskModalTab::Browser,
+        browse_indices: &browse_idx,
+        ..disk_ctx_cache
+    };
+    terminal
+        .draw(|f| render_disk_modal(f, f.area(), &snap, &mut disk_ts, &disk_ctx_browse, &theme, &mut hits))
+        .unwrap();
+    let browse_txt = buffer_to_text(terminal.backend().buffer());
+    assert!(browse_txt.contains("archive.zip"), "Browser tab missing item:\n{}", browse_txt);
+
+    // 7. Mobile Net modal parity — Wi-Fi Status & Connected Devices + 2-line interface/port rows
+    let mut dev_ts = TableState::default().with_selected(Some(0));
+    let sample_wifi = WifiStatus {
+        interface: "en1".to_string(),
+        connected: true,
+        ssid: Some("HomeWiFi".to_string()),
+        phy_mode: Some("802.11ax".to_string()),
+        channel: Some("44 (5GHz, 80MHz)".to_string()),
+        security: Some("WPA2 Personal".to_string()),
+        signal_dbm: Some(-48),
+        noise_dbm: Some(-90),
+        tx_rate_mbps: Some(1080),
+        mcs_index: Some(10),
+        gateway_ip: Some("10.0.0.1".to_string()),
+        subnet_mask: Some("255.255.255.0".to_string()),
+        dns_servers: vec!["1.1.1.1".to_string()],
+    };
+    let sample_devs = vec![
+        LanDevice {
+            ip: "10.0.0.1".to_string(),
+            mac: "80:da:c2:a1:7f:5b".to_string(),
+            interface: "en1".to_string(),
+            is_self: false,
+            is_gateway: true,
+            is_private_mac: false,
+            is_permanent: false,
+        },
+        LanDevice {
+            ip: "10.0.0.226".to_string(),
+            mac: "ba:51:e6:36:13:f8".to_string(),
+            interface: "en1".to_string(),
+            is_self: false,
+            is_gateway: false,
+            is_private_mac: true,
+            is_permanent: false,
+        },
+    ];
+    let net_ctx_wifi = NetModalContext {
+        tab: NetModalTab::WifiDevices,
+        wifi: Some(&sample_wifi),
+        devices: &sample_devs,
+        scanning: false,
+        lang: Lang::Zh,
+        toast: None,
+    };
+    terminal
+        .draw(|f| render_net_modal(f, f.area(), &snap, &mut net_ts, &mut dev_ts, &net_ctx_wifi, &theme, &mut hits))
+        .unwrap();
+    let wifi_txt = buffer_to_text(terminal.backend().buffer());
+    for needle in ["HomeWiFi", "1080 Mbps", "-48 dBm", "10.0.0.1", "[网关]", "[随机MAC]"] {
+        assert!(wifi_txt.contains(needle), "Mobile Wi-Fi tab missing '{}':\n{}", needle, wifi_txt);
+    }
+
+    let net_ctx_ports = NetModalContext {
+        tab: NetModalTab::Ports,
+        ..net_ctx_wifi
+    };
+    terminal
+        .draw(|f| render_net_modal(f, f.area(), &snap, &mut net_ts, &mut dev_ts, &net_ctx_ports, &theme, &mut hits))
         .unwrap();
     let net_txt = buffer_to_text(terminal.backend().buffer());
     for needle in ["UP", "127.0.0.1", "0.0.0.0", "LAN", "PID 4821", "[开发]", "参数说明", "绑定地址"] {

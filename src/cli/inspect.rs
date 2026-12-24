@@ -3,8 +3,9 @@
 
 use crate::collectors::SystemCollector;
 use crate::state::{
-    self, format_gb_decimal, format_gib, format_gib_short, format_minutes, format_ports_compact,
-    format_rate, format_rate_short, format_uptime, SystemSnapshot,
+    self, calc_other_watts_precise, format_gb_decimal, format_gib, format_gib_short,
+    format_minutes, format_ports_compact, format_rate, format_rate_short, format_ssd_watts,
+    format_uptime, format_watts, SystemSnapshot,
 };
 use std::time::Duration;
 
@@ -153,7 +154,7 @@ pub(super) fn cmd_guide() {
     println!("\n[Disk & SMART]");
     println!("  U / T              : Used / Total capacity on APFS Data volume (/System/Volumes/Data)");
     println!("  R / W              : Live block storage read/write throughput (IOBlockStorageDriver)");
-    println!("  SSD Temp           : NAND flash thermal sensor reading (IOHID / NVMe SMART)");
+    println!("  SSD Temp & Power   : NAND flash thermal sensor & real-time SSD power draw (AppleSMC PH*R / hwmon)");
     println!("  Health / TBW       : Remaining NVMe endurance % & cumulative Terabytes Written");
 
     println!("\n[Fan, Battery & Network]");
@@ -239,7 +240,7 @@ pub(super) fn cmd_gpu(as_json: bool) {
     }
     let gpu_pwr = g
         .power_watts
-        .map(|w| format!(" | Power {:.1}W", w))
+        .map(|w| format!(" | Power {}", format_watts(w)))
         .unwrap_or_default();
     println!(
         "Pipelines : Device {:.0}% | Renderer {:.0}% | Tiler {:.0}%{} | Temp {}",
@@ -314,7 +315,7 @@ pub(super) fn print_status_bar(snap: &SystemSnapshot) {
     let cpu_w = snap
         .cpu
         .power_watts
-        .map(|w| format!(" {:.1}W", w))
+        .map(|w| format!(" {}", format_watts(w)))
         .unwrap_or_default();
     let temp = snap
         .cpu
@@ -324,18 +325,18 @@ pub(super) fn print_status_bar(snap: &SystemSnapshot) {
     let gpu_w = snap
         .gpu
         .power_watts
-        .map(|w| format!(" {:.1}W", w))
+        .map(|w| format!(" {}", format_watts(w)))
         .unwrap_or_default();
     let total_w = snap
         .system_power_watts
         .or_else(|| snap.battery.as_ref().and_then(|b| b.power_watts));
     let bat = if let Some(b) = snap.battery.as_ref() {
         let w = total_w
-            .map(|v| format!(" {:.1}W", v))
+            .map(|v| format!(" {}", format_watts(v)))
             .unwrap_or_default();
         format!(" | BAT {:.0}%{}", b.charge_pct, w)
     } else if let Some(w) = total_w {
-        format!(" | PWR {:.1}W", w)
+        format!(" | PWR {}", format_watts(w))
     } else {
         String::new()
     };
@@ -386,7 +387,7 @@ pub(super) fn print_once(snap: &SystemSnapshot) {
     let cpu_pwr = snap
         .cpu
         .power_watts
-        .map(|w| format!(" | Power: {:.1}W", w))
+        .map(|w| format!(" | Power: {}", format_watts(w)))
         .unwrap_or_default();
     println!(
         "CPU  : {} ({}){} | Temp: {} [{}] | User {:.0}% | Sys {:.0}% | Idle {:.0}%",
@@ -402,7 +403,7 @@ pub(super) fn print_once(snap: &SystemSnapshot) {
     let gpu_pwr = snap
         .gpu
         .power_watts
-        .map(|w| format!(" | Power {:.1}W", w))
+        .map(|w| format!(" | Power {}", format_watts(w)))
         .unwrap_or_default();
     let gpu_temp = snap
         .gpu
@@ -431,8 +432,13 @@ pub(super) fn print_once(snap: &SystemSnapshot) {
     );
 
     let mut ssd_extra = String::new();
-    if let Some(t) = snap.disk.ssd_temp_c {
-        ssd_extra.push_str(&format!(" | SSD {:.1}°C", t));
+    match (snap.disk.ssd_power_watts, snap.disk.ssd_temp_c) {
+        (Some(sw), Some(t)) => {
+            ssd_extra.push_str(&format!(" | SSD {} · {:.1}°C", format_ssd_watts(sw), t))
+        }
+        (Some(sw), None) => ssd_extra.push_str(&format!(" | SSD {}", format_ssd_watts(sw))),
+        (None, Some(t)) => ssd_extra.push_str(&format!(" | SSD {:.1}°C", t)),
+        (None, None) => {}
     }
     if let Some(h) = snap.disk.ssd_health_pct {
         ssd_extra.push_str(&format!(" | Health {}%", h));
@@ -503,7 +509,7 @@ pub(super) fn print_once(snap: &SystemSnapshot) {
             "Battery"
         };
         let w = total_w
-            .map(|v| format!(" | Total {:.1}W", v))
+            .map(|v| format!(" | Total {}", format_watts(v)))
             .unwrap_or_default();
         let health = bat
             .health_pct
@@ -524,16 +530,28 @@ pub(super) fn print_once(snap: &SystemSnapshot) {
     } else if let Some(tw) = total_w {
         let breakdown = match (snap.cpu.power_watts, snap.gpu.power_watts) {
             (Some(cw), Some(gw)) => {
-                format!(
-                    " (CPU {:.1}W + GPU {:.1}W + Other {:.1}W)",
-                    cw,
-                    gw,
-                    (tw - cw - gw).max(0.0)
-                )
+                let sw = snap.disk.ssd_power_watts.unwrap_or(0.0);
+                let other = calc_other_watts_precise(tw, cw, gw, sw);
+                if let Some(ssd_w) = snap.disk.ssd_power_watts {
+                    format!(
+                        " (CPU {} + GPU {} + SSD {} + Other {})",
+                        format_watts(cw),
+                        format_watts(gw),
+                        format_ssd_watts(ssd_w),
+                        format_watts(other)
+                    )
+                } else {
+                    format!(
+                        " (CPU {} + GPU {} + Other {})",
+                        format_watts(cw),
+                        format_watts(gw),
+                        format_watts(other)
+                    )
+                }
             }
             _ => String::new(),
         };
-        println!("PWR  : Total {:.1}W (AC Power){}", tw, breakdown);
+        println!("PWR  : Total {} (AC Power){}", format_watts(tw), breakdown);
     }
 
     if snap.fan.fans.is_empty() {

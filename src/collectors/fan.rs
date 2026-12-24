@@ -28,6 +28,13 @@ pub fn sample_fans(smc: Option<&SmcConnection>) -> FanMetrics {
                 let target_rpm = smc
                     .read_key_f32(&tg_key)
                     .filter(|&v| v >= 0.0 && v < 20_000.0);
+                let dc_key = format!("F{}Dc", idx);
+                let duty_pct = smc
+                    .read_key_f32(&dc_key)
+                    .filter(|&v| v.is_finite() && (0.0..=1.0).contains(&v))
+                    .map(|v| v * 100.0);
+                let (power_watts, power_is_estimated) =
+                    read_or_estimate_fan_power(smc, idx, rpm, max_rpm, duty_pct);
                 let manual_mode = smc
                     .read_key_f32(&md_lo)
                     .or_else(|| smc.read_key_f32(&md_hi))
@@ -44,12 +51,67 @@ pub fn sample_fans(smc: Option<&SmcConnection>) -> FanMetrics {
                     min_rpm,
                     max_rpm,
                     target_rpm,
+                    duty_pct,
+                    power_watts,
+                    power_is_estimated,
                     manual_mode,
                 });
             }
         }
     }
     FanMetrics { fans }
+}
+
+/// Read dedicated fan power sensor from AppleSMC when available (Intel / select Macs),
+/// otherwise estimate honestly using real `F*Dc` PWM duty cycle + blower RPM cube law.
+fn read_or_estimate_fan_power(
+    smc: &SmcConnection,
+    idx: usize,
+    rpm: f32,
+    max_rpm: Option<f32>,
+    duty_pct: Option<f32>,
+) -> (Option<f32>, bool) {
+    // 1. Direct hardware wattage rail keys
+    let key_candidates = [
+        format!("PF{}R", idx),
+        format!("PF{}r", idx),
+        format!("P{}FN", idx),
+        "PFan".to_string(),
+        "PFAR".to_string(),
+    ];
+    for k in &key_candidates {
+        if let Some(w) = smc.read_key_f32(k) {
+            if (0.01..=30.0).contains(&w) {
+                return (Some(w), false);
+            }
+        }
+    }
+    // 2. Hardware voltage * current rail (VF*R * IF*R)
+    let v_key = format!("VF{}R", idx);
+    let i_key = format!("IF{}R", idx);
+    if let (Some(v), Some(i)) = (smc.read_key_f32(&v_key), smc.read_key_f32(&i_key)) {
+        let w = v * i;
+        if (0.01..=30.0).contains(&w) {
+            return (Some(w), false);
+        }
+    }
+    // 3. Honest physics estimate (flagged `power_is_estimated = true` so UI displays `~`)
+    if rpm <= 10.0 {
+        return (Some(0.0), true);
+    }
+    let max_r = max_rpm.unwrap_or(5000.0).max(1000.0);
+    let ratio = (rpm / max_r).clamp(0.0, 1.0);
+    let rpm_cube = ratio * ratio * ratio;
+    // Typical Apple blower fan: ~0.04W controller idle + ~2.8W full-speed mechanical/motor load.
+    let load_factor = match duty_pct {
+        Some(dc) => {
+            let d = (dc / 100.0).clamp(0.0, 1.0);
+            0.5 * d + 0.5 * rpm_cube
+        }
+        None => rpm_cube,
+    };
+    let est_w = (0.04 + 2.8 * load_factor).clamp(0.04, 5.0);
+    (Some(est_w), true)
 }
 
 /// Apply the requested fan control mode to all detected macOS fans via AppleSMC.

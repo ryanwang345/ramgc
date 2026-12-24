@@ -22,19 +22,29 @@ mod tests;
 
 pub use process_ops::{build_process_groups, evaluate_alert, send_macos_notification};
 
+use crate::collectors::files::{
+    delete_permanently, empty_trash, inspect_file, is_protected_delete_target, list_directory,
+    move_to_trash, quick_roots, rename_entry, reveal_in_file_manager,
+};
 use crate::collectors::ram::inspect_process;
 use crate::collectors::SystemCollector;
 use crate::config::AppConfig;
 use crate::state::{
-    DevJunkEntry, FanControlMode, ProcessGroup, SystemSnapshot, TelemetryHistory,
+    format_bytes_human, format_bytes_short, format_storage_size, DevJunkEntry, DirItemEntry,
+    FanControlMode, FileInspectInfo, LanDevice, LargeFileEntry, ProcessGroup, StorageCategoryData,
+    StorageCategoryKind, SystemFileEntry, SystemSnapshot, TelemetryHistory, WifiStatus,
 };
-use crate::ui::actions::{HitMap, ProcFilterPreset, SortMode, UiAction};
+use crate::ui::actions::{
+    DiskDeleteKind, DiskModalTab, FileSortMode, HitMap, NetModalTab, ProcFilterPreset, SortMode,
+    UiAction,
+};
 use crate::ui::cards::{render_dashboard, FocusCard, ToastKind};
 use crate::ui::i18n::Lang;
 use crate::ui::modals::{
     render_cpu_modal, render_disk_modal, render_fan_modal, render_gpu_modal, render_help_modal,
-    render_net_modal, render_ram_modal, render_system_modal, ConfirmSignalRequest, FreeUpBanner,
-    RamInspectTarget, RamModalContext,
+    render_net_modal, render_ram_modal, render_system_modal, ConfirmSignalRequest,
+    DiskConfirmDeleteRequest, DiskModalContext, FreeUpBanner, NetModalContext, RamInspectTarget,
+    RamModalContext,
 };
 use crate::ui::theme::ThemeKind;
 use crossterm::event::{
@@ -46,8 +56,11 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use process_ops::{
-    apply_batch_signal, fill_visible_proc_indices, resolve_ram_signal_targets, start_junk_scan,
-    toggle_check_at, toggle_check_group_at,
+    apply_batch_signal, fill_browse_indices, fill_junk_indices, fill_large_indices,
+    fill_storage_item_indices, fill_sys_indices, fill_visible_proc_indices,
+    resolve_ram_signal_targets, start_dir_size_calc, start_junk_scan, start_large_scan,
+    start_storage_scan, start_system_scan, start_wifi_scan, toggle_check_at,
+    toggle_check_group_at, DiskScanMsg, WifiScanResult,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::TableState;
@@ -166,28 +179,227 @@ impl RamModalState {
     }
 }
 
-/// State owned by the Disk & Dev-Cache Cleaner modal (`[d]`).
+/// State owned by the Disk & Apple-style Full Storage / File Manager modal (`[d]`).
 struct DiskModalState {
+    tab: DiskModalTab,
+    categories: Vec<StorageCategoryData>,
+    active_category: Option<StorageCategoryKind>,
+    category_indices: Vec<usize>,
+    category_selected: usize,
+    storage_scanned: bool,
+    storage_scanning: bool,
+
     dev_junk: Vec<DevJunkEntry>,
-    table_state: TableState,
-    selected: usize,
+    junk_indices: Vec<usize>,
     scanned: bool,
     scanning: bool,
-    tx: mpsc::Sender<Vec<DevJunkEntry>>,
-    rx: mpsc::Receiver<Vec<DevJunkEntry>>,
+
+    large_files: Vec<LargeFileEntry>,
+    large_indices: Vec<usize>,
+    large_scanned: bool,
+    large_scanning: bool,
+    large_min_bytes: u64,
+    large_root: String,
+
+    sys_files: Vec<SystemFileEntry>,
+    sys_indices: Vec<usize>,
+    sys_scanned: bool,
+    sys_scanning: bool,
+
+    browse_dir: String,
+    browse_items: Vec<DirItemEntry>,
+    browse_indices: Vec<usize>,
+    browse_loaded: bool,
+    browse_error: Option<String>,
+    sizing_busy: bool,
+    show_hidden: bool,
+
+    sort_mode: FileSortMode,
+    sort_asc: bool,
+    filter: String,
+    filtering: bool,
+    rename_target: Option<String>,
+    rename_input: String,
+    checked_paths: HashSet<String>,
+    inspect: Option<FileInspectInfo>,
+    pending_confirm: Option<DiskConfirmDeleteRequest>,
+    banner: Option<FreeUpBanner>,
+
+    table_state: TableState,
+    selected: usize,
+    tx: mpsc::Sender<DiskScanMsg>,
+    rx: mpsc::Receiver<DiskScanMsg>,
 }
+
+const LARGE_MIN_PRESETS: [u64; 4] = [
+    50 * 1024 * 1024,
+    100 * 1024 * 1024,
+    500 * 1024 * 1024,
+    1024 * 1024 * 1024,
+];
 
 impl DiskModalState {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
         Self {
+            tab: DiskModalTab::Storage,
+            categories: Vec::new(),
+            active_category: None,
+            category_indices: Vec::new(),
+            category_selected: 0,
+            storage_scanned: false,
+            storage_scanning: false,
+
             dev_junk: Vec::new(),
-            table_state: TableState::default(),
-            selected: 0,
+            junk_indices: Vec::new(),
             scanned: false,
             scanning: false,
+
+            large_files: Vec::new(),
+            large_indices: Vec::new(),
+            large_scanned: false,
+            large_scanning: false,
+            large_min_bytes: LARGE_MIN_PRESETS[1], // 100 MB default
+            large_root: home.clone(),
+
+            sys_files: Vec::new(),
+            sys_indices: Vec::new(),
+            sys_scanned: false,
+            sys_scanning: false,
+
+            browse_dir: home,
+            browse_items: Vec::new(),
+            browse_indices: Vec::new(),
+            browse_loaded: false,
+            browse_error: None,
+            sizing_busy: false,
+            show_hidden: false,
+
+            sort_mode: FileSortMode::Size,
+            sort_asc: false,
+            filter: String::new(),
+            filtering: false,
+            rename_target: None,
+            rename_input: String::new(),
+            checked_paths: HashSet::new(),
+            inspect: None,
+            pending_confirm: None,
+            banner: None,
+
+            table_state: TableState::default(),
+            selected: 0,
             tx,
             rx,
+        }
+    }
+
+    fn visible_len(&self) -> usize {
+        match self.tab {
+            DiskModalTab::Storage => match self.active_category {
+                Some(_) => self.category_indices.len(),
+                None => StorageCategoryKind::ALL.len(),
+            },
+            DiskModalTab::DevCache => self.junk_indices.len(),
+            DiskModalTab::LargeFiles => self.large_indices.len(),
+            DiskModalTab::SystemFiles => self.sys_indices.len(),
+            DiskModalTab::Browser => self.browse_indices.len(),
+        }
+    }
+
+    fn selected_entry(&self) -> Option<(String, u64, bool)> {
+        match self.tab {
+            DiskModalTab::Storage => {
+                let kind = self.active_category?;
+                let cat = self.categories.iter().find(|c| c.kind == kind)?;
+                let &idx = self.category_indices.get(self.selected)?;
+                let it = cat.items.get(idx)?;
+                Some((it.path.clone(), it.size_bytes, it.is_dir))
+            }
+            DiskModalTab::DevCache => self
+                .junk_indices
+                .get(self.selected)
+                .map(|&i| &self.dev_junk[i])
+                .map(|j| (j.path.clone(), j.size_bytes, true)),
+            DiskModalTab::LargeFiles => self
+                .large_indices
+                .get(self.selected)
+                .map(|&i| &self.large_files[i])
+                .map(|f| (f.path.clone(), f.size_bytes, false)),
+            DiskModalTab::SystemFiles => self
+                .sys_indices
+                .get(self.selected)
+                .map(|&i| &self.sys_files[i])
+                .map(|s| (s.path.clone(), s.size_bytes, s.is_dir)),
+            DiskModalTab::Browser => self
+                .browse_indices
+                .get(self.selected)
+                .map(|&i| &self.browse_items[i])
+                .map(|it| (it.path.clone(), it.size_bytes, it.is_dir)),
+        }
+    }
+
+    fn load_browser_dir(&mut self, path: String) {
+        self.browse_dir = path;
+        self.sizing_busy = false;
+        self.selected = 0;
+        self.banner = None;
+        self.inspect = None;
+        self.checked_paths.clear();
+        match list_directory(std::path::Path::new(&self.browse_dir), self.show_hidden) {
+            Ok(items) => {
+                self.browse_items = items;
+                self.browse_error = None;
+            }
+            Err(e) => {
+                self.browse_items.clear();
+                self.browse_error = Some(e);
+            }
+        }
+        self.browse_loaded = true;
+    }
+
+    fn reset_and_shrink(&mut self) {
+        self.filtering = false;
+        self.filter.clear();
+        self.filter.shrink_to_fit();
+        self.rename_target = None;
+        self.rename_input.clear();
+        self.checked_paths.clear();
+        self.checked_paths.shrink_to_fit();
+        self.inspect = None;
+        self.pending_confirm = None;
+        self.banner = None;
+        if !self.storage_scanning {
+            self.active_category = None;
+            self.categories.clear();
+            self.categories.shrink_to_fit();
+            self.category_indices.clear();
+            self.storage_scanned = false;
+        }
+        if !self.scanning {
+            self.dev_junk.clear();
+            self.dev_junk.shrink_to_fit();
+            self.junk_indices.clear();
+            self.scanned = false;
+        }
+        if !self.large_scanning {
+            self.large_files.clear();
+            self.large_files.shrink_to_fit();
+            self.large_indices.clear();
+            self.large_scanned = false;
+        }
+        if !self.sys_scanning {
+            self.sys_files.clear();
+            self.sys_files.shrink_to_fit();
+            self.sys_indices.clear();
+            self.sys_scanned = false;
+        }
+        if !self.sizing_busy {
+            self.browse_items.clear();
+            self.browse_items.shrink_to_fit();
+            self.browse_indices.clear();
+            self.browse_loaded = false;
         }
     }
 }
@@ -205,6 +417,44 @@ impl Default for FanUiState {
             mode: FanControlMode::Auto,
             manual_pct: 70,
             status: None,
+        }
+    }
+}
+
+/// State owned by the Network, Wi-Fi Devices & Listening Ports modal (`[n]`).
+struct NetModalState {
+    tab: NetModalTab,
+    wifi: Option<WifiStatus>,
+    devices: Vec<LanDevice>,
+    device_table_state: TableState,
+    selected_device: usize,
+    scanned: bool,
+    scanning: bool,
+    tx: mpsc::Sender<WifiScanResult>,
+    rx: mpsc::Receiver<WifiScanResult>,
+}
+
+impl NetModalState {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tab: NetModalTab::WifiDevices,
+            wifi: None,
+            devices: Vec::new(),
+            device_table_state: TableState::default(),
+            selected_device: 0,
+            scanned: false,
+            scanning: false,
+            tx,
+            rx,
+        }
+    }
+
+    fn reset_and_shrink(&mut self) {
+        if !self.scanning {
+            self.devices.clear();
+            self.devices.shrink_to_fit();
+            self.scanned = false;
         }
     }
 }
@@ -231,6 +481,7 @@ struct TuiApp {
     ram: RamModalState,
     disk: DiskModalState,
     fan: FanUiState,
+    net_modal: NetModalState,
 
     net_table_state: TableState,
     selected_port: usize,
@@ -273,6 +524,7 @@ impl TuiApp {
             ram: RamModalState::default(),
             disk: DiskModalState::new(),
             fan: FanUiState::default(),
+            net_modal: NetModalState::new(),
             net_table_state: TableState::default(),
             selected_port: 0,
             cpu_scroll: 0,
@@ -298,11 +550,72 @@ impl TuiApp {
                 self.dirty = true;
             }
         }
-        if let Ok(found) = self.disk.rx.try_recv() {
-            self.disk.dev_junk = found;
-            self.disk.scanned = true;
-            self.disk.scanning = false;
-            self.disk.selected = 0;
+        while let Ok(msg) = self.disk.rx.try_recv() {
+            match msg {
+                DiskScanMsg::StorageCategory(cat) => {
+                    if let Some(pos) = self.disk.categories.iter().position(|c| c.kind == cat.kind) {
+                        self.disk.categories[pos] = cat;
+                    } else {
+                        self.disk.categories.push(cat);
+                    }
+                }
+                DiskScanMsg::StorageDone => {
+                    self.disk.storage_scanned = true;
+                    self.disk.storage_scanning = false;
+                }
+                DiskScanMsg::DevJunk(found) => {
+                    self.disk.dev_junk = found;
+                    self.disk.scanned = true;
+                    self.disk.scanning = false;
+                    if self.disk.tab == DiskModalTab::DevCache {
+                        self.disk.selected = 0;
+                    }
+                }
+                DiskScanMsg::LargeFiles(found) => {
+                    self.disk.large_files = found;
+                    self.disk.large_scanned = true;
+                    self.disk.large_scanning = false;
+                    if self.disk.tab == DiskModalTab::LargeFiles {
+                        self.disk.selected = 0;
+                    }
+                }
+                DiskScanMsg::SystemFiles(found) => {
+                    self.disk.sys_files = found;
+                    self.disk.sys_scanned = true;
+                    self.disk.sys_scanning = false;
+                    if self.disk.tab == DiskModalTab::SystemFiles {
+                        self.disk.selected = 0;
+                    }
+                }
+                DiskScanMsg::DirSizes(dir, sizes) => {
+                    if dir == self.disk.browse_dir {
+                        self.disk.sizing_busy = false;
+                        let map: std::collections::HashMap<String, u64> =
+                            sizes.into_iter().collect();
+                        for it in &mut self.disk.browse_items {
+                            if let Some(&sz) = map.get(&it.path) {
+                                it.size_bytes = sz;
+                                it.size_known = true;
+                            }
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+        }
+        while let Ok((wifi, devices, done)) = self.net_modal.rx.try_recv() {
+            if wifi.is_some() {
+                self.net_modal.wifi = wifi;
+            }
+            self.net_modal.devices = devices;
+            if done {
+                self.net_modal.scanned = true;
+                self.net_modal.scanning = false;
+            }
+            self.net_modal.selected_device = self
+                .net_modal
+                .selected_device
+                .min(self.net_modal.devices.len().saturating_sub(1));
             self.dirty = true;
         }
     }
@@ -345,11 +658,63 @@ impl TuiApp {
                 }
             }
             ActiveModal::DiskDetail => {
-                if self.disk.dev_junk.is_empty() {
+                match self.disk.tab {
+                    DiskModalTab::Storage => {
+                        if let Some(kind) = self.disk.active_category {
+                            if let Some(cat) = self.disk.categories.iter().find(|c| c.kind == kind)
+                            {
+                                fill_storage_item_indices(
+                                    &cat.items,
+                                    &self.disk.filter,
+                                    self.disk.sort_mode,
+                                    self.disk.sort_asc,
+                                    &mut self.disk.category_indices,
+                                );
+                            } else {
+                                self.disk.category_indices.clear();
+                            }
+                        } else {
+                            self.disk.category_selected = self
+                                .disk
+                                .category_selected
+                                .min(StorageCategoryKind::ALL.len().saturating_sub(1));
+                        }
+                    }
+                    DiskModalTab::DevCache => fill_junk_indices(
+                        &self.disk.dev_junk,
+                        &self.disk.filter,
+                        self.disk.sort_mode,
+                        self.disk.sort_asc,
+                        &mut self.disk.junk_indices,
+                    ),
+                    DiskModalTab::LargeFiles => fill_large_indices(
+                        &self.disk.large_files,
+                        &self.disk.filter,
+                        self.disk.sort_mode,
+                        self.disk.sort_asc,
+                        &mut self.disk.large_indices,
+                    ),
+                    DiskModalTab::SystemFiles => fill_sys_indices(
+                        &self.disk.sys_files,
+                        &self.disk.filter,
+                        self.disk.sort_mode,
+                        self.disk.sort_asc,
+                        &mut self.disk.sys_indices,
+                    ),
+                    DiskModalTab::Browser => fill_browse_indices(
+                        &self.disk.browse_items,
+                        &self.disk.filter,
+                        self.disk.sort_mode,
+                        self.disk.sort_asc,
+                        &mut self.disk.browse_indices,
+                    ),
+                }
+                let vis_len = self.disk.visible_len();
+                if vis_len == 0 {
                     self.disk.selected = 0;
                     self.disk.table_state.select(None);
                 } else {
-                    self.disk.selected = self.disk.selected.min(self.disk.dev_junk.len() - 1);
+                    self.disk.selected = self.disk.selected.min(vis_len - 1);
                     self.disk.table_state.select(Some(self.disk.selected));
                 }
             }
@@ -361,6 +726,18 @@ impl TuiApp {
                     self.selected_port =
                         self.selected_port.min(self.snapshot.listening_ports.len() - 1);
                     self.net_table_state.select(Some(self.selected_port));
+                }
+                if self.net_modal.devices.is_empty() {
+                    self.net_modal.selected_device = 0;
+                    self.net_modal.device_table_state.select(None);
+                } else {
+                    self.net_modal.selected_device = self
+                        .net_modal
+                        .selected_device
+                        .min(self.net_modal.devices.len() - 1);
+                    self.net_modal
+                        .device_table_state
+                        .select(Some(self.net_modal.selected_device));
                 }
             }
             _ => {}
@@ -403,6 +780,7 @@ impl TuiApp {
                     f,
                     area,
                     &self.snapshot,
+                    &self.history,
                     self.cpu_scroll,
                     self.lang,
                     &theme,
@@ -410,7 +788,15 @@ impl TuiApp {
                 );
             }
             ActiveModal::GpuDetail => {
-                render_gpu_modal(f, area, &self.snapshot, self.lang, &theme, &mut self.hits);
+                render_gpu_modal(
+                    f,
+                    area,
+                    &self.snapshot,
+                    &self.history,
+                    self.lang,
+                    &theme,
+                    &mut self.hits,
+                );
             }
             ActiveModal::RamFreeUp => {
                 let ram_ctx = RamModalContext {
@@ -440,27 +826,69 @@ impl TuiApp {
                 );
             }
             ActiveModal::DiskDetail => {
+                let disk_ctx = DiskModalContext {
+                    tab: self.disk.tab,
+                    categories: &self.disk.categories,
+                    active_category: self.disk.active_category,
+                    category_indices: &self.disk.category_indices,
+                    storage_scanning: self.disk.storage_scanning,
+                    category_selected: self.disk.category_selected,
+                    junk: &self.disk.dev_junk,
+                    junk_indices: &self.disk.junk_indices,
+                    junk_scanning: self.disk.scanning,
+                    large_files: &self.disk.large_files,
+                    large_indices: &self.disk.large_indices,
+                    large_scanning: self.disk.large_scanning,
+                    large_min_bytes: self.disk.large_min_bytes,
+                    large_root: &self.disk.large_root,
+                    sys_files: &self.disk.sys_files,
+                    sys_indices: &self.disk.sys_indices,
+                    sys_scanning: self.disk.sys_scanning,
+                    browse_dir: &self.disk.browse_dir,
+                    browse_items: &self.disk.browse_items,
+                    browse_indices: &self.disk.browse_indices,
+                    browse_error: self.disk.browse_error.as_deref(),
+                    sizing_busy: self.disk.sizing_busy,
+                    show_hidden: self.disk.show_hidden,
+                    sort_mode: self.disk.sort_mode,
+                    sort_asc: self.disk.sort_asc,
+                    checked_paths: &self.disk.checked_paths,
+                    filter: &self.disk.filter,
+                    filtering: self.disk.filtering,
+                    rename_target: self.disk.rename_target.as_deref(),
+                    rename_input: &self.disk.rename_input,
+                    banner: self.disk.banner.as_ref(),
+                    inspect: self.disk.inspect.as_ref(),
+                    confirm: self.disk.pending_confirm.as_ref(),
+                    lang: self.lang,
+                };
                 render_disk_modal(
                     f,
                     area,
                     &self.snapshot,
-                    &self.disk.dev_junk,
-                    self.disk.scanning,
                     &mut self.disk.table_state,
-                    self.lang,
+                    &disk_ctx,
                     &theme,
                     &mut self.hits,
                 );
             }
             ActiveModal::NetDetail => {
+                let net_ctx = NetModalContext {
+                    tab: self.net_modal.tab,
+                    wifi: self.net_modal.wifi.as_ref(),
+                    devices: &self.net_modal.devices,
+                    scanning: self.net_modal.scanning,
+                    lang: self.lang,
+                    toast: toast_ref,
+                };
                 render_net_modal(
                     f,
                     area,
                     &self.snapshot,
                     &mut self.net_table_state,
-                    self.lang,
+                    &mut self.net_modal.device_table_state,
+                    &net_ctx,
                     &theme,
-                    toast_ref,
                     &mut self.hits,
                 );
             }
@@ -548,6 +976,42 @@ impl TuiApp {
             return None;
         }
 
+        if self.disk.filtering && self.modal == ActiveModal::DiskDetail {
+            match code {
+                KeyCode::Esc | KeyCode::Enter => self.disk.filtering = false,
+                KeyCode::Backspace => {
+                    self.disk.filter.pop();
+                    self.disk.selected = 0;
+                }
+                KeyCode::Char(c) => {
+                    self.disk.filter.push(c);
+                    self.disk.selected = 0;
+                }
+                _ => {}
+            }
+            return None;
+        }
+
+        if self.disk.rename_target.is_some() && self.modal == ActiveModal::DiskDetail {
+            match code {
+                KeyCode::Esc => {
+                    self.disk.rename_target = None;
+                    self.disk.rename_input.clear();
+                }
+                KeyCode::Enter => {
+                    self.commit_disk_rename();
+                }
+                KeyCode::Backspace => {
+                    self.disk.rename_input.pop();
+                }
+                KeyCode::Char(c) => {
+                    self.disk.rename_input.push(c);
+                }
+                _ => {}
+            }
+            return None;
+        }
+
         if self.ram.pending_confirm.is_some() {
             return match code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -555,6 +1019,18 @@ impl TuiApp {
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
                     Some(UiAction::ConfirmCancel)
+                }
+                _ => None,
+            };
+        }
+
+        if self.disk.pending_confirm.is_some() {
+            return match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    Some(UiAction::DiskConfirmOk)
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                    Some(UiAction::DiskConfirmCancel)
                 }
                 _ => None,
             };
@@ -779,18 +1255,99 @@ impl TuiApp {
     }
 
     fn key_on_disk_modal(&mut self, code: KeyCode) -> Option<UiAction> {
+        if self.disk.inspect.is_some() {
+            return match code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char('i') => {
+                    Some(UiAction::DiskCloseInspect)
+                }
+                KeyCode::Char('b') => Some(UiAction::DiskBrowseSelected),
+                KeyCode::Char('o') => Some(UiAction::DiskRevealFinder),
+                KeyCode::Char('x') => Some(UiAction::DiskRequestTrash),
+                KeyCode::Char('X') | KeyCode::Delete => Some(UiAction::DiskRequestDelete),
+                _ => None,
+            };
+        }
+        let vis_len = self.disk.visible_len();
         match code {
-            KeyCode::Esc | KeyCode::Char('q') => Some(UiAction::CloseModal),
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
-                self.disk.selected = self.disk.selected.saturating_sub(1);
-                None
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if self.disk.tab == DiskModalTab::Storage && self.disk.active_category.is_some() {
+                    Some(UiAction::DiskCloseCategory)
+                } else {
+                    Some(UiAction::CloseModal)
+                }
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !self.disk.dev_junk.is_empty() {
-                    self.disk.selected = (self.disk.selected + 1).min(self.disk.dev_junk.len() - 1);
+            KeyCode::Tab => Some(UiAction::DiskSetTab(self.disk.tab.next())),
+            KeyCode::BackTab => Some(UiAction::DiskSetTab(self.disk.tab.prev())),
+            KeyCode::Char('1') => Some(UiAction::DiskSetTab(DiskModalTab::Storage)),
+            KeyCode::Char('2') => Some(UiAction::DiskSetTab(DiskModalTab::DevCache)),
+            KeyCode::Char('3') => Some(UiAction::DiskSetTab(DiskModalTab::LargeFiles)),
+            KeyCode::Char('4') => Some(UiAction::DiskSetTab(DiskModalTab::SystemFiles)),
+            KeyCode::Char('5') => Some(UiAction::DiskSetTab(DiskModalTab::Browser)),
+            KeyCode::Char('l') if self.disk.tab == DiskModalTab::Storage && self.disk.active_category.is_none() => {
+                Some(UiAction::DiskSetTab(DiskModalTab::LargeFiles))
+            }
+            KeyCode::Char('E') => Some(UiAction::DiskEmptyTrash),
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('w') => {
+                if self.disk.tab == DiskModalTab::Storage && self.disk.active_category.is_none() {
+                    self.disk.category_selected = self.disk.category_selected.saturating_sub(1);
+                } else {
+                    self.disk.selected = self.disk.selected.saturating_sub(1);
                 }
                 None
             }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.disk.tab == DiskModalTab::Storage && self.disk.active_category.is_none() {
+                    self.disk.category_selected =
+                        (self.disk.category_selected + 1).min(StorageCategoryKind::ALL.len() - 1);
+                } else if vis_len > 0 {
+                    self.disk.selected = (self.disk.selected + 1).min(vis_len - 1);
+                }
+                None
+            }
+            KeyCode::PageUp => {
+                self.disk.selected = self.disk.selected.saturating_sub(10);
+                None
+            }
+            KeyCode::PageDown => {
+                if vis_len > 0 {
+                    self.disk.selected = (self.disk.selected + 10).min(vis_len - 1);
+                }
+                None
+            }
+            KeyCode::Home => {
+                self.disk.selected = 0;
+                None
+            }
+            KeyCode::End => {
+                if vis_len > 0 {
+                    self.disk.selected = vis_len - 1;
+                }
+                None
+            }
+            KeyCode::Char(' ') => Some(UiAction::DiskToggleCheck),
+            KeyCode::Char('a') => Some(UiAction::DiskSelectAll),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('i') => {
+                Some(UiAction::DiskOpenOrInspect)
+            }
+            KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
+                if self.disk.tab == DiskModalTab::Storage && self.disk.active_category.is_some() {
+                    Some(UiAction::DiskCloseCategory)
+                } else if self.disk.tab == DiskModalTab::Browser {
+                    Some(UiAction::DiskParentDir)
+                } else {
+                    None
+                }
+            }
+            KeyCode::Char('b') => Some(UiAction::DiskBrowseSelected),
+            KeyCode::Char('s') => Some(UiAction::DiskCycleSort),
+            KeyCode::Char('t') => Some(UiAction::DiskCycleMinSize),
+            KeyCode::Char('.') => Some(UiAction::DiskToggleHidden),
+            KeyCode::Char('/') => Some(UiAction::DiskStartFilter),
+            KeyCode::Char('e') => Some(UiAction::DiskStartRename),
+            KeyCode::Char('c') => Some(UiAction::DiskCalcSizes),
+            KeyCode::Char('o') => Some(UiAction::DiskRevealFinder),
+            KeyCode::Char('x') => Some(UiAction::DiskRequestTrash),
+            KeyCode::Char('X') | KeyCode::Delete => Some(UiAction::DiskRequestDelete),
             KeyCode::Char('r') => Some(UiAction::DiskRescan),
             _ => None,
         }
@@ -799,19 +1356,38 @@ impl TuiApp {
     fn key_on_net_modal(&mut self, code: KeyCode) -> Option<UiAction> {
         match code {
             KeyCode::Esc | KeyCode::Char('q') => Some(UiAction::CloseModal),
+            KeyCode::Tab | KeyCode::BackTab => Some(UiAction::NetSetTab(self.net_modal.tab.toggle())),
+            KeyCode::Char('1') => Some(UiAction::NetSetTab(NetModalTab::WifiDevices)),
+            KeyCode::Char('2') => Some(UiAction::NetSetTab(NetModalTab::Ports)),
             KeyCode::Up | KeyCode::Char('w') => {
-                self.selected_port = self.selected_port.saturating_sub(1);
+                if self.net_modal.tab == NetModalTab::WifiDevices {
+                    self.net_modal.selected_device = self.net_modal.selected_device.saturating_sub(1);
+                } else {
+                    self.selected_port = self.selected_port.saturating_sub(1);
+                }
                 None
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if !self.snapshot.listening_ports.is_empty() {
+                if self.net_modal.tab == NetModalTab::WifiDevices {
+                    if !self.net_modal.devices.is_empty() {
+                        self.net_modal.selected_device =
+                            (self.net_modal.selected_device + 1).min(self.net_modal.devices.len() - 1);
+                    }
+                } else if !self.snapshot.listening_ports.is_empty() {
                     self.selected_port =
                         (self.selected_port + 1).min(self.snapshot.listening_ports.len() - 1);
                 }
                 None
             }
             KeyCode::Char('r') => Some(UiAction::NetRefresh),
-            KeyCode::Char('k') => Some(UiAction::NetTermPort),
+            KeyCode::Char('k') => {
+                if self.net_modal.tab == NetModalTab::Ports {
+                    Some(UiAction::NetTermPort)
+                } else {
+                    self.net_modal.selected_device = self.net_modal.selected_device.saturating_sub(1);
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -846,7 +1422,12 @@ impl TuiApp {
                     self.dirty = true;
                 }
                 ActiveModal::NetDetail => {
-                    self.selected_port = self.selected_port.saturating_sub(2);
+                    if self.net_modal.tab == NetModalTab::WifiDevices {
+                        self.net_modal.selected_device =
+                            self.net_modal.selected_device.saturating_sub(2);
+                    } else {
+                        self.selected_port = self.selected_port.saturating_sub(2);
+                    }
                     self.dirty = true;
                 }
                 _ => {}
@@ -872,15 +1453,25 @@ impl TuiApp {
                         self.dirty = true;
                     }
                 }
-                ActiveModal::DiskDetail if !self.disk.dev_junk.is_empty() => {
-                    self.disk.selected =
-                        (self.disk.selected + 2).min(self.disk.dev_junk.len() - 1);
-                    self.dirty = true;
+                ActiveModal::DiskDetail if self.disk.inspect.is_none() => {
+                    let vis_len = self.disk.visible_len();
+                    if vis_len > 0 {
+                        self.disk.selected = (self.disk.selected + 2).min(vis_len - 1);
+                        self.dirty = true;
+                    }
                 }
-                ActiveModal::NetDetail if !self.snapshot.listening_ports.is_empty() => {
-                    self.selected_port =
-                        (self.selected_port + 2).min(self.snapshot.listening_ports.len() - 1);
-                    self.dirty = true;
+                ActiveModal::NetDetail => {
+                    if self.net_modal.tab == NetModalTab::WifiDevices {
+                        if !self.net_modal.devices.is_empty() {
+                            self.net_modal.selected_device = (self.net_modal.selected_device + 2)
+                                .min(self.net_modal.devices.len() - 1);
+                            self.dirty = true;
+                        }
+                    } else if !self.snapshot.listening_ports.is_empty() {
+                        self.selected_port =
+                            (self.selected_port + 2).min(self.snapshot.listening_ports.len() - 1);
+                        self.dirty = true;
+                    }
                 }
                 _ => {}
             },
@@ -925,14 +1516,23 @@ impl TuiApp {
             }
             UiAction::OpenDisk => {
                 self.modal = ActiveModal::DiskDetail;
-                if !self.disk.scanned && !self.disk.scanning {
-                    start_junk_scan(&self.disk.tx, &mut self.disk.scanning);
-                }
+                self.disk.banner = None;
+                self.disk.inspect = None;
+                self.disk.pending_confirm = None;
+                self.ensure_active_disk_tab_loaded(false);
             }
             UiAction::OpenNet => {
                 self.collector.update_in_place(&mut self.snapshot, true);
                 self.modal = ActiveModal::NetDetail;
                 self.selected_port = 0;
+                if !self.net_modal.scanned && !self.net_modal.scanning {
+                    start_wifi_scan(
+                        &self.net_modal.tx,
+                        &mut self.net_modal.scanning,
+                        self.snapshot.net.local_ip.clone(),
+                        self.snapshot.net.primary_iface.clone(),
+                    );
+                }
             }
             UiAction::OpenFan => {
                 self.fan.status = None;
@@ -1110,22 +1710,280 @@ impl TuiApp {
                     ToastKind::Success,
                 );
             }
-            UiAction::DiskRescan => {
-                if !self.disk.scanning {
-                    start_junk_scan(&self.disk.tx, &mut self.disk.scanning);
+            UiAction::DiskSetTab(tab) => {
+                self.disk.tab = tab;
+                self.disk.active_category = None;
+                self.disk.selected = 0;
+                self.disk.banner = None;
+                self.disk.inspect = None;
+                self.disk.checked_paths.clear();
+                self.disk.filter.clear();
+                self.disk.filtering = false;
+                self.disk.rename_target = None;
+                self.ensure_active_disk_tab_loaded(false);
+            }
+            UiAction::DiskOpenCategory(kind) => {
+                self.disk.tab = DiskModalTab::Storage;
+                self.disk.active_category = Some(kind);
+                self.disk.selected = 0;
+                self.disk.checked_paths.clear();
+                self.disk.filter.clear();
+                self.disk.filtering = false;
+                self.disk.banner = None;
+                self.disk.inspect = None;
+            }
+            UiAction::DiskCloseCategory => {
+                self.disk.active_category = None;
+                self.disk.selected = 0;
+                self.disk.checked_paths.clear();
+                self.disk.filter.clear();
+                self.disk.filtering = false;
+                self.disk.banner = None;
+                self.disk.inspect = None;
+            }
+            UiAction::DiskOpenCategoryRoot => {
+                if let Some(kind) = self.disk.active_category {
+                    if let Some(root) = self
+                        .disk
+                        .categories
+                        .iter()
+                        .find(|c| c.kind == kind)
+                        .and_then(|c| c.root_dir.clone())
+                    {
+                        let _ = reveal_in_file_manager(std::path::Path::new(&root));
+                        self.show_toast(
+                            if self.lang.is_zh() { "已在访达中打开目录" } else { "Opened in Finder" },
+                            ToastKind::Info,
+                        );
+                    }
                 }
             }
-            UiAction::DiskSelectRow(idx) => {
-                if idx < self.disk.dev_junk.len() {
+            UiAction::DiskEmptyTrash => {
+                let sz = self
+                    .disk
+                    .categories
+                    .iter()
+                    .find(|c| c.kind == StorageCategoryKind::Trash)
+                    .map(|c| c.size_bytes)
+                    .unwrap_or(0);
+                self.disk.pending_confirm = Some(DiskConfirmDeleteRequest {
+                    kind: DiskDeleteKind::EmptyTrash,
+                    paths: vec!["~/.Trash".to_string()],
+                    total_bytes: sz,
+                    skipped_protected: 0,
+                });
+            }
+            UiAction::DiskBreadcrumbJump(seg_idx) => {
+                let base_path = if self.disk.tab == DiskModalTab::Storage {
+                    self.disk.selected_entry().map(|(p, _, _)| p)
+                } else {
+                    self.disk
+                        .selected_entry()
+                        .map(|(p, _, _)| p)
+                        .or_else(|| Some(self.disk.browse_dir.clone()))
+                };
+                if let Some(p) = base_path {
+                    let target = if seg_idx == 0 {
+                        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
+                    } else {
+                        let segs: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+                        let take = seg_idx.min(segs.len());
+                        format!("/{}", segs[..take].join("/"))
+                    };
+                    let tp = std::path::Path::new(&target);
+                    let dir = if tp.is_dir() {
+                        target
+                    } else {
+                        tp.parent()
+                            .map(|par| par.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "/".to_string())
+                    };
+                    self.disk.active_category = None;
+                    self.disk.tab = DiskModalTab::Browser;
+                    self.disk.filter.clear();
+                    self.disk.filtering = false;
+                    self.disk.load_browser_dir(dir);
+                }
+            }
+            UiAction::DiskRescan => {
+                self.disk.banner = None;
+                self.ensure_active_disk_tab_loaded(true);
+            }
+            UiAction::DiskSelectRow(idx, clicked_cb) => {
+                if idx < self.disk.visible_len() {
                     self.disk.selected = idx;
+                    if clicked_cb {
+                        self.toggle_disk_check_selected();
+                    }
+                }
+            }
+            UiAction::DiskOpenVolume(idx) => {
+                if let Some(vol) = self.snapshot.disk.volumes.get(idx).cloned() {
+                    self.disk.tab = DiskModalTab::Browser;
+                    self.disk.filter.clear();
+                    self.disk.filtering = false;
+                    self.disk.load_browser_dir(vol.mount_point);
+                }
+            }
+            UiAction::DiskToggleCheck => {
+                self.toggle_disk_check_selected();
+                let vis_len = self.disk.visible_len();
+                if self.disk.selected + 1 < vis_len {
+                    self.disk.selected += 1;
+                }
+            }
+            UiAction::DiskSelectAll => self.toggle_disk_select_all(),
+            UiAction::DiskCycleSort => {
+                let next = self.disk.sort_mode.next();
+                self.disk.sort_asc = matches!(next, FileSortMode::Name | FileSortMode::Kind);
+                self.disk.sort_mode = next;
+                self.disk.selected = 0;
+            }
+            UiAction::DiskCycleMinSize => {
+                let cur_pos = LARGE_MIN_PRESETS
+                    .iter()
+                    .position(|&b| b == self.disk.large_min_bytes)
+                    .unwrap_or(1);
+                let next_min = LARGE_MIN_PRESETS[(cur_pos + 1) % LARGE_MIN_PRESETS.len()];
+                self.disk.large_min_bytes = next_min;
+                if self.disk.tab == DiskModalTab::LargeFiles && !self.disk.large_scanning {
+                    start_large_scan(
+                        &self.disk.tx,
+                        &mut self.disk.large_scanning,
+                        std::path::PathBuf::from(&self.disk.large_root),
+                        self.disk.large_min_bytes,
+                        self.disk.show_hidden,
+                    );
+                }
+                self.show_toast(
+                    format!("Large file threshold ≥ {}", format_bytes_short(next_min)),
+                    ToastKind::Info,
+                );
+            }
+            UiAction::DiskToggleHidden => {
+                self.disk.show_hidden = !self.disk.show_hidden;
+                if self.disk.tab == DiskModalTab::Browser {
+                    let cur = self.disk.browse_dir.clone();
+                    self.disk.load_browser_dir(cur);
+                } else if self.disk.tab == DiskModalTab::LargeFiles && !self.disk.large_scanning {
+                    start_large_scan(
+                        &self.disk.tx,
+                        &mut self.disk.large_scanning,
+                        std::path::PathBuf::from(&self.disk.large_root),
+                        self.disk.large_min_bytes,
+                        self.disk.show_hidden,
+                    );
+                }
+            }
+            UiAction::DiskStartFilter => {
+                self.disk.filtering = true;
+            }
+            UiAction::DiskStartRename => {
+                if let Some((path, _, _)) = self.disk.selected_entry() {
+                    if is_protected_delete_target(std::path::Path::new(&path)) {
+                        self.disk.banner = Some(FreeUpBanner {
+                            title: if self.lang.is_zh() {
+                                "受保护路径".to_string()
+                            } else {
+                                "PROTECTED".to_string()
+                            },
+                            detail: if self.lang.is_zh() {
+                                "系统关键目录不允许重命名".to_string()
+                            } else {
+                                "Protected system path cannot be renamed".to_string()
+                            },
+                            kind: ToastKind::Warn,
+                        });
+                    } else {
+                        let base = std::path::Path::new(&path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        self.disk.rename_target = Some(path);
+                        self.disk.rename_input = base;
+                    }
+                }
+            }
+            UiAction::DiskCalcSizes => {
+                if self.disk.tab == DiskModalTab::Browser && !self.disk.sizing_busy {
+                    let dirs: Vec<String> = self
+                        .disk
+                        .browse_items
+                        .iter()
+                        .filter(|it| it.is_dir && !it.is_symlink)
+                        .map(|it| it.path.clone())
+                        .collect();
+                    if !dirs.is_empty() {
+                        start_dir_size_calc(
+                            &self.disk.tx,
+                            &mut self.disk.sizing_busy,
+                            self.disk.browse_dir.clone(),
+                            dirs,
+                        );
+                    }
+                }
+            }
+            UiAction::DiskParentDir => {
+                if self.disk.tab == DiskModalTab::Browser {
+                    if let Some(parent) = std::path::Path::new(&self.disk.browse_dir).parent() {
+                        let p_str = parent.to_string_lossy().to_string();
+                        if !p_str.is_empty() {
+                            self.disk.filter.clear();
+                            self.disk.load_browser_dir(p_str);
+                        }
+                    }
+                }
+            }
+            UiAction::DiskJumpRoot(idx) => {
+                let roots = quick_roots();
+                if let Some((_, p)) = roots.get(idx) {
+                    self.disk.tab = DiskModalTab::Browser;
+                    self.disk.filter.clear();
+                    self.disk.filtering = false;
+                    self.disk.load_browser_dir(p.to_string_lossy().to_string());
+                }
+            }
+            UiAction::DiskOpenOrInspect => self.disk_open_or_inspect(),
+            UiAction::DiskBrowseSelected => self.disk_browse_selected(),
+            UiAction::DiskCloseInspect => self.disk.inspect = None,
+            UiAction::DiskRevealFinder => self.disk_reveal_selected(),
+            UiAction::DiskRequestTrash => self.request_disk_delete_confirm(DiskDeleteKind::Trash),
+            UiAction::DiskRequestDelete => {
+                self.request_disk_delete_confirm(DiskDeleteKind::Permanent)
+            }
+            UiAction::DiskConfirmOk => self.confirm_disk_delete(),
+            UiAction::DiskConfirmCancel => self.disk.pending_confirm = None,
+            UiAction::NetSetTab(tab) => {
+                self.net_modal.tab = tab;
+                if tab == NetModalTab::WifiDevices && !self.net_modal.scanned && !self.net_modal.scanning {
+                    start_wifi_scan(
+                        &self.net_modal.tx,
+                        &mut self.net_modal.scanning,
+                        self.snapshot.net.local_ip.clone(),
+                        self.snapshot.net.primary_iface.clone(),
+                    );
                 }
             }
             UiAction::NetRefresh => {
                 self.collector.update_in_place(&mut self.snapshot, true);
+                if !self.net_modal.scanning {
+                    start_wifi_scan(
+                        &self.net_modal.tx,
+                        &mut self.net_modal.scanning,
+                        self.snapshot.net.local_ip.clone(),
+                        self.snapshot.net.primary_iface.clone(),
+                    );
+                }
             }
             UiAction::NetSelectPort(idx) => {
                 if idx < self.snapshot.listening_ports.len() {
                     self.selected_port = idx;
+                }
+            }
+            UiAction::NetSelectDevice(idx) => {
+                if idx < self.net_modal.devices.len() {
+                    self.net_modal.selected_device = idx;
                 }
             }
             UiAction::NetTermPort => self.terminate_selected_port(),
@@ -1137,9 +1995,15 @@ impl TuiApp {
             self.ram.pending_confirm = None;
         } else if self.ram.inspect_target.is_some() {
             self.ram.inspect_target = None;
+        } else if self.disk.pending_confirm.is_some() {
+            self.disk.pending_confirm = None;
+        } else if self.disk.inspect.is_some() {
+            self.disk.inspect = None;
         } else {
             self.modal = ActiveModal::None;
             self.ram.reset_and_shrink();
+            self.disk.reset_and_shrink();
+            self.net_modal.reset_and_shrink();
             self.cpu_scroll = 0;
             self.sys_scroll = 0;
             self.help_scroll = 0;
@@ -1149,15 +2013,428 @@ impl TuiApp {
             self.snapshot.top_processes.shrink_to_fit();
             self.snapshot.listening_ports.clear();
             self.snapshot.listening_ports.shrink_to_fit();
-            if !self.disk.scanning {
-                self.disk.dev_junk.clear();
-                self.disk.dev_junk.shrink_to_fit();
-                self.disk.scanned = false;
-            }
             self.collector.ram.release_scan_buffers();
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             unsafe {
                 libc::malloc_trim(0);
+            }
+        }
+    }
+
+    fn ensure_active_disk_tab_loaded(&mut self, force: bool) {
+        match self.disk.tab {
+            DiskModalTab::Storage => {
+                if (force || !self.disk.storage_scanned) && !self.disk.storage_scanning {
+                    start_storage_scan(
+                        &self.disk.tx,
+                        &mut self.disk.storage_scanning,
+                        self.snapshot.disk.used_bytes,
+                    );
+                }
+            }
+            DiskModalTab::DevCache => {
+                if (force || !self.disk.scanned) && !self.disk.scanning {
+                    start_junk_scan(&self.disk.tx, &mut self.disk.scanning);
+                }
+            }
+            DiskModalTab::LargeFiles => {
+                if (force || !self.disk.large_scanned) && !self.disk.large_scanning {
+                    start_large_scan(
+                        &self.disk.tx,
+                        &mut self.disk.large_scanning,
+                        std::path::PathBuf::from(&self.disk.large_root),
+                        self.disk.large_min_bytes,
+                        self.disk.show_hidden,
+                    );
+                }
+            }
+            DiskModalTab::SystemFiles => {
+                if (force || !self.disk.sys_scanned) && !self.disk.sys_scanning {
+                    start_system_scan(&self.disk.tx, &mut self.disk.sys_scanning);
+                }
+            }
+            DiskModalTab::Browser => {
+                if force || !self.disk.browse_loaded {
+                    let cur = self.disk.browse_dir.clone();
+                    self.disk.load_browser_dir(cur);
+                }
+            }
+        }
+    }
+
+    fn toggle_disk_check_selected(&mut self) {
+        let Some((path, _, _)) = self.disk.selected_entry() else {
+            return;
+        };
+        if is_protected_delete_target(std::path::Path::new(&path)) {
+            self.disk.banner = Some(FreeUpBanner {
+                title: if self.lang.is_zh() {
+                    "受保护路径".to_string()
+                } else {
+                    "PROTECTED".to_string()
+                },
+                detail: if self.lang.is_zh() {
+                    "系统核心只读路径不可勾选删除".to_string()
+                } else {
+                    "Protected system path cannot be selected for deletion".to_string()
+                },
+                kind: ToastKind::Warn,
+            });
+            return;
+        }
+        if !self.disk.checked_paths.remove(&path) {
+            self.disk.checked_paths.insert(path);
+        }
+    }
+
+    fn toggle_disk_select_all(&mut self) {
+        let paths: Vec<String> = match self.disk.tab {
+            DiskModalTab::Storage => {
+                let Some(kind) = self.disk.active_category else {
+                    return;
+                };
+                let Some(cat) = self.disk.categories.iter().find(|c| c.kind == kind) else {
+                    return;
+                };
+                self.disk
+                    .category_indices
+                    .iter()
+                    .filter_map(|&i| cat.items.get(i).map(|it| it.path.clone()))
+                    .collect()
+            }
+            DiskModalTab::DevCache => self
+                .disk
+                .junk_indices
+                .iter()
+                .map(|&i| self.disk.dev_junk[i].path.clone())
+                .collect(),
+            DiskModalTab::LargeFiles => self
+                .disk
+                .large_indices
+                .iter()
+                .map(|&i| self.disk.large_files[i].path.clone())
+                .collect(),
+            DiskModalTab::SystemFiles => self
+                .disk
+                .sys_indices
+                .iter()
+                .map(|&i| self.disk.sys_files[i].path.clone())
+                .collect(),
+            DiskModalTab::Browser => self
+                .disk
+                .browse_indices
+                .iter()
+                .map(|&i| self.disk.browse_items[i].path.clone())
+                .collect::<Vec<_>>(),
+        }
+        .into_iter()
+        .filter(|p| !is_protected_delete_target(std::path::Path::new(p)))
+        .collect();
+
+        let all_checked = !paths.is_empty() && paths.iter().all(|p| self.disk.checked_paths.contains(p));
+        if all_checked {
+            for p in &paths {
+                self.disk.checked_paths.remove(p);
+            }
+        } else {
+            for p in paths {
+                self.disk.checked_paths.insert(p);
+            }
+        }
+    }
+
+    fn disk_open_or_inspect(&mut self) {
+        if self.disk.tab == DiskModalTab::Storage && self.disk.active_category.is_none() {
+            if let Some(&kind) = StorageCategoryKind::ALL.get(self.disk.category_selected) {
+                self.disk.active_category = Some(kind);
+                self.disk.selected = 0;
+                self.disk.checked_paths.clear();
+                self.disk.filter.clear();
+                self.disk.banner = None;
+            }
+            return;
+        }
+        let Some((path, _, is_dir)) = self.disk.selected_entry() else {
+            return;
+        };
+        if self.disk.tab == DiskModalTab::Browser && is_dir {
+            self.disk.filter.clear();
+            self.disk.load_browser_dir(path);
+            return;
+        }
+        match inspect_file(std::path::Path::new(&path)) {
+            Ok(info) => self.disk.inspect = Some(info),
+            Err(e) => {
+                self.disk.banner = Some(FreeUpBanner {
+                    title: if self.lang.is_zh() { "无法读取" } else { "ERROR" }.to_string(),
+                    detail: e,
+                    kind: ToastKind::Warn,
+                });
+            }
+        }
+    }
+
+    fn disk_browse_selected(&mut self) {
+        let path_opt = self
+            .disk
+            .inspect
+            .as_ref()
+            .map(|i| (i.path.clone(), i.is_dir))
+            .or_else(|| self.disk.selected_entry().map(|(p, _, d)| (p, d)));
+        let Some((path, is_dir)) = path_opt else {
+            return;
+        };
+        let target_dir = if is_dir {
+            path
+        } else {
+            std::path::Path::new(&path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "/".to_string())
+        };
+        self.disk.inspect = None;
+        self.disk.tab = DiskModalTab::Browser;
+        self.disk.filter.clear();
+        self.disk.filtering = false;
+        self.disk.load_browser_dir(target_dir);
+    }
+
+    fn disk_reveal_selected(&mut self) {
+        let path_opt = self
+            .disk
+            .inspect
+            .as_ref()
+            .map(|i| i.path.clone())
+            .or_else(|| self.disk.selected_entry().map(|(p, _, _)| p));
+        let Some(path) = path_opt else {
+            return;
+        };
+        match reveal_in_file_manager(std::path::Path::new(&path)) {
+            Ok(()) => self.show_toast(
+                if self.lang.is_zh() {
+                    "已在访达/文件管理器中显示"
+                } else {
+                    "Revealed in file manager"
+                },
+                ToastKind::Success,
+            ),
+            Err(e) => {
+                self.disk.banner = Some(FreeUpBanner {
+                    title: if self.lang.is_zh() { "打开失败" } else { "FAILED" }.to_string(),
+                    detail: e,
+                    kind: ToastKind::Warn,
+                });
+            }
+        }
+    }
+
+    fn request_disk_delete_confirm(&mut self, kind: DiskDeleteKind) {
+        let raw_targets: Vec<(String, u64)> = if let Some(ref insp) = self.disk.inspect {
+            vec![(insp.path.clone(), insp.size_bytes)]
+        } else if !self.disk.checked_paths.is_empty() {
+            let mut list = Vec::new();
+            for p in &self.disk.checked_paths {
+                let sz = self
+                    .disk
+                    .categories
+                    .iter()
+                    .flat_map(|c| c.items.iter())
+                    .find(|it| &it.path == p)
+                    .map(|it| it.size_bytes)
+                    .or_else(|| self.disk.dev_junk.iter().find(|j| &j.path == p).map(|j| j.size_bytes))
+                    .or_else(|| self.disk.large_files.iter().find(|f| &f.path == p).map(|f| f.size_bytes))
+                    .or_else(|| self.disk.sys_files.iter().find(|s| &s.path == p).map(|s| s.size_bytes))
+                    .or_else(|| self.disk.browse_items.iter().find(|b| &b.path == p).map(|b| b.size_bytes))
+                    .unwrap_or(0);
+                list.push((p.clone(), sz));
+            }
+            list
+        } else if let Some((path, sz, _)) = self.disk.selected_entry() {
+            vec![(path, sz)]
+        } else {
+            return;
+        };
+
+        let mut allowed = Vec::new();
+        let mut total_bytes = 0u64;
+        let mut skipped_protected = 0usize;
+        for (p, sz) in raw_targets {
+            if is_protected_delete_target(std::path::Path::new(&p)) {
+                skipped_protected += 1;
+            } else {
+                total_bytes = total_bytes.saturating_add(sz);
+                allowed.push(p);
+            }
+        }
+
+        if allowed.is_empty() {
+            self.disk.banner = Some(FreeUpBanner {
+                title: if self.lang.is_zh() {
+                    "已拦截保护路径".to_string()
+                } else {
+                    "PROTECTED PATH".to_string()
+                },
+                detail: if self.lang.is_zh() {
+                    "系统关键目录/根目录不允许删除，如需清理请进入浏览其内部安全文件".to_string()
+                } else {
+                    "Core OS/root paths cannot be deleted. Browse inside to manage safe items.".to_string()
+                },
+                kind: ToastKind::Warn,
+            });
+            return;
+        }
+
+        self.disk.pending_confirm = Some(DiskConfirmDeleteRequest {
+            kind,
+            paths: allowed,
+            total_bytes,
+            skipped_protected,
+        });
+    }
+
+    fn confirm_disk_delete(&mut self) {
+        let Some(req) = self.disk.pending_confirm.take() else {
+            return;
+        };
+        let zh = self.lang.is_zh();
+        if req.kind == DiskDeleteKind::EmptyTrash {
+            match empty_trash() {
+                Ok((n, freed)) => {
+                    if let Some(tc) = self
+                        .disk
+                        .categories
+                        .iter_mut()
+                        .find(|c| c.kind == StorageCategoryKind::Trash)
+                    {
+                        tc.items.clear();
+                        tc.size_bytes = 0;
+                    }
+                    let detail = if zh {
+                        format!("已清空废纸篓 {} 项（释放 {}）", n, format_storage_size(freed))
+                    } else {
+                        format!("Emptied {} item(s) from Trash ({})", n, format_storage_size(freed))
+                    };
+                    self.disk.banner = Some(FreeUpBanner {
+                        title: if zh { "✓ 已清空" } else { "✓ EMPTIED" }.to_string(),
+                        detail: detail.clone(),
+                        kind: ToastKind::Success,
+                    });
+                    self.show_toast(detail, ToastKind::Success);
+                }
+                Err(e) => {
+                    self.disk.banner = Some(FreeUpBanner {
+                        title: if zh { "清空失败" } else { "FAILED" }.to_string(),
+                        detail: e.clone(),
+                        kind: ToastKind::Warn,
+                    });
+                    self.show_toast(e, ToastKind::Warn);
+                }
+            }
+            return;
+        }
+        let mut ok_count = 0usize;
+        let mut last_err: Option<String> = None;
+        let mut removed_set = HashSet::new();
+
+        for p in &req.paths {
+            let res = match req.kind {
+                DiskDeleteKind::Trash => move_to_trash(std::path::Path::new(p)).map(|_| ()),
+                DiskDeleteKind::Permanent | DiskDeleteKind::EmptyTrash => {
+                    delete_permanently(std::path::Path::new(p))
+                }
+            };
+            match res {
+                Ok(()) => {
+                    ok_count += 1;
+                    removed_set.insert(p.clone());
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        if ok_count > 0 {
+            self.disk.checked_paths.retain(|p| !removed_set.contains(p));
+            self.disk.dev_junk.retain(|j| !removed_set.contains(&j.path));
+            self.disk.large_files.retain(|f| !removed_set.contains(&f.path));
+            self.disk.browse_items.retain(|b| !removed_set.contains(&b.path));
+            for cat in &mut self.disk.categories {
+                let before = cat.items.len();
+                cat.items.retain(|it| !removed_set.contains(&it.path));
+                if cat.items.len() != before && cat.kind != StorageCategoryKind::SystemData {
+                    cat.size_bytes = cat.items.iter().map(|i| i.size_bytes).sum();
+                }
+            }
+            if self.disk.tab == DiskModalTab::SystemFiles {
+                start_system_scan(&self.disk.tx, &mut self.disk.sys_scanning);
+            }
+            if self
+                .disk
+                .inspect
+                .as_ref()
+                .map(|i| removed_set.contains(&i.path))
+                .unwrap_or(false)
+            {
+                self.disk.inspect = None;
+            }
+            let detail = match (zh, req.kind) {
+                (true, DiskDeleteKind::Trash) => {
+                    format!("已移至废纸篓 {} 项 (~{})", ok_count, format_bytes_human(req.total_bytes))
+                }
+                (true, DiskDeleteKind::Permanent | DiskDeleteKind::EmptyTrash) => {
+                    format!("已永久删除 {} 项 (~{})", ok_count, format_bytes_human(req.total_bytes))
+                }
+                (false, DiskDeleteKind::Trash) => {
+                    format!("Moved {} item(s) to Trash (~{})", ok_count, format_bytes_human(req.total_bytes))
+                }
+                (false, DiskDeleteKind::Permanent | DiskDeleteKind::EmptyTrash) => {
+                    format!("Deleted {} item(s) permanently (~{})", ok_count, format_bytes_human(req.total_bytes))
+                }
+            };
+            let title = if zh { "✓ 操作完成" } else { "✓ DONE" }.to_string();
+            self.disk.banner = Some(FreeUpBanner {
+                title: title.clone(),
+                detail: if let Some(err) = last_err {
+                    format!("{} · {}", detail, err)
+                } else {
+                    detail.clone()
+                },
+                kind: ToastKind::Success,
+            });
+            self.show_toast(format!("{} · {}", title, detail), ToastKind::Success);
+        } else if let Some(err) = last_err {
+            self.disk.banner = Some(FreeUpBanner {
+                title: if zh { "操作失败/无权限" } else { "FAILED" }.to_string(),
+                detail: err.clone(),
+                kind: ToastKind::Warn,
+            });
+            self.show_toast(err, ToastKind::Warn);
+        }
+    }
+
+    fn commit_disk_rename(&mut self) {
+        let Some(target) = self.disk.rename_target.take() else {
+            return;
+        };
+        let new_name = self.disk.rename_input.trim().to_string();
+        self.disk.rename_input.clear();
+        match rename_entry(std::path::Path::new(&target), &new_name) {
+            Ok(dest) => {
+                if self.disk.tab == DiskModalTab::Browser {
+                    let cur = self.disk.browse_dir.clone();
+                    self.disk.load_browser_dir(cur);
+                }
+                self.disk.banner = Some(FreeUpBanner {
+                    title: if self.lang.is_zh() { "✓ 已重命名" } else { "✓ RENAMED" }.to_string(),
+                    detail: dest.file_name().and_then(|n| n.to_str()).unwrap_or(&new_name).to_string(),
+                    kind: ToastKind::Success,
+                });
+            }
+            Err(e) => {
+                self.disk.banner = Some(FreeUpBanner {
+                    title: if self.lang.is_zh() { "重命名失败" } else { "RENAME FAILED" }.to_string(),
+                    detail: e,
+                    kind: ToastKind::Warn,
+                });
             }
         }
     }

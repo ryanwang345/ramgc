@@ -40,7 +40,11 @@ impl DiskCollector {
         }
     }
 
-    pub fn sample(&mut self, iohid_ssd_temp: Option<f32>) -> DiskMetrics {
+    pub fn sample(
+        &mut self,
+        iohid_ssd_temp: Option<f32>,
+        ssd_power_watts: Option<f32>,
+    ) -> DiskMetrics {
         let (used_bytes, total_bytes) = read_disk_capacity();
         let (cur_read, cur_write) = read_total_disk_io_bytes();
         let now = Instant::now();
@@ -79,6 +83,7 @@ impl DiskCollector {
             read_bytes_per_sec: read_bps,
             write_bytes_per_sec: write_bps,
             ssd_temp_c: self.cached_health.temp_c,
+            ssd_power_watts,
             ssd_health_pct: self.cached_health.health_pct,
             ssd_tbw_tb: self.cached_health.tbw_tb,
             smart_status: self.cached_health.smart_status.clone(),

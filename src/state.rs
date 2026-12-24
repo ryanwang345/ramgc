@@ -85,6 +85,8 @@ pub struct DiskMetrics {
     pub read_bytes_per_sec: f64,
     pub write_bytes_per_sec: f64,
     pub ssd_temp_c: Option<f32>,
+    /// Real-time NAND SSD power consumption in Watts (`AppleSMC` `PH*R` rails / Linux NVMe `hwmon`)
+    pub ssd_power_watts: Option<f32>,
     pub ssd_health_pct: Option<u8>,
     pub ssd_tbw_tb: Option<f64>,
     pub smart_status: Option<String>,
@@ -235,12 +237,35 @@ pub struct FanInfo {
     pub min_rpm: Option<f32>,
     pub max_rpm: Option<f32>,
     pub target_rpm: Option<f32>,
+    /// Real hardware PWM duty cycle in percent (0..=100), e.g. AppleSMC `F0Dc` or Linux `pwm1`.
+    pub duty_pct: Option<f32>,
+    /// Fan's own electrical power draw in Watts (measured if hardware sensor exists, else affinity-law estimate).
+    pub power_watts: Option<f32>,
+    /// True when `power_watts` is estimated from PWM/RPM rather than read from a dedicated power rail sensor.
+    pub power_is_estimated: bool,
     pub manual_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FanMetrics {
     pub fans: Vec<FanInfo>,
+}
+
+impl FanMetrics {
+    /// Total power draw across all detected fans: `(sum_watts, any_estimated)`.
+    pub fn total_power_watts(&self) -> Option<(f32, bool)> {
+        let mut sum = 0.0f32;
+        let mut any = false;
+        let mut any_est = false;
+        for f in &self.fans {
+            if let Some(w) = f.power_watts {
+                sum += w.max(0.0);
+                any = true;
+                any_est |= f.power_is_estimated;
+            }
+        }
+        any.then_some((sum, any_est))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -261,11 +286,259 @@ pub struct NetMetrics {
     pub interfaces: Vec<NetInterfaceInfo>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WifiStatus {
+    pub interface: String,
+    pub connected: bool,
+    pub ssid: Option<String>,
+    pub phy_mode: Option<String>,
+    pub channel: Option<String>,
+    pub security: Option<String>,
+    pub signal_dbm: Option<i32>,
+    pub noise_dbm: Option<i32>,
+    pub tx_rate_mbps: Option<u32>,
+    pub mcs_index: Option<u8>,
+    pub gateway_ip: Option<String>,
+    pub subnet_mask: Option<String>,
+    pub dns_servers: Vec<String>,
+}
+
+impl WifiStatus {
+    /// Human-friendly Wi-Fi generation label (e.g. `Wi-Fi 6 (802.11ax)`).
+    pub fn wifi_gen_label(&self) -> Option<String> {
+        let phy = self.phy_mode.as_deref()?;
+        if phy.contains("be") {
+            Some(format!("Wi-Fi 7 ({})", phy))
+        } else if phy.contains("ax") {
+            Some(format!("Wi-Fi 6 ({})", phy))
+        } else if phy.contains("ac") {
+            Some(format!("Wi-Fi 5 ({})", phy))
+        } else if phy.contains("n") {
+            Some(format!("Wi-Fi 4 ({})", phy))
+        } else {
+            Some(phy.to_string())
+        }
+    }
+
+    /// Signal-to-noise ratio in dB when both readings are available.
+    pub fn snr_db(&self) -> Option<i32> {
+        match (self.signal_dbm, self.noise_dbm) {
+            (Some(s), Some(n)) => Some((s - n).max(0)),
+            _ => None,
+        }
+    }
+
+    /// Signal strength normalized to `0.0..=1.0` (`-90 dBm -> 0%`, `-35 dBm -> 100%`).
+    pub fn signal_ratio(&self) -> Option<f64> {
+        let s = self.signal_dbm?;
+        Some(((s + 90) as f64 / 55.0).clamp(0.0, 1.0))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LanDevice {
+    pub ip: String,
+    pub mac: String,
+    pub interface: String,
+    pub is_self: bool,
+    pub is_gateway: bool,
+    pub is_private_mac: bool,
+    pub is_permanent: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum StorageCategoryKind {
+    Applications,
+    Developer,
+    Documents,
+    ICloudDrive,
+    Mail,
+    Messages,
+    MusicCreation,
+    Photos,
+    Trash,
+    MacOs,
+    SystemData,
+}
+
+impl StorageCategoryKind {
+    pub const ALL: [StorageCategoryKind; 11] = [
+        Self::Applications,
+        Self::Developer,
+        Self::Documents,
+        Self::ICloudDrive,
+        Self::Mail,
+        Self::Messages,
+        Self::MusicCreation,
+        Self::Photos,
+        Self::Trash,
+        Self::MacOs,
+        Self::SystemData,
+    ];
+
+    pub fn ascii_glyph(self) -> &'static str {
+        match self {
+            Self::Applications => "A",
+            Self::Developer => "D",
+            Self::Documents => "F",
+            Self::ICloudDrive => "C",
+            Self::Mail => "M",
+            Self::Messages => "S",
+            Self::MusicCreation => "♪",
+            Self::Photos => "P",
+            Self::Trash => "T",
+            Self::MacOs => "⌘",
+            Self::SystemData => "≡",
+        }
+    }
+
+    pub fn title(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::Applications, true) => "应用程序",
+            (Self::Applications, false) => "Applications",
+            (Self::Developer, true) => "开发者",
+            (Self::Developer, false) => "Developer",
+            (Self::Documents, true) => "文稿与大文件",
+            (Self::Documents, false) => "Documents",
+            (Self::ICloudDrive, true) => "iCloud 云盘",
+            (Self::ICloudDrive, false) => "iCloud Drive",
+            (Self::Mail, true) => "邮件",
+            (Self::Mail, false) => "Mail",
+            (Self::Messages, true) => "信息",
+            (Self::Messages, false) => "Messages",
+            (Self::MusicCreation, true) => "音乐创作",
+            (Self::MusicCreation, false) => "Music Creation",
+            (Self::Photos, true) => "照片",
+            (Self::Photos, false) => "Photos",
+            (Self::Trash, true) => "废纸篓",
+            (Self::Trash, false) => "Trash",
+            (Self::MacOs, true) => "macOS",
+            (Self::MacOs, false) => "macOS",
+            (Self::SystemData, true) => "系统数据",
+            (Self::SystemData, false) => "System Data",
+        }
+    }
+
+    pub fn subtitle(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::Applications, true) => "移除不常用的应用程序与游戏（含 Steam）以释放存储空间。",
+            (Self::Applications, false) => "Remove applications and games (incl. Steam) you no longer need to free storage space.",
+            (Self::Developer, true) => "Xcode 缓存、模拟器、node_modules、Cargo target 与各类开发依赖。",
+            (Self::Developer, false) => "Xcode caches, simulators, node_modules, Cargo targets and developer artifacts.",
+            (Self::Documents, true) => "文稿、桌面与下载中的大体积文件和项目，可按大小或访问时间清理。",
+            (Self::Documents, false) => "Large files and folders across Documents, Desktop and Downloads.",
+            (Self::ICloudDrive, true) => "本地缓存的 iCloud 云盘文件与文件夹。",
+            (Self::ICloudDrive, false) => "Locally stored iCloud Drive documents and folders.",
+            (Self::Mail, true) => "邮件正文、缓存与附件存储数据。",
+            (Self::Mail, false) => "Cached mail messages and attachments.",
+            (Self::Messages, true) => "信息对话中的照片、视频与附件缓存。",
+            (Self::Messages, false) => "Photos, videos and attachments stored by Messages.",
+            (Self::MusicCreation, true) => "音乐、Logic Pro / GarageBand 音色库与音频项目。",
+            (Self::MusicCreation, false) => "Music, Logic Pro / GarageBand sound libraries and audio projects.",
+            (Self::Photos, true) => "图库与本地图片资源。",
+            (Self::Photos, false) => "Photo libraries and local images.",
+            (Self::Trash, true) => "废纸篓中的项目仍占用磁盘空间，可单独移出或一键清空。",
+            (Self::Trash, false) => "Items in Trash still occupy storage space. Delete or empty Trash to reclaim.",
+            (Self::MacOs, true) => "受系统完整性保护 (SIP) 的操作系统核心卷（只读浏览）。",
+            (Self::MacOs, false) => "Sealed macOS operating system volume protected by SIP (read-only).",
+            (Self::SystemData, true) => "缓存、日志、应用支持数据、容器、虚拟内存与其他未分类空间。",
+            (Self::SystemData, false) => "Caches, logs, Application Support, containers, VM and other uncategorized files.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageItemEntry {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub accessed_secs: Option<u64>,
+    pub modified_secs: Option<u64>,
+    pub is_dir: bool,
+    pub safety: FileSafety,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageCategoryData {
+    pub kind: StorageCategoryKind,
+    pub size_bytes: u64,
+    pub ready: bool,
+    pub items: Vec<StorageItemEntry>,
+    pub root_dir: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DevJunkEntry {
     pub path: String,
     pub kind: String,
     pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum FileSafety {
+    /// Safe to clean/remove (caches, logs, trash, temp, dev artifacts)
+    Safe,
+    /// User/app data — inspect carefully before removing
+    Caution,
+    /// Protected core OS path — read-only browsing, deletion blocked by vitals
+    SystemReadOnly,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LargeFileEntry {
+    pub path: String,
+    pub name: String,
+    pub category: String,
+    pub size_bytes: u64,
+    pub modified_secs: Option<u64>,
+    pub safety: FileSafety,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SystemFileEntry {
+    pub path: String,
+    pub label: String,
+    pub label_zh: String,
+    pub scope: String, // "USER" | "SYS"
+    pub size_bytes: u64,
+    pub size_known: bool,
+    pub safety: FileSafety,
+    pub exists: bool,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DirItemEntry {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub is_hidden: bool,
+    pub size_bytes: u64,
+    /// False for directories whose recursive size hasn't been calculated yet
+    pub size_known: bool,
+    pub modified_secs: Option<u64>,
+    pub mode: u32,
+    pub safety: FileSafety,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileInspectInfo {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub symlink_target: Option<String>,
+    pub size_bytes: u64,
+    pub item_count: Option<u64>,
+    pub modified_secs: Option<u64>,
+    pub created_secs: Option<u64>,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub safety: FileSafety,
+    pub is_readonly: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -332,7 +605,9 @@ impl<T: Copy> RingHistory<T> {
 pub struct TelemetryHistory {
     pub cpu: RingHistory<(f32, f32, f32)>,
     pub gpu: RingHistory<(f32, f32, f32)>,
+    pub gpu_mem: RingHistory<f32>,
     pub net: RingHistory<(f64, f64)>,
+    pub per_core: Vec<RingHistory<f32>>,
 }
 
 impl TelemetryHistory {
@@ -340,7 +615,9 @@ impl TelemetryHistory {
         Self {
             cpu: RingHistory::new((0.0, 0.0, 0.0)),
             gpu: RingHistory::new((0.0, 0.0, 0.0)),
+            gpu_mem: RingHistory::new(0.0),
             net: RingHistory::new((0.0, 0.0)),
+            per_core: Vec::new(),
         }
     }
 
@@ -352,8 +629,37 @@ impl TelemetryHistory {
             snap.gpu.render_pct,
             snap.gpu.tiler_pct,
         ));
+        let mem_denom = snap
+            .gpu
+            .alloc_mem_bytes
+            .max(snap.gpu.in_use_mem_bytes)
+            .max(1) as f64;
+        let mem_pct = ((snap.gpu.in_use_mem_bytes as f64 / mem_denom) * 100.0).clamp(0.0, 100.0) as f32;
+        self.gpu_mem.push(mem_pct);
         self.net
             .push((snap.net.down_bytes_per_sec, snap.net.up_bytes_per_sec));
+        let n_cores = snap.cpu.per_core_pct.len();
+        if self.per_core.len() != n_cores {
+            self.per_core = (0..n_cores).map(|_| RingHistory::new(0.0)).collect();
+        }
+        for (ring, &pct) in self.per_core.iter_mut().zip(snap.cpu.per_core_pct.iter()) {
+            ring.push(pct.clamp(0.0, 100.0));
+        }
+    }
+
+    pub fn gpu_mem_ordered(&self) -> [f32; HISTORY_LEN] {
+        let mut out = [0.0; HISTORY_LEN];
+        self.gpu_mem.copy_ordered(&mut out);
+        out
+    }
+
+    pub fn copy_core_ordered(&self, idx: usize, fallback_pct: f32, out: &mut [f32; HISTORY_LEN]) {
+        if let Some(ring) = self.per_core.get(idx) {
+            ring.copy_ordered(out);
+        } else {
+            out.fill(0.0);
+            out[HISTORY_LEN - 1] = fallback_pct.clamp(0.0, 100.0);
+        }
     }
 
     pub fn cpu_ordered(&self) -> [(f32, f32, f32); HISTORY_LEN] {
@@ -393,6 +699,34 @@ pub fn format_gb_decimal(bytes: u64) -> String {
     }
 }
 
+/// Apple macOS Storage Settings decimal (SI base-1000) formatter:
+/// e.g. `116.12 GB`, `86.71 GB`, `999 MB`, `985.1 MB`, `35.5 MB`, `2 MB`, `512 KB`.
+pub fn format_storage_size(bytes: u64) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    const TB: f64 = 1_000_000_000_000.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        let g = b / GB;
+        let s = format!("{:.2}", g);
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        format!("{} GB", trimmed)
+    } else if b >= MB {
+        let s = format!("{:.1}", b / MB);
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        format!("{} MB", trimmed)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else if bytes == 0 {
+        "Zero KB".to_string()
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
 pub fn format_gib(bytes: u64) -> String {
     let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     if gib >= 1.0 {
@@ -400,6 +734,91 @@ pub fn format_gib(bytes: u64) -> String {
     } else {
         let mib = bytes as f64 / (1024.0 * 1024.0);
         format!("{:.0} MB", mib)
+    }
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        if b >= 100.0 * MB {
+            format!("{:.0} MB", b / MB)
+        } else {
+            format!("{:.1} MB", b / MB)
+        }
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+pub fn format_bytes_short(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.1}T", b / TB)
+    } else if b >= GB {
+        format!("{:.1}G", b / GB)
+    } else if b >= MB {
+        format!("{:.0}M", b / MB)
+    } else if b >= KB {
+        format!("{:.0}K", b / KB)
+    } else {
+        format!("{}B", bytes)
+    }
+}
+
+pub fn format_unix_mode(mode: u32, is_dir: bool, is_symlink: bool) -> String {
+    let kind = if is_symlink {
+        'l'
+    } else if is_dir {
+        'd'
+    } else {
+        '-'
+    };
+    let mut s = String::with_capacity(10);
+    s.push(kind);
+    for shift in [6, 3, 0] {
+        let bits = (mode >> shift) & 0o7;
+        s.push(if bits & 0o4 != 0 { 'r' } else { '-' });
+        s.push(if bits & 0o2 != 0 { 'w' } else { '-' });
+        s.push(if bits & 0o1 != 0 { 'x' } else { '-' });
+    }
+    s
+}
+
+pub fn format_unix_date(secs: Option<u64>, short: bool) -> String {
+    let Some(ts) = secs else {
+        return "-".to_string();
+    };
+    let t = ts as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    if !ok {
+        return "-".to_string();
+    }
+    if short {
+        format!("{:02}-{:02}", tm.tm_mon + 1, tm.tm_mday)
+    } else {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        )
     }
 }
 
@@ -462,6 +881,30 @@ pub fn format_minutes(mins: u32) -> String {
         format!("{}h{:02}m", h, m)
     } else {
         format!("{}m", m)
+    }
+}
+
+/// Format power consumption in Watts with uniform `0.01W` (10 mW) precision.
+pub fn format_watts(watts: f32) -> String {
+    format!("{:.2}W", watts.max(0.0))
+}
+
+/// Reconcile `Other` power at `0.01W` display precision so `CPU + GPU + SSD + Other == Total` holds exactly.
+pub fn calc_other_watts_precise(total_w: f32, cpu_w: f32, gpu_w: f32, ssd_w: f32) -> f32 {
+    let r2 = |v: f32| (v.max(0.0) * 100.0).round() / 100.0;
+    (r2(total_w) - r2(cpu_w) - r2(gpu_w) - r2(ssd_w)).max(0.0)
+}
+
+pub fn format_ssd_watts(watts: f32) -> String {
+    format_watts(watts)
+}
+
+/// Format fan power consumption, prefixing `~` when estimated from PWM/RPM physics.
+pub fn format_fan_watts(watts: f32, estimated: bool) -> String {
+    if estimated {
+        format!("~{:.2}W", watts.max(0.0))
+    } else {
+        format_watts(watts)
     }
 }
 

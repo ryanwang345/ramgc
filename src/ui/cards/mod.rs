@@ -253,6 +253,40 @@ pub(super) fn card_block<'a>(
     block
 }
 
+pub(super) fn card_block_line<'a>(
+    title: &'a str,
+    right_badge: Option<Line<'a>>,
+    theme: &Theme,
+    focused: bool,
+) -> Block<'a> {
+    let border_color = if focused {
+        theme.border_focus
+    } else {
+        theme.border
+    };
+    let title_color = if focused {
+        theme.border_focus
+    } else {
+        theme.text_primary
+    };
+    let mut block = Block::default()
+        .title(Span::styled(
+            format!(" {} ", title),
+            Style::default()
+                .fg(title_color)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme.card_bg))
+        .padding(Padding::horizontal(1));
+    if let Some(badge) = right_badge {
+        block = block.title_top(badge.alignment(Alignment::Right));
+    }
+    block
+}
+
 fn render_legend_row(
     f: &mut Frame,
     area: Rect,

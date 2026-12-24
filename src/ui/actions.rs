@@ -1,4 +1,4 @@
-use crate::state::ProcessEntry;
+use crate::state::{ProcessEntry, StorageCategoryKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -101,6 +101,86 @@ pub enum SortMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskModalTab {
+    Storage,
+    DevCache,
+    LargeFiles,
+    SystemFiles,
+    Browser,
+}
+
+impl DiskModalTab {
+    pub const ALL: [DiskModalTab; 5] = [
+        DiskModalTab::Storage,
+        DiskModalTab::DevCache,
+        DiskModalTab::LargeFiles,
+        DiskModalTab::SystemFiles,
+        DiskModalTab::Browser,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Storage => Self::DevCache,
+            Self::DevCache => Self::LargeFiles,
+            Self::LargeFiles => Self::SystemFiles,
+            Self::SystemFiles => Self::Browser,
+            Self::Browser => Self::Storage,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Storage => Self::Browser,
+            Self::DevCache => Self::Storage,
+            Self::LargeFiles => Self::DevCache,
+            Self::SystemFiles => Self::LargeFiles,
+            Self::Browser => Self::SystemFiles,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSortMode {
+    Size,
+    Name,
+    Modified,
+    Kind,
+}
+
+impl FileSortMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Size => Self::Name,
+            Self::Name => Self::Modified,
+            Self::Modified => Self::Kind,
+            Self::Kind => Self::Size,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskDeleteKind {
+    Trash,
+    Permanent,
+    EmptyTrash,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetModalTab {
+    WifiDevices,
+    Ports,
+}
+
+impl NetModalTab {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::WifiDevices => Self::Ports,
+            Self::Ports => Self::WifiDevices,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAction {
     // Global / Main Dashboard
     OpenCpu,
@@ -139,14 +219,41 @@ pub enum UiAction {
     RamSelectAllVisible,
     RamSelectRow(usize, bool), // (visible_index, clicked_checkbox)
 
-    // Disk Detail Modal
+    // Disk Detail & Apple-Style Full Storage / File Manager Modal
+    DiskSetTab(DiskModalTab),
+    DiskOpenCategory(StorageCategoryKind),
+    DiskCloseCategory,
+    DiskEmptyTrash,
+    DiskOpenCategoryRoot,
+    DiskBreadcrumbJump(usize),
     DiskRescan,
-    DiskSelectRow(usize),
+    DiskSelectRow(usize, bool), // (visible_index, clicked_checkbox)
+    DiskOpenVolume(usize),
+    DiskToggleCheck,
+    DiskSelectAll,
+    DiskCycleSort,
+    DiskCycleMinSize,
+    DiskToggleHidden,
+    DiskStartFilter,
+    DiskStartRename,
+    DiskCalcSizes,
+    DiskParentDir,
+    DiskJumpRoot(usize),
+    DiskOpenOrInspect,
+    DiskBrowseSelected,
+    DiskCloseInspect,
+    DiskRevealFinder,
+    DiskRequestTrash,
+    DiskRequestDelete,
+    DiskConfirmOk,
+    DiskConfirmCancel,
 
-    // Net & Ports Modal
+    // Net, Wi-Fi Devices & Ports Modal
+    NetSetTab(NetModalTab),
     NetTermPort,
     NetRefresh,
     NetSelectPort(usize),
+    NetSelectDevice(usize),
 
     // Smart Fan & Cooling Control Modal
     FanSetAuto,
