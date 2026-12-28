@@ -158,7 +158,7 @@ pub fn render_dashboard(
     let body = outer[2];
     let footer = outer[3];
 
-    if force_compact || body.height < 22 || body.width < 30 {
+    if force_compact || body.height < 22 || body.width < 30 || (is_narrow && body.height < 35) {
         render_compact_hud(f, body, snap, periph, theme, lang, focus, hits);
         render_footer(f, footer, theme, lang, paused, toast, hits);
         return;

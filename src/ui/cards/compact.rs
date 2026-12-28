@@ -613,36 +613,66 @@ pub(super) fn render_compact_hud(
         hits.push(r, UiAction::OpenBluetooth);
     }
 
-    // Individual connected/nearby Bluetooth device rows as space permits
+    // Individual connected/nearby/battery-reporting Bluetooth device rows as space permits
     if let Some(bt) = periph.bluetooth {
         let reserve_for_io = if periph.io_devices.is_some() { 2u16 } else { 1u16 };
-        for d in bt.devices.iter().filter(|d| d.connected || d.rssi_dbm.is_some()) {
+        for d in bt
+            .devices
+            .iter()
+            .filter(|d| d.connected || d.rssi_dbm.is_some() || d.battery_summary().is_some())
+        {
             if bottom.saturating_sub(y) <= reserve_for_io {
                 break;
             }
             if let Some(r) = next_row(&mut y) {
-                let (dot, dc) = if d.connected { ("● ", theme.green) } else { ("◐ ", theme.teal) };
-                let metric = if let Some(hz) = d.polling_hz() {
-                    format!("{}Hz", hz)
-                } else if let Some(b) = d.battery_summary() {
-                    b
-                } else if let Some(rssi) = d.rssi_dbm {
-                    format!("{}dBm", rssi)
+                let (dot, dc) = if d.connected {
+                    ("● ", theme.green)
+                } else if d.rssi_dbm.is_some() {
+                    ("◐ ", theme.teal)
                 } else {
-                    String::new()
+                    ("◔ ", theme.amber)
                 };
-                let max_name = r.width.saturating_sub(7 + display_width(&metric) + 1);
-                let line = Line::from(vec![
+                let (metric, mc) = if let Some(b) = d.battery_summary() {
+                    let min_pct = [d.battery_main, d.battery_left, d.battery_right, d.battery_case]
+                        .into_iter()
+                        .flatten()
+                        .min();
+                    let c = match min_pct {
+                        Some(p) if p >= 50 => theme.green,
+                        Some(p) if p >= 20 => theme.amber,
+                        _ => theme.red,
+                    };
+                    (b, c)
+                } else if let Some(rssi) = d.rssi_dbm {
+                    (format!("{}dBm", rssi), dc)
+                } else if let Some(hz) = d.polling_hz() {
+                    (format!("{}Hz", hz), theme.teal)
+                } else {
+                    (String::new(), theme.text_muted)
+                };
+                let max_name = r.width.saturating_sub(4 + display_width(&metric) + 1);
+                let left_line = Line::from(vec![
                     Span::raw("  "),
                     Span::styled(dot, Style::default().fg(dc).add_modifier(Modifier::BOLD)),
                     Span::styled(
                         truncate_to_width(&d.name, max_name),
                         Style::default().fg(if d.connected { theme.text_primary } else { theme.text_muted }),
                     ),
-                    Span::raw(" "),
-                    Span::styled(metric, Style::default().fg(dc)),
                 ]);
-                f.render_widget(Paragraph::new(line), r);
+                let mw = display_width(&metric).min(r.width.saturating_sub(4));
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Min(6), Constraint::Length(mw)])
+                    .split(r);
+                f.render_widget(Paragraph::new(left_line), cols[0]);
+                f.render_widget(
+                    Paragraph::new(Span::styled(
+                        metric,
+                        Style::default().fg(mc).add_modifier(Modifier::BOLD),
+                    ))
+                    .alignment(Alignment::Right),
+                    cols[1],
+                );
                 hits.push(r, UiAction::OpenBluetooth);
             }
         }
@@ -682,9 +712,14 @@ pub(super) fn render_compact_hud(
         for d in io.devices.iter().filter(|d| d.connected) {
             if let Some(r) = next_row(&mut y) {
                 let kind_lbl = d.kind.label(zh);
-                let spec = truncate_to_width(&d.speed_or_spec, 11);
-                let prefix_w = 4 + display_width(kind_lbl) + 1 + display_width(&spec) + 1;
+                let spec = truncate_to_width(&d.speed_or_spec, 12);
+                let sw = display_width(&spec).min(r.width.saturating_sub(10));
+                let prefix_w = 4 + display_width(kind_lbl) + 1 + sw + 1;
                 let max_name = r.width.saturating_sub(prefix_w);
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Min(8), Constraint::Length(sw)])
+                    .split(r);
                 f.render_widget(
                     Paragraph::new(Line::from(vec![
                         Span::raw("  "),
@@ -694,10 +729,13 @@ pub(super) fn render_compact_hud(
                             truncate_to_width(&d.name, max_name),
                             Style::default().fg(theme.text_primary),
                         ),
-                        Span::raw(" "),
-                        Span::styled(spec, Style::default().fg(theme.teal)),
                     ])),
-                    r,
+                    cols[0],
+                );
+                f.render_widget(
+                    Paragraph::new(Span::styled(spec, Style::default().fg(theme.teal)))
+                        .alignment(Alignment::Right),
+                    cols[1],
                 );
                 hits.push(r, UiAction::OpenIo);
             } else {

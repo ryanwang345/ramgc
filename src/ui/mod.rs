@@ -60,8 +60,9 @@ use process_ops::{
     apply_batch_signal, fill_browse_indices, fill_junk_indices, fill_large_indices,
     fill_storage_item_indices, fill_sys_indices, fill_visible_proc_indices,
     resolve_ram_signal_targets, start_bluetooth_scan, start_dir_size_calc, start_io_scan,
-    start_junk_scan, start_large_scan, start_storage_scan, start_system_scan, start_wifi_scan,
-    toggle_check_at, toggle_check_group_at, DiskScanMsg, WifiScanResult,
+    start_junk_scan, start_large_scan, start_net_probe, start_storage_scan, start_system_scan,
+    start_wifi_scan, toggle_check_at, toggle_check_group_at, DiskScanMsg, NetProbeResult,
+    WifiScanResult,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::TableState;
@@ -425,6 +426,7 @@ impl Default for FanUiState {
 /// State owned by the Network, Wi-Fi Devices, Listening Ports, Bluetooth & I/O modal (`[n]` / `[b]` / `[i]`).
 struct NetModalState {
     tab: NetModalTab,
+    chart_expanded: bool,
     wifi: Option<WifiStatus>,
     devices: Vec<LanDevice>,
     device_table_state: TableState,
@@ -435,6 +437,10 @@ struct NetModalState {
     last_wifi_ip: String,
     tx: mpsc::Sender<WifiScanResult>,
     rx: mpsc::Receiver<WifiScanResult>,
+    probing: bool,
+    last_net_probe: Option<Instant>,
+    probe_tx: mpsc::Sender<NetProbeResult>,
+    probe_rx: mpsc::Receiver<NetProbeResult>,
     bluetooth: Option<BluetoothSnapshot>,
     bt_table_state: TableState,
     selected_bt: usize,
@@ -456,10 +462,12 @@ struct NetModalState {
 impl NetModalState {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
+        let (probe_tx, probe_rx) = mpsc::channel();
         let (bt_tx, bt_rx) = mpsc::channel();
         let (io_tx, io_rx) = mpsc::channel();
         Self {
             tab: NetModalTab::WifiDevices,
+            chart_expanded: false,
             wifi: None,
             devices: Vec::new(),
             device_table_state: TableState::default(),
@@ -470,6 +478,10 @@ impl NetModalState {
             last_wifi_ip: String::new(),
             tx,
             rx,
+            probing: false,
+            last_net_probe: None,
+            probe_tx,
+            probe_rx,
             bluetooth: None,
             bt_table_state: TableState::default(),
             selected_bt: 0,
@@ -656,6 +668,16 @@ impl TuiApp {
             self.dirty = true;
         }
         while let Ok((wifi, devices, done)) = self.net_modal.rx.try_recv() {
+            if let Some(ref w) = wifi {
+                if let Some(rssi) = w.signal_dbm {
+                    if (-110..=-15).contains(&rssi) && self.history.latest_probe.wifi_rssi_dbm.is_none() {
+                        self.history.wifi_rssi.push(rssi as i16);
+                        self.history.latest_probe.wifi_rssi_dbm = Some(rssi);
+                        self.history.latest_probe.wifi_noise_dbm = w.noise_dbm;
+                        self.history.latest_probe.wifi_tx_mbps = w.tx_rate_mbps;
+                    }
+                }
+            }
             if wifi.is_some() {
                 self.net_modal.wifi = wifi;
             }
@@ -664,10 +686,45 @@ impl TuiApp {
                 self.net_modal.scanned = true;
                 self.net_modal.scanning = false;
             }
+            // Kick off immediate latency + RF probe as soon as gateway/DNS info lands!
+            if !self.net_modal.probing && self.net_modal.last_net_probe.is_none() {
+                self.net_modal.last_net_probe = Some(Instant::now());
+                let gw = self.net_modal.wifi.as_ref().and_then(|w| w.gateway_ip.clone());
+                let dns = self
+                    .net_modal
+                    .wifi
+                    .as_ref()
+                    .map(|w| w.dns_servers.clone())
+                    .unwrap_or_default();
+                start_net_probe(
+                    &self.net_modal.probe_tx,
+                    &mut self.net_modal.probing,
+                    self.snapshot.net.local_ip.clone(),
+                    self.snapshot.net.primary_iface.clone(),
+                    gw,
+                    dns,
+                );
+            }
             self.net_modal.selected_device = self
                 .net_modal
                 .selected_device
                 .min(self.net_modal.devices.len().saturating_sub(1));
+            self.dirty = true;
+        }
+        while let Ok((probe_sample, wan_target)) = self.net_modal.probe_rx.try_recv() {
+            self.net_modal.probing = false;
+            if let Some(ref mut w) = self.net_modal.wifi {
+                if probe_sample.wifi_rssi_dbm.is_some() {
+                    w.signal_dbm = probe_sample.wifi_rssi_dbm;
+                }
+                if probe_sample.wifi_noise_dbm.is_some() {
+                    w.noise_dbm = probe_sample.wifi_noise_dbm;
+                }
+                if probe_sample.wifi_tx_mbps.is_some() {
+                    w.tx_rate_mbps = probe_sample.wifi_tx_mbps;
+                }
+            }
+            self.history.push_net_probe(probe_sample, Some(&wan_target));
             self.dirty = true;
         }
         while let Ok(bt_opt) = self.net_modal.bt_rx.try_recv() {
@@ -995,6 +1052,8 @@ impl TuiApp {
             ActiveModal::NetDetail => {
                 let net_ctx = NetModalContext {
                     tab: self.net_modal.tab,
+                    history: &self.history,
+                    chart_expanded: self.net_modal.chart_expanded,
                     wifi: self.net_modal.wifi.as_ref(),
                     devices: &self.net_modal.devices,
                     scanning: self.net_modal.scanning,
@@ -1549,6 +1608,16 @@ impl TuiApp {
                 None
             }
             KeyCode::Char('r') => Some(UiAction::NetRefresh),
+            KeyCode::Char('g') | KeyCode::Tab
+                if matches!(self.net_modal.tab, NetModalTab::WifiDevices | NetModalTab::Ports) =>
+            {
+                Some(UiAction::NetToggleView)
+            }
+            KeyCode::Char('z')
+                if matches!(self.net_modal.tab, NetModalTab::WifiDevices | NetModalTab::Ports) =>
+            {
+                Some(UiAction::NetToggleChartZoom)
+            }
             KeyCode::Char('k') => match self.net_modal.tab {
                 NetModalTab::Ports => Some(UiAction::NetTermPort),
                 NetModalTab::WifiDevices => {
@@ -2214,6 +2283,24 @@ impl TuiApp {
                         }
                     }
                     NetModalTab::WifiDevices | NetModalTab::Ports => {
+                        if !self.net_modal.probing {
+                            self.net_modal.last_net_probe = Some(Instant::now());
+                            let gw = self.net_modal.wifi.as_ref().and_then(|w| w.gateway_ip.clone());
+                            let dns = self
+                                .net_modal
+                                .wifi
+                                .as_ref()
+                                .map(|w| w.dns_servers.clone())
+                                .unwrap_or_default();
+                            start_net_probe(
+                                &self.net_modal.probe_tx,
+                                &mut self.net_modal.probing,
+                                self.snapshot.net.local_ip.clone(),
+                                self.snapshot.net.primary_iface.clone(),
+                                gw,
+                                dns,
+                            );
+                        }
                         if !self.net_modal.scanning {
                             let cached_ssid = self.net_modal.wifi.as_ref().and_then(|w| w.ssid.clone());
                             let cached_mcs = self.net_modal.wifi.as_ref().and_then(|w| w.mcs_index);
@@ -2228,6 +2315,34 @@ impl TuiApp {
                         }
                     }
                 }
+            }
+            UiAction::NetToggleView => {
+                match self.net_modal.tab {
+                    NetModalTab::WifiDevices => {
+                        self.collector.update_in_place(&mut self.snapshot, true);
+                        self.net_modal.tab = NetModalTab::Ports;
+                        self.selected_port = 0;
+                    }
+                    NetModalTab::Ports => {
+                        self.net_modal.tab = NetModalTab::WifiDevices;
+                        if !self.net_modal.scanning && !self.net_modal.scanned {
+                            let cached_ssid = self.net_modal.wifi.as_ref().and_then(|w| w.ssid.clone());
+                            let cached_mcs = self.net_modal.wifi.as_ref().and_then(|w| w.mcs_index);
+                            start_wifi_scan(
+                                &self.net_modal.tx,
+                                &mut self.net_modal.scanning,
+                                self.snapshot.net.local_ip.clone(),
+                                self.snapshot.net.primary_iface.clone(),
+                                cached_ssid,
+                                cached_mcs,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            UiAction::NetToggleChartZoom => {
+                self.net_modal.chart_expanded = !self.net_modal.chart_expanded;
             }
             UiAction::NetSelectPort(idx) => {
                 if idx < self.snapshot.listening_ports.len() {
@@ -2901,6 +3016,32 @@ impl TuiApp {
 
         self.history.push(&self.snapshot);
         self.dirty = true;
+
+        // Continuous lightweight (~1.2s) background network latency & RF signal probe for live waveforms
+        if !self.net_modal.probing
+            && self
+                .net_modal
+                .last_net_probe
+                .map(|t| t.elapsed() >= Duration::from_millis(1200))
+                .unwrap_or(true)
+        {
+            self.net_modal.last_net_probe = Some(Instant::now());
+            let gw = self.net_modal.wifi.as_ref().and_then(|w| w.gateway_ip.clone());
+            let dns = self
+                .net_modal
+                .wifi
+                .as_ref()
+                .map(|w| w.dns_servers.clone())
+                .unwrap_or_default();
+            start_net_probe(
+                &self.net_modal.probe_tx,
+                &mut self.net_modal.probing,
+                self.snapshot.net.local_ip.clone(),
+                self.snapshot.net.primary_iface.clone(),
+                gw,
+                dns,
+            );
+        }
 
         // Lightweight periodic background refresh of dashboard peripheral tables
         if !self.net_modal.bt_scanning

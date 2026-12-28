@@ -1,9 +1,10 @@
 //! Cross-platform Bluetooth controller & device telemetry collector (zero sudo required).
 //!
 //! - **macOS**: parses `system_profiler -json SPBluetoothDataType` (~100ms) for controller state,
-//!   connected/paired/nearby devices, RSSI, firmware, serials, services & battery levels when
-//!   exposed by macOS, and enriches connected BLE HID peripherals with live `ReportInterval`
-//!   (polling rate in Hz) & `BatteryPercent` from `ioreg -c IOHIDUserDevice -r -l`.
+//!   connected/paired/nearby devices, RSSI, firmware, serials & services, enriches connected BLE
+//!   HID peripherals with live `ReportInterval` (polling rate in Hz) from `ioreg -c IOHIDUserDevice`,
+//!   and reads **real accessory battery percentages** from `/usr/bin/pmset -g accps` (~8ms — works
+//!   for third-party Logitech/ASUS/etc. BLE devices as well as AirPods Left/Right/Case!).
 //! - **Linux**: inspects `/sys/class/bluetooth/` and parses `bluetoothctl` output if available.
 
 use crate::state::{BluetoothController, BluetoothDevice, BluetoothSnapshot};
@@ -44,6 +45,20 @@ pub fn scan_bluetooth() -> Option<BluetoothSnapshot> {
                 apply_hid_extras(&mut snap.devices, &extras);
             }
         }
+
+        // Enrich Bluetooth accessory battery percentages via `/usr/bin/pmset -g accps` (~8ms).
+        if let Ok(batt_out) = std::process::Command::new("/usr/bin/pmset")
+            .args(["-g", "accps"])
+            .output()
+            .or_else(|_| std::process::Command::new("pmset").args(["-g", "accps"]).output())
+        {
+            if batt_out.status.success() {
+                let batt_text = String::from_utf8_lossy(&batt_out.stdout);
+                let acc_batts = parse_pmset_accps(&batt_text);
+                apply_accessory_batteries(&mut snap.devices, &acc_batts);
+            }
+        }
+
         sort_bt_devices(&mut snap.devices);
         Some(snap)
     }
@@ -287,7 +302,79 @@ pub fn parse_bluetooth_json(json_str: &str) -> Option<BluetoothSnapshot> {
     })
 }
 
-/// Order: Connected first, then nearby (disconnected with RSSI strongest first), then offline A–Z.
+/// Normalize Bluetooth names for resilient matching across MacRoman/UTF-8 smart quotes & spaces.
+pub fn canonical_bt_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Parsed battery reading from `/usr/bin/pmset -g accps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessoryBattery {
+    pub raw_name: String,
+    pub pct: u8,
+}
+
+/// Parse `/usr/bin/pmset -g accps` lines like:
+/// ` -MX Anywhere 3S (id=59840952)	25%; `
+/// ` -Xiaochen’s AirPods Pro #2 Case (id=54860251)	87%; discharging present: true`
+pub fn parse_pmset_accps(output: &str) -> Vec<AccessoryBattery> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(after_dash) = trimmed.strip_prefix('-') else {
+            continue;
+        };
+        let Some((name_part, rest)) = after_dash.split_once('\t') else {
+            continue;
+        };
+        let name = name_part
+            .split(" (id=")
+            .next()
+            .unwrap_or(name_part)
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(pct) = parse_percent_u8(rest) {
+            out.push(AccessoryBattery {
+                raw_name: name,
+                pct,
+            });
+        }
+    }
+    out
+}
+
+/// Attach `pmset -g accps` accessory battery levels (main, Left, Right, Case) onto matching devices.
+pub fn apply_accessory_batteries(devices: &mut [BluetoothDevice], batts: &[AccessoryBattery]) {
+    for b in batts {
+        let key = canonical_bt_name(&b.raw_name);
+        if key.is_empty() {
+            continue;
+        }
+        for d in devices.iter_mut() {
+            let dk = canonical_bt_name(&d.name);
+            if dk.is_empty() {
+                continue;
+            }
+            if key == dk {
+                d.battery_main = Some(b.pct);
+            } else if key == format!("{}case", dk) {
+                d.battery_case = Some(b.pct);
+            } else if key == format!("{}left", dk) {
+                d.battery_left = Some(b.pct);
+            } else if key == format!("{}right", dk) {
+                d.battery_right = Some(b.pct);
+            }
+        }
+    }
+}
+
+/// Order: Connected first, then nearby (RSSI) or battery-reporting devices, then offline A–Z.
 pub fn sort_bt_devices(devices: &mut [BluetoothDevice]) {
     devices.sort_by(|a, b| {
         b.connected
@@ -297,6 +384,7 @@ pub fn sort_bt_devices(devices: &mut [BluetoothDevice]) {
                 (Some(ra), Some(rb)) => rb.cmp(&ra),
                 _ => std::cmp::Ordering::Equal,
             })
+            .then_with(|| b.battery_summary().is_some().cmp(&a.battery_summary().is_some()))
             .then_with(|| {
                 a.name
                     .to_ascii_lowercase()
@@ -491,5 +579,66 @@ mod tests {
         assert_eq!(snap.devices[1].rssi_dbm, Some(-45));
         assert_eq!(snap.devices[2].name, "AirPods Pro #2");
         assert_eq!(snap.devices[2].battery_summary(), Some("L80 R75 C100".to_string()));
+    }
+
+    #[test]
+    fn parses_pmset_accps_and_matches_devices() {
+        let accps = "Now drawing from 'AC Power'\n\
+ -Xiaochen\u{FFFD}s AirPods Pro #2 Case (id=54860251)\t87%; discharging present: true\n\
+ -MX MCHNCL M (id=59840983)\t40%; \n\
+ -MX Anywhere 3S (id=59840952)\t25%; \n\
+ -ROG GIII WIRELESS AIMPOINT (id=59840088)\t95%; \n";
+        let batts = parse_pmset_accps(accps);
+        assert_eq!(batts.len(), 4);
+        assert_eq!(batts[0].pct, 87);
+        assert_eq!(batts[1].pct, 40);
+
+        let mk = |name: &str| BluetoothDevice {
+            name: name.to_string(),
+            address: "00:00:00:00:00:00".to_string(),
+            connected: false,
+            minor_type: None,
+            vendor_id: None,
+            product_id: None,
+            firmware: None,
+            case_version: None,
+            serial_number: None,
+            serial_left: None,
+            serial_right: None,
+            services: None,
+            rssi_dbm: None,
+            battery_main: None,
+            battery_left: None,
+            battery_right: None,
+            battery_case: None,
+            report_interval_us: None,
+            transport: None,
+        };
+        let mut devs = vec![
+            mk("MX Anywhere 3S"),
+            mk("MX MCHNCL M"),
+            mk("ROG GIII WIRELESS AIMPOINT"),
+            mk("Xiaochen’s AirPods Pro #2"),
+        ];
+        apply_accessory_batteries(&mut devs, &batts);
+        assert_eq!(devs[0].battery_main, Some(25));
+        assert_eq!(devs[1].battery_main, Some(40));
+        assert_eq!(devs[2].battery_main, Some(95));
+        assert_eq!(devs[3].battery_case, Some(87));
+        assert_eq!(devs[3].battery_summary().as_deref(), Some("C87"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_pmset_accps_runs_fast() {
+        let t0 = std::time::Instant::now();
+        let out = std::process::Command::new("/usr/bin/pmset")
+            .args(["-g", "accps"])
+            .output()
+            .expect("pmset");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let batts = parse_pmset_accps(&text);
+        eprintln!("PMSET ACCPS ({:.2} ms): {:?}", t0.elapsed().as_secs_f64() * 1000.0, batts);
+        assert!(t0.elapsed().as_millis() < 500);
     }
 }

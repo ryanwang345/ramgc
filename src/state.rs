@@ -794,12 +794,46 @@ impl<T: Copy> RingHistory<T> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct NetProbeSample {
+    /// Round-trip latency in milliseconds to local default gateway / Wi-Fi router (`None` = timeout/unprobed)
+    pub gateway_rtt_ms: Option<f32>,
+    /// Round-trip latency in milliseconds to external WAN / DNS target (`None` = timeout/unprobed)
+    pub wan_rtt_ms: Option<f32>,
+    pub gateway_attempted: bool,
+    pub wan_attempted: bool,
+    /// Fresh Wi-Fi RSSI in dBm (e.g. `-47`), if connected via Wi-Fi
+    pub wifi_rssi_dbm: Option<i32>,
+    /// Fresh Wi-Fi noise floor in dBm (e.g. `-92`), if available
+    pub wifi_noise_dbm: Option<i32>,
+    /// Fresh Wi-Fi transmit link rate in Mbps (e.g. `1080`), if available
+    pub wifi_tx_mbps: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NetQualitySummary {
+    pub gateway_last_ms: Option<f32>,
+    pub wan_last_ms: Option<f32>,
+    pub latency_peak_ms: f32,
+    pub jitter_ms: Option<f32>,
+    pub loss_pct: f32,
+    pub probe_count: usize,
+    pub down_peak_bps: f64,
+    pub up_peak_bps: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct TelemetryHistory {
     pub cpu: RingHistory<(f32, f32, f32)>,
     pub gpu: RingHistory<(f32, f32, f32)>,
     pub gpu_mem: RingHistory<f32>,
     pub net: RingHistory<(f64, f64)>,
+    /// `(gateway_ms, wan_ms)`: `0.0` = unprobed slot, `< 0.0` = timeout/packet loss, `> 0.0` = RTT in ms.
+    pub net_latency: RingHistory<(f32, f32)>,
+    /// Live Wi-Fi RSSI history in dBm (`0` = unprobed slot, `< 0` = RSSI e.g. `-47`).
+    pub wifi_rssi: RingHistory<i16>,
+    pub latest_probe: NetProbeSample,
+    pub wan_target: String,
     pub per_core: Vec<RingHistory<f32>>,
 }
 
@@ -810,7 +844,138 @@ impl TelemetryHistory {
             gpu: RingHistory::new((0.0, 0.0, 0.0)),
             gpu_mem: RingHistory::new(0.0),
             net: RingHistory::new((0.0, 0.0)),
+            net_latency: RingHistory::new((0.0, 0.0)),
+            wifi_rssi: RingHistory::new(0),
+            latest_probe: NetProbeSample::default(),
+            wan_target: String::new(),
             per_core: Vec::new(),
+        }
+    }
+
+    pub fn push_net_probe(&mut self, sample: NetProbeSample, wan_target: Option<&str>) {
+        let gw_v = if sample.gateway_attempted {
+            sample.gateway_rtt_ms.map(|v| v.max(0.05)).unwrap_or(-1.0)
+        } else {
+            0.0
+        };
+        let wan_v = if sample.wan_attempted {
+            sample.wan_rtt_ms.map(|v| v.max(0.05)).unwrap_or(-1.0)
+        } else {
+            0.0
+        };
+        if sample.gateway_attempted || sample.wan_attempted {
+            self.net_latency.push((gw_v, wan_v));
+        }
+        if let Some(rssi) = sample.wifi_rssi_dbm {
+            if (-110..=-15).contains(&rssi) {
+                self.wifi_rssi.push(rssi as i16);
+            }
+        }
+        self.latest_probe = sample;
+        if let Some(t) = wan_target {
+            if !t.is_empty() {
+                self.wan_target.clear();
+                self.wan_target.push_str(t);
+            }
+        }
+    }
+
+    pub fn net_latency_ordered(&self) -> [(f32, f32); HISTORY_LEN] {
+        let mut out = [(0.0, 0.0); HISTORY_LEN];
+        self.net_latency.copy_ordered(&mut out);
+        out
+    }
+
+    pub fn wifi_rssi_ordered(&self) -> [i16; HISTORY_LEN] {
+        let mut out = [0i16; HISTORY_LEN];
+        self.wifi_rssi.copy_ordered(&mut out);
+        out
+    }
+
+    /// Compute rolling throughput peaks, latest Gateway/WAN latency, mean consecutive jitter, and packet loss %.
+    pub fn net_quality_summary(&self) -> NetQualitySummary {
+        let net_arr = self.net_ordered();
+        let mut down_peak_bps = 0.0f64;
+        let mut up_peak_bps = 0.0f64;
+        for &(d, u) in &net_arr {
+            if d > down_peak_bps {
+                down_peak_bps = d;
+            }
+            if u > up_peak_bps {
+                up_peak_bps = u;
+            }
+        }
+
+        let lat_arr = self.net_latency_ordered();
+        let mut gateway_last_ms = self.latest_probe.gateway_rtt_ms;
+        let mut wan_last_ms = self.latest_probe.wan_rtt_ms;
+        let mut latency_peak_ms = 0.0f32;
+        let mut wan_attempted = 0usize;
+        let mut wan_lost = 0usize;
+        let mut gw_attempted = 0usize;
+        let mut gw_lost = 0usize;
+        let mut prev_primary: Option<f32> = None;
+        let mut jitter_sum = 0.0f32;
+        let mut jitter_cnt = 0usize;
+
+        for &(gw, wan) in &lat_arr {
+            if gw > 0.0 {
+                gateway_last_ms = Some(gw);
+                if gw > latency_peak_ms {
+                    latency_peak_ms = gw;
+                }
+                gw_attempted += 1;
+            } else if gw < 0.0 {
+                gw_attempted += 1;
+                gw_lost += 1;
+            }
+
+            if wan > 0.0 {
+                wan_last_ms = Some(wan);
+                if wan > latency_peak_ms {
+                    latency_peak_ms = wan;
+                }
+                wan_attempted += 1;
+                if let Some(prev) = prev_primary {
+                    jitter_sum += (wan - prev).abs();
+                    jitter_cnt += 1;
+                }
+                prev_primary = Some(wan);
+            } else if wan < 0.0 {
+                wan_attempted += 1;
+                wan_lost += 1;
+            } else if gw > 0.0 {
+                if let Some(prev) = prev_primary {
+                    jitter_sum += (gw - prev).abs();
+                    jitter_cnt += 1;
+                }
+                prev_primary = Some(gw);
+            }
+        }
+
+        let (probe_count, loss_pct) = if wan_attempted > 0 {
+            (wan_attempted, (wan_lost as f32 * 100.0) / wan_attempted as f32)
+        } else if gw_attempted > 0 {
+            (gw_attempted, (gw_lost as f32 * 100.0) / gw_attempted as f32)
+        } else {
+            (0, 0.0)
+        };
+
+        let jitter_ms = if jitter_cnt > 0 {
+            Some(jitter_sum / jitter_cnt as f32)
+        } else {
+            None
+        };
+
+        NetQualitySummary {
+            gateway_last_ms,
+            wan_last_ms,
+            latency_peak_ms,
+            jitter_ms,
+            loss_pct,
+            probe_count,
+            down_peak_bps,
+            up_peak_bps,
         }
     }
 

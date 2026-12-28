@@ -98,8 +98,15 @@ pub(super) fn render_health_banner(
     let left_line = Line::from(left_spans);
 
     let (right_text, right_style, right_action) = if narrow {
+        let clk = format_local_clock(if area.width >= 48 { ClockFmt::ShortDateSec } else { ClockFmt::ShortDateHm });
+        let sep = if area.width < 46 { " " } else { " · " };
+        let txt = if clk.is_empty() {
+            format!("{} ", snap.os.hostname)
+        } else {
+            format!("{}{}{} ", clk, sep, snap.os.hostname)
+        };
         (
-            format!("{} ", snap.os.hostname),
+            txt,
             Style::default().fg(theme.teal),
             UiAction::OpenSystem,
         )
@@ -126,7 +133,7 @@ pub(super) fn render_health_banner(
         f.render_widget(Paragraph::new(left_line), area);
         hits.push(area, action);
     } else {
-        let right_len = display_width(&right_text).min(area.width / 2);
+        let right_len = display_width(&right_text).min(area.width.saturating_sub(17));
         let avail_left = area.width.saturating_sub(right_len + 4);
         let safe_left = if narrow && level == HealthLevel::Good {
             left_line
@@ -163,6 +170,37 @@ pub(super) fn render_health_banner(
         );
         hits.push(cols[0], action);
         hits.push(cols[1], right_action);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ClockFmt {
+    FullDateSec,
+    ShortDateSec,
+    ShortDateHm,
+}
+
+/// Format current local date & wall-clock time via `localtime_r` (zero subprocesses).
+fn format_local_clock(fmt: ClockFmt) -> String {
+    unsafe {
+        let now: libc::time_t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return String::new();
+        }
+        let year = tm.tm_year + 1900;
+        let mon = tm.tm_mon + 1;
+        match fmt {
+            ClockFmt::FullDateSec => {
+                format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", year, mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+            }
+            ClockFmt::ShortDateSec => {
+                format!("{:02}-{:02} {:02}:{:02}:{:02}", mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+            }
+            ClockFmt::ShortDateHm => {
+                format!("{:02}-{:02} {:02}:{:02}", mon, tm.tm_mday, tm.tm_hour, tm.tm_min)
+            }
+        }
     }
 }
 
@@ -250,11 +288,7 @@ pub(super) fn render_top_bar(
                     UiAction::OpenCpu,
                 )
             } else {
-                let txt = if lang.is_zh() {
-                    "插电 ".to_string()
-                } else {
-                    "AC ".to_string()
-                };
+                let txt = if lang.is_zh() { "插电 " } else { "AC " };
                 let rw = display_width(&txt);
                 (
                     Line::from(Span::styled(txt, Style::default().fg(theme.text_muted))),
@@ -263,9 +297,21 @@ pub(super) fn render_top_bar(
                 )
             }
         } else {
-            let show_host = w >= 84 || snap.battery.is_none();
+            let show_host = w >= 96 || (w >= 86 && snap.battery.is_none());
             let mut spans: Vec<Span<'static>> = Vec::new();
             let mut rw: u16 = 0;
+
+            let clk = format_local_clock(if w >= 108 { ClockFmt::FullDateSec } else { ClockFmt::ShortDateSec });
+            if !clk.is_empty() {
+                rw += display_width(&clk) + 3;
+                spans.push(Span::styled(
+                    clk,
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(" | ", Style::default().fg(theme.text_muted)));
+            }
 
             if show_host {
                 let h = os.hostname.clone();

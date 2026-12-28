@@ -842,11 +842,17 @@ pub(super) fn render_net_card(
     hits: &mut HitMap,
 ) {
     hits.push(area, UiAction::OpenNet);
+    let q = history.net_quality_summary();
+    let ping_tag = q
+        .wan_last_ms
+        .or(q.gateway_last_ms)
+        .map(|ms| format!(" · {:.0}ms", ms))
+        .unwrap_or_default();
     let badge = Span::styled(
         if lang.is_zh() {
-            format!(" {} · 详情> ", snap.net.primary_iface)
+            format!(" {}{} · 详情> ", snap.net.primary_iface, ping_tag)
         } else {
-            format!(" {} · Ports> ", snap.net.primary_iface)
+            format!(" {}{} · Ports> ", snap.net.primary_iface, ping_tag)
         },
         Style::default().fg(theme.text_muted),
     );
@@ -905,14 +911,26 @@ pub(super) fn render_net_card(
         );
     }
 
-    let ip_line = Line::from(vec![
+    let peak_bps = q.down_peak_bps.max(q.up_peak_bps);
+    let mut ip_spans = vec![
         Span::styled("⇄ ", Style::default().fg(theme.text_muted)),
         Span::styled(
             snap.net.local_ip.as_str(),
             Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  >", Style::default().fg(theme.blue)),
-    ]);
+    ];
+    if chunks[2].width >= 36 && peak_bps >= 1024.0 {
+        ip_spans.push(Span::styled(
+            if lang.is_zh() {
+                format!(" · 峰值 {}", format_rate(peak_bps))
+            } else {
+                format!(" · Peak {}", format_rate(peak_bps))
+            },
+            Style::default().fg(theme.text_muted),
+        ));
+    }
+    ip_spans.push(Span::styled("  >", Style::default().fg(theme.blue)));
+    let ip_line = Line::from(ip_spans);
     f.render_widget(
         Paragraph::new(ip_line).alignment(Alignment::Center),
         chunks[2],
@@ -1131,14 +1149,14 @@ pub(super) fn render_bluetooth_card(
     };
 
     let header = Row::new(if zh {
-        vec!["设备", "类型", "速率/信号"]
+        vec!["设备", "类型", "电量/信号"]
     } else {
-        vec!["Device", "Type", "Rate/RSSI"]
+        vec!["Device", "Type", "Batt/RSSI"]
     })
     .style(Style::default().fg(theme.text_muted).add_modifier(Modifier::BOLD));
 
     let max_rows = inner.height.saturating_sub(1) as usize;
-    let rate_w: u16 = if inner.width < 36 { 7 } else { 9 };
+    let rate_w: u16 = if inner.width < 36 { 8 } else { 10 };
     let type_w: u16 = if inner.width < 36 { 5 } else { 6 };
     let name_w = inner.width.saturating_sub(type_w + rate_w + 4).max(10);
     let rows: Vec<Row> = snap_bt
@@ -1150,18 +1168,35 @@ pub(super) fn render_bluetooth_card(
                 ("● ", theme.green)
             } else if d.rssi_dbm.is_some() {
                 ("◐ ", theme.teal)
+            } else if d.battery_summary().is_some() {
+                ("◔ ", theme.amber)
             } else {
                 ("○ ", theme.text_muted)
             };
-            let metric = if let Some(hz) = d.polling_hz() {
-                (format!("{}Hz", hz), theme.teal)
-            } else if let Some(b) = d.battery_summary() {
-                (b, theme.green)
+            let batt_color = |pct: Option<u8>| match pct {
+                Some(p) if p >= 50 => theme.green,
+                Some(p) if p >= 20 => theme.amber,
+                Some(_) => theme.red,
+                None => theme.text_muted,
+            };
+            let min_pct = [d.battery_main, d.battery_left, d.battery_right, d.battery_case]
+                .into_iter()
+                .flatten()
+                .min();
+            let metric = if let Some(b) = d.battery_summary() {
+                let s = if d.polling_hz().is_some() && rate_w >= 10 {
+                    format!("{} {}", b, format!("{}Hz", d.polling_hz().unwrap()))
+                } else {
+                    b
+                };
+                (s, batt_color(min_pct))
             } else if let Some(r) = d.rssi_dbm {
                 (
                     format!("{}dBm", r),
                     if r >= -55 { theme.green } else if r >= -70 { theme.teal } else { theme.amber },
                 )
+            } else if let Some(hz) = d.polling_hz() {
+                (format!("{}Hz", hz), theme.teal)
             } else {
                 ("-".to_string(), theme.text_muted)
             };

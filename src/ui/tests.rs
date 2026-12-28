@@ -586,6 +586,8 @@ fn render_mobile_and_desktop_sizes_without_panic() {
             let mut io_ts = TableState::default().with_selected(Some(0));
             let net_ctx = NetModalContext {
                 tab: NetModalTab::Ports,
+                history: &history,
+                chart_expanded: false,
                 wifi: None,
                 devices: &[],
                 scanning: false,
@@ -1275,6 +1277,8 @@ fn test_mobile_and_desktop_information_parity() {
     };
     let net_ctx_wifi = NetModalContext {
         tab: NetModalTab::WifiDevices,
+        history: &history,
+        chart_expanded: false,
         wifi: Some(&sample_wifi),
         devices: &sample_devs,
         scanning: false,
@@ -1342,7 +1346,7 @@ fn test_mobile_and_desktop_information_parity() {
         scanning_bt: false,
         scanning_io: false,
     };
-    for (dw, dh) in [(42u16, 22u16), (72u16, 31u16), (96u16, 44u16), (132u16, 40u16)] {
+    for (dw, dh) in [(42u16, 22u16), (44u16, 30u16), (72u16, 31u16), (96u16, 44u16), (132u16, 40u16)] {
         let mut dt = Terminal::new(TestBackend::new(dw, dh)).unwrap();
         dt.draw(|f| {
             render_dashboard(
@@ -1352,9 +1356,17 @@ fn test_mobile_and_desktop_information_parity() {
         })
         .unwrap();
         let dtxt = buffer_to_text(dt.backend().buffer());
+        if dw == 44 && dh == 30 {
+            println!("=== 44x30 SMALL WINDOW ===\n{}", dtxt);
+        }
         if dw < 68 {
             for needle in ["CPU", "GPU", "RAM", "DSK", "FAN", "NET", "PWR", "WiFi", "蓝牙", "I/O"] {
                 assert!(dtxt.contains(needle), "Compact {}x{} missing '{}':\n{}", dw, dh, needle, dtxt);
+            }
+            if dh >= 28 {
+                for needle in ["MX Anywhere", "HomeWiFi", "MAG274UPF", "AX88179A"] {
+                    assert!(dtxt.contains(needle), "Compact {}x{} missing '{}':\n{}", dw, dh, needle, dtxt);
+                }
             }
         } else {
             let bt_needle = if dw < 80 { "MX Anywhere" } else { "MX Anywhere 3S" };
@@ -1372,4 +1384,117 @@ fn test_mobile_and_desktop_information_parity() {
     for needle in ["macOS 27.3", "Darwin 26.3.0", "arm64", "Mac16,10", "nova.local", "EST"] {
         assert!(sys_txt.contains(needle), "Mobile OS modal missing '{}':\n{}", needle, sys_txt);
     }
+
+    // 10. Desktop 140x44 Network Live Charts & 3-Node Topology Diagram (healthy + packet-loss diagnosis)
+    let mut rich_hist = history.clone();
+    for i in 0..12 {
+        rich_hist.push_net_probe(
+            crate::state::NetProbeSample {
+                gateway_rtt_ms: Some(2.4 + (i % 3) as f32 * 0.2),
+                wan_rtt_ms: Some(20.8 + (i % 4) as f32 * 0.5),
+                gateway_attempted: true,
+                wan_attempted: true,
+                wifi_rssi_dbm: Some(-48 + (i % 2)),
+                wifi_noise_dbm: Some(-90),
+                wifi_tx_mbps: Some(1080),
+            },
+            Some("64.71.255.204"),
+        );
+    }
+    let mut desk_term = Terminal::new(TestBackend::new(140, 44)).unwrap();
+    let desk_wifi_ctx = NetModalContext {
+        tab: NetModalTab::WifiDevices,
+        history: &rich_hist,
+        chart_expanded: false,
+        wifi: Some(&sample_wifi),
+        devices: &sample_devs,
+        scanning: false,
+        bluetooth: Some(&sample_bt),
+        bt_scanning: false,
+        io_devices: Some(&sample_io),
+        io_scanning: false,
+        lang: Lang::Zh,
+        toast: None,
+    };
+    desk_term
+        .draw(|f| {
+            render_net_modal(
+                f,
+                f.area(),
+                &snap,
+                &mut net_ts,
+                &mut dev_ts,
+                &mut bt_ts,
+                &mut io_ts,
+                &desk_wifi_ctx,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let desk_wifi_txt = buffer_to_text(desk_term.backend().buffer());
+    for needle in [
+        "网络实时态势图表与链路拓扑",
+        "网络流畅极佳",
+        "本机 (en0)",
+        "网关路由器",
+        "外网互联网",
+        "64.71.255.204",
+        "↓ 实时下载 / ↑ 上传流量",
+        "网关 / 外网延迟曲线",
+        "Wi-Fi 信号稳定性",
+        "[g]网卡与端口",
+        "[z]放大图表",
+    ] {
+        assert!(
+            desk_wifi_txt.contains(needle),
+            "Desktop 140x44 Wi-Fi & Topology modal missing '{}':\n{}",
+            needle,
+            desk_wifi_txt
+        );
+    }
+
+    // Verify zoomed chart mode (`[z]`) and WAN packet-loss diagnosis when router is OK
+    let mut loss_hist = rich_hist.clone();
+    for _ in 0..8 {
+        loss_hist.push_net_probe(
+            crate::state::NetProbeSample {
+                gateway_rtt_ms: Some(2.5),
+                wan_rtt_ms: None,
+                gateway_attempted: true,
+                wan_attempted: true,
+                wifi_rssi_dbm: Some(-48),
+                wifi_noise_dbm: Some(-90),
+                wifi_tx_mbps: Some(1080),
+            },
+            Some("64.71.255.204"),
+        );
+    }
+    let zoom_loss_ctx = NetModalContext {
+        history: &loss_hist,
+        chart_expanded: true,
+        ..desk_wifi_ctx
+    };
+    desk_term
+        .draw(|f| {
+            render_net_modal(
+                f,
+                f.area(),
+                &snap,
+                &mut net_ts,
+                &mut dev_ts,
+                &mut bt_ts,
+                &mut io_ts,
+                &zoom_loss_ctx,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let zoom_txt = buffer_to_text(desk_term.backend().buffer());
+    assert!(
+        zoom_txt.contains("外网断流/丢包") && zoom_txt.contains("Wi-Fi 路由器正常"),
+        "Expected WAN packet loss pinpointing router OK, got:\n{}",
+        zoom_txt
+    );
 }

@@ -247,6 +247,8 @@ pub enum UiAction {
     // Net, Wi-Fi Devices, Ports, Bluetooth & I/O Modal
     NetTermPort,
     NetRefresh,
+    NetToggleView,
+    NetToggleChartZoom,
     NetSelectPort(usize),
     NetSelectDevice(usize),
     NetSelectBtDevice(usize),

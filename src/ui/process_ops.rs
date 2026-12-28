@@ -7,12 +7,12 @@ use crate::collectors::files::{
     calc_dir_sizes, scan_large_files, scan_storage_categories_streaming, scan_system_files,
 };
 use crate::collectors::io_devices::scan_io_devices;
-use crate::collectors::wifi::scan_wifi_and_devices_streaming;
+use crate::collectors::wifi::{probe_network_quality, scan_wifi_and_devices_streaming};
 use crate::collectors::SystemCollector;
 use crate::state::{
     format_gib, BluetoothSnapshot, DevJunkEntry, DirItemEntry, IoDevicesSnapshot, LanDevice,
-    LargeFileEntry, ProcessGroup, StorageCategoryData, StorageItemEntry, SystemFileEntry,
-    SystemSnapshot, WifiStatus,
+    LargeFileEntry, NetProbeSample, ProcessGroup, StorageCategoryData, StorageItemEntry,
+    SystemFileEntry, SystemSnapshot, WifiStatus,
 };
 use crate::ui::actions::{FileSortMode, ProcFilterPreset, SortMode};
 use crate::ui::cards::ToastKind;
@@ -554,6 +554,28 @@ pub fn build_process_groups(
 }
 
 pub(super) type WifiScanResult = (Option<WifiStatus>, Vec<LanDevice>, bool);
+pub(super) type NetProbeResult = (NetProbeSample, String);
+
+pub(super) fn start_net_probe(
+    tx: &mpsc::Sender<NetProbeResult>,
+    probing: &mut bool,
+    local_ip: String,
+    primary_iface: String,
+    gateway_ip: Option<String>,
+    dns_servers: Vec<String>,
+) {
+    *probing = true;
+    let tx_clone = tx.clone();
+    std::thread::spawn(move || {
+        let res = probe_network_quality(
+            &local_ip,
+            &primary_iface,
+            gateway_ip.as_deref(),
+            &dns_servers,
+        );
+        let _ = tx_clone.send(res);
+    });
+}
 
 pub(super) fn start_wifi_scan(
     tx: &mpsc::Sender<WifiScanResult>,

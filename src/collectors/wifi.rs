@@ -8,8 +8,9 @@
 //!   Location Services permission) and cached until the network changes.
 //! - **Linux**: reads `/proc/net/arp` directly (zero subprocesses) and optional `/proc/net/wireless`.
 
-use crate::state::{LanDevice, WifiStatus};
+use crate::state::{LanDevice, NetProbeSample, WifiStatus};
 use std::net::Ipv4Addr;
+use std::time::Instant;
 
 /// Run a 2-phase instant-first Wi-Fi status + connected LAN device scan:
 /// 1. Phase 1 (~10ms): calls native `CoreWLAN` + `ipconfig` + ARP so signal bar, dBm, SNR,
@@ -774,6 +775,289 @@ fn read_linux_wireless(primary_iface: &str) -> Option<WifiStatus> {
     None
 }
 
+/// Fast non-blocking network quality probe (~5-40ms typical, max ~450ms on packet drop):
+/// 1. Samples live Wi-Fi RSSI/noise/TX rate in-process (`CoreWLAN` on macOS, `/proc/net/wireless` on Linux).
+/// 2. Probes local Gateway RTT (Wi-Fi/LAN hop) and external WAN/DNS RTT concurrently using
+///    unprivileged datagram ICMP (`SOCK_DGRAM` + `IPPROTO_ICMP`) with non-blocking TCP handshake fallback.
+pub fn probe_network_quality(
+    local_ip: &str,
+    primary_iface: &str,
+    gateway_ip: Option<&str>,
+    dns_servers: &[String],
+) -> (NetProbeSample, String) {
+    let mut sample = NetProbeSample::default();
+
+    #[cfg(target_os = "macos")]
+    if let Some(w) = read_macos_corewlan(primary_iface) {
+        sample.wifi_rssi_dbm = w.signal_dbm;
+        sample.wifi_noise_dbm = w.noise_dbm;
+        sample.wifi_tx_mbps = w.tx_rate_mbps;
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(w) = read_linux_wireless(primary_iface) {
+        sample.wifi_rssi_dbm = w.signal_dbm;
+        sample.wifi_noise_dbm = w.noise_dbm;
+        sample.wifi_tx_mbps = w.tx_rate_mbps;
+    }
+
+    let is_online = !local_ip.is_empty() && local_ip != "Offline" && local_ip != "-";
+    if !is_online {
+        return (sample, String::new());
+    }
+
+    let gw_addr = gateway_ip
+        .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+        .filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
+
+    // Pick a true external public IPv4 target for WAN latency:
+    // use the user's configured DNS server if it is a public IPv4 (e.g. ISP DNS `64.71.255.204`),
+    // otherwise fall back to `1.1.1.1` (with `223.5.5.5` secondary fallback) when DHCP DNS is a private router IP.
+    let public_dns = dns_servers
+        .iter()
+        .filter_map(|s| s.trim().parse::<Ipv4Addr>().ok())
+        .find(|ip| {
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && Some(*ip) != gw_addr
+        });
+    let wan_primary = public_dns.unwrap_or(Ipv4Addr::new(1, 1, 1, 1));
+    let use_fallback_wan = public_dns.is_none();
+
+    let (gw_res, (wan_res, wan_label)) = std::thread::scope(|s| {
+        let gw_handle = s.spawn(|| {
+            gw_addr.map(|ip| probe_host_rtt_ms(ip, &[80, 53, 443], true, 320))
+        });
+
+        let mut w_rtt = probe_host_rtt_ms(wan_primary, &[53, 443], false, 420);
+        let mut w_lbl = wan_primary.to_string();
+        if w_rtt.is_none() && use_fallback_wan {
+            let alt = Ipv4Addr::new(223, 5, 5, 5);
+            if let Some(ms) = probe_host_rtt_ms(alt, &[53, 443], false, 380) {
+                w_rtt = Some(ms);
+                w_lbl = alt.to_string();
+            }
+        }
+
+        let gw_out = gw_handle.join().ok().flatten();
+        (gw_out, (w_rtt, w_lbl))
+    });
+
+    if let Some(gw_opt) = gw_res {
+        sample.gateway_attempted = true;
+        sample.gateway_rtt_ms = gw_opt;
+    }
+    sample.wan_attempted = true;
+    sample.wan_rtt_ms = wan_res;
+
+    (sample, wan_label)
+}
+
+fn icmp_checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_ne_bytes([c[0], c[1]]) as u32;
+    }
+    if let Some(&rem) = chunks.remainder().first() {
+        sum += u16::from_ne_bytes([rem, 0]) as u32;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Unprivileged `SOCK_DGRAM` + `IPPROTO_ICMP` echo probe (supported natively on macOS and Linux `ping_group_range`),
+/// falling back to non-blocking TCP handshake timing when ICMP is filtered by an upstream firewall/DNS.
+fn probe_host_rtt_ms(
+    ip: Ipv4Addr,
+    tcp_ports: &[u16],
+    accept_tcp_rst: bool,
+    timeout_ms: i32,
+) -> Option<f32> {
+    if let Some(ms) = icmp_dgram_rtt_ms(ip, timeout_ms.min(300)) {
+        return Some(ms);
+    }
+    for &port in tcp_ports {
+        if let Some(ms) = tcp_handshake_rtt_ms(ip, port, accept_tcp_rst, timeout_ms.min(360)) {
+            return Some(ms);
+        }
+    }
+    None
+}
+
+fn icmp_dgram_rtt_ms(ip: Ipv4Addr, timeout_ms: i32) -> Option<f32> {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP);
+        if fd < 0 {
+            return None;
+        }
+        let mut dst: libc::sockaddr_in = std::mem::zeroed();
+        #[cfg(target_os = "macos")]
+        {
+            dst.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+        }
+        dst.sin_family = libc::AF_INET as libc::sa_family_t;
+        dst.sin_addr.s_addr = u32::from(ip).to_be();
+
+        // 16-byte ICMP Echo Request (`type = 8, code = 0`) with unique sequence + 8-byte payload magic
+        static SEQ: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let magic: [u8; 8] = {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+                ^ u32::from(ip)
+                ^ ((seq as u32) << 16);
+            let mut m = [b'V', b'T', b'L', b'S', 0, 0, 0, 0];
+            m[4..8].copy_from_slice(&ts.to_le_bytes());
+            m
+        };
+        let mut pkt = [0u8; 16];
+        pkt[0] = 8; // ICMP_ECHO
+        pkt[1] = 0;
+        pkt[4..6].copy_from_slice(&0x5654u16.to_be_bytes());
+        pkt[6..8].copy_from_slice(&seq.to_be_bytes());
+        pkt[8..16].copy_from_slice(&magic);
+        let csum = icmp_checksum(&pkt);
+        pkt[2..4].copy_from_slice(&csum.to_ne_bytes());
+
+        let t0 = Instant::now();
+        let sent = libc::sendto(
+            fd,
+            pkt.as_ptr() as *const libc::c_void,
+            pkt.len(),
+            0,
+            (&dst as *const libc::sockaddr_in) as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        );
+        if sent < 0 {
+            libc::close(fd);
+            return None;
+        }
+
+        let mut rbuf = [0u8; 128];
+        loop {
+            let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0) as i32;
+            let remain = timeout_ms - elapsed_ms;
+            if remain <= 0 {
+                libc::close(fd);
+                return None;
+            }
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let pr = libc::poll(&mut pfd, 1, remain);
+            if pr <= 0 {
+                libc::close(fd);
+                return None;
+            }
+            let mut from: libc::sockaddr_in = std::mem::zeroed();
+            let mut flen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let n = libc::recvfrom(
+                fd,
+                rbuf.as_mut_ptr() as *mut libc::c_void,
+                rbuf.len(),
+                0,
+                (&mut from as *mut libc::sockaddr_in) as *mut libc::sockaddr,
+                &mut flen,
+            );
+            let rtt_ms = (t0.elapsed().as_secs_f64() * 1000.0) as f32;
+            if n < 16 {
+                continue;
+            }
+            let n = n as usize;
+            if from.sin_addr.s_addr != dst.sin_addr.s_addr {
+                continue;
+            }
+            // macOS prepends the IPv4 header (`version == 4`); Linux starts at ICMP header (`type == 0`).
+            let icmp_off = if (rbuf[0] >> 4) == 4 {
+                ((rbuf[0] & 0x0f) as usize) * 4
+            } else {
+                0
+            };
+            if n >= icmp_off + 16
+                && rbuf[icmp_off] == 0
+                && rbuf[icmp_off + 1] == 0
+                && rbuf[icmp_off + 8..icmp_off + 16] == magic
+            {
+                libc::close(fd);
+                return Some(rtt_ms.max(0.05));
+            }
+        }
+    }
+}
+
+fn tcp_handshake_rtt_ms(
+    ip: Ipv4Addr,
+    port: u16,
+    accept_rst: bool,
+    timeout_ms: i32,
+) -> Option<f32> {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return None;
+        }
+        let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+        let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+
+        let mut dst: libc::sockaddr_in = std::mem::zeroed();
+        #[cfg(target_os = "macos")]
+        {
+            dst.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+        }
+        dst.sin_family = libc::AF_INET as libc::sa_family_t;
+        dst.sin_port = port.to_be();
+        dst.sin_addr.s_addr = u32::from(ip).to_be();
+
+        let t0 = Instant::now();
+        let rc = libc::connect(
+            fd,
+            (&dst as *const libc::sockaddr_in) as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        );
+        if rc == 0 {
+            let rtt = (t0.elapsed().as_secs_f64() * 1000.0) as f32;
+            libc::close(fd);
+            return Some(rtt.max(0.05));
+        }
+
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let pr = libc::poll(&mut pfd, 1, timeout_ms);
+        let rtt = (t0.elapsed().as_secs_f64() * 1000.0) as f32;
+        if pr <= 0 {
+            libc::close(fd);
+            return None;
+        }
+        let mut so_err: libc::c_int = 0;
+        let mut elen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let gr = libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&mut so_err as *mut libc::c_int) as *mut libc::c_void,
+            &mut elen,
+        );
+        libc::close(fd);
+        if gr == 0 && (so_err == 0 || (accept_rst && so_err == libc::ECONNREFUSED)) {
+            Some(rtt.max(0.05))
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,6 +1128,19 @@ domain_name_server (ip_mult): {64.71.255.204, 64.71.255.198}
         eprintln!("COREWLAN ({:.2} ms): {:?}", elapsed_ms, w);
         assert!(elapsed_ms < 500.0, "CoreWLAN too slow: {:.2} ms", elapsed_ms);
         assert_eq!(w.interface, "en1");
+    }
+
+    #[test]
+    fn icmp_checksum_matches_rfc1071() {
+        let mut pkt = [0u8; 16];
+        pkt[0] = 8;
+        pkt[4..6].copy_from_slice(&0x5654u16.to_be_bytes());
+        pkt[6..8].copy_from_slice(&1u16.to_be_bytes());
+        pkt[8..16].copy_from_slice(b"VTLSTEST");
+        let csum = icmp_checksum(&pkt);
+        pkt[2..4].copy_from_slice(&csum.to_ne_bytes());
+        // Checksum of packet with valid checksum field populated must fold to 0
+        assert_eq!(icmp_checksum(&pkt), 0);
     }
 
     #[cfg(target_os = "macos")]
