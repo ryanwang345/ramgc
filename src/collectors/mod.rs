@@ -9,6 +9,7 @@ pub mod files;
 pub mod io_devices;
 pub mod linux_parse;
 pub mod osinfo;
+pub mod topology;
 pub mod wifi;
 
 /// Shared smart-cooling thermal curve (percentage `25..=100` from max silicon °C).

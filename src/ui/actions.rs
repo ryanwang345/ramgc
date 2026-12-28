@@ -168,6 +168,7 @@ pub enum DiskDeleteKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetModalTab {
     WifiDevices,
+    Topology,
     Ports,
     Bluetooth,
     IoDevices,
@@ -182,6 +183,7 @@ pub enum UiAction {
     OpenDisk,
     OpenNet,
     OpenWifi,
+    OpenTopology,
     OpenBluetooth,
     OpenIo,
     OpenFan,
@@ -244,13 +246,14 @@ pub enum UiAction {
     DiskConfirmOk,
     DiskConfirmCancel,
 
-    // Net, Wi-Fi Devices, Ports, Bluetooth & I/O Modal
+    // Net, Wi-Fi Devices, Topology, Ports, Bluetooth & I/O Modal
     NetTermPort,
     NetRefresh,
     NetToggleView,
     NetToggleChartZoom,
     NetSelectPort(usize),
     NetSelectDevice(usize),
+    NetSelectTopoNode(usize),
     NetSelectBtDevice(usize),
     NetSelectIoDevice(usize),
 

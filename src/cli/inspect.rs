@@ -1,6 +1,7 @@
 //! Read-only inspection and fan-control CLI subcommands:
 //! `info`, `guide`, `gpu`, `ports`, `fan`, plus `--once` and `--status-bar`.
 
+use crate::collectors::topology::scan_home_network_topology;
 use crate::collectors::SystemCollector;
 use crate::state::{
     self, calc_other_watts_precise, format_gb_decimal, format_gib, format_gib_short,
@@ -609,6 +610,81 @@ pub(super) fn print_once(snap: &SystemSnapshot) {
             port_col,
             tag_s
         );
+    }
+}
+
+pub(super) fn cmd_lan(as_json: bool) {
+    let mut collector = SystemCollector::new();
+    let snap = collector.sample(false);
+    let topo = scan_home_network_topology(&snap.net.local_ip, &snap.net.primary_iface);
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&topo).unwrap_or_else(|_| "{}".to_string())
+        );
+        return;
+    }
+
+    let ssid = topo.ssid.as_deref().unwrap_or(topo.interface.as_str());
+    let wan_lbl = topo.wan_target.as_deref().unwrap_or("-");
+    let wan_rtt = topo
+        .wan_rtt_ms
+        .map(|ms| format!("{:.1}ms", ms))
+        .unwrap_or_else(|| "-".to_string());
+    println!(
+        "=== vitals Home Network Topology ({} · {} · {}ms) ===",
+        ssid, topo.subnet_cidr, topo.scan_duration_ms
+    );
+    println!("WAN Internet {} <── {} ──> Gateway {}", wan_lbl, wan_rtt, topo.gateway_ip.as_deref().unwrap_or("-"));
+    println!("Discovered {} active LAN node(s):\n", topo.nodes.len());
+
+    for (i, n) in topo.nodes.iter().enumerate() {
+        let prefix = if n.is_gateway {
+            "▼  "
+        } else if i + 1 == topo.nodes.len() {
+            "└──"
+        } else {
+            "├──"
+        };
+        let host = n.hostname.as_deref().unwrap_or("-");
+        let rtt = n
+            .rtt_ms
+            .map(|ms| format!("{:.1}ms", ms))
+            .unwrap_or_else(|| "-".to_string());
+        let ports: Vec<String> = n
+            .open_ports
+            .iter()
+            .map(|p| match &p.detail {
+                Some(d) => format!(":{} {}({})", p.port, p.label, d),
+                None => format!(":{} {}", p.port, p.label),
+            })
+            .collect();
+        let svcs = if n.mdns_services.is_empty() {
+            String::new()
+        } else {
+            format!(" | mDNS: {}", n.mdns_services.join(", "))
+        };
+        let port_str = if ports.is_empty() {
+            String::new()
+        } else {
+            format!(" | Ports: {}", ports.join(" "))
+        };
+        println!(
+            "{} {} {:<15}  {:17}  {:<18}  {:>6}  [{}]{}{}",
+            prefix,
+            n.role.icon(),
+            n.ip,
+            n.mac,
+            host,
+            rtt,
+            n.role.label(false),
+            port_str,
+            svcs
+        );
+    }
+    if topo.nodes.iter().any(|n| n.mac == "-") {
+        println!("\nNote: Some hardware MACs are masked by non-root OS privacy; run `sudo vitals lan` for complete ARP MACs.");
     }
 }
 

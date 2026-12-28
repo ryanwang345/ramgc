@@ -15,7 +15,7 @@ use crate::config::AppConfig;
 use crate::ui::i18n::Lang;
 use crate::ui::theme::ThemeKind;
 use crate::ui::{self, evaluate_alert, send_macos_notification, TuiOptions};
-use inspect::{cmd_fan, cmd_gpu, cmd_guide, cmd_info, cmd_ports, print_once, print_status_bar};
+use inspect::{cmd_fan, cmd_gpu, cmd_guide, cmd_info, cmd_lan, cmd_ports, print_once, print_status_bar};
 use ops::{cmd_completions, cmd_config, cmd_doctor, cmd_record};
 use process::{cmd_free, cmd_freeze, cmd_inspect, cmd_ps, cmd_resume};
 use std::time::Duration;
@@ -272,6 +272,13 @@ enum Commands {
         /// Mode: "auto", "boost", or target percentage (20..=100). Omit to inspect current fans.
         mode: Option<String>,
     },
+
+    /// Scan and print the entire home network LAN topology (hosts, mDNS services, open ports)
+    Lan {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub fn run() {
@@ -321,6 +328,7 @@ pub fn run() {
             Commands::Completions { shell } => cmd_completions(*shell),
             Commands::Guide => cmd_guide(),
             Commands::Fan { mode } => cmd_fan(mode.as_deref()),
+            Commands::Lan { json } => cmd_lan(*json),
         }
         return;
     }

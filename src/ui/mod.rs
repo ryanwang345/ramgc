@@ -31,9 +31,9 @@ use crate::collectors::SystemCollector;
 use crate::config::AppConfig;
 use crate::state::{
     format_bytes_human, format_bytes_short, format_storage_size, BluetoothSnapshot, DevJunkEntry,
-    DirItemEntry, FanControlMode, FileInspectInfo, IoDevicesSnapshot, LanDevice, LargeFileEntry,
-    ProcessGroup, StorageCategoryData, StorageCategoryKind, SystemFileEntry, SystemSnapshot,
-    TelemetryHistory, WifiStatus,
+    DirItemEntry, FanControlMode, FileInspectInfo, HomeNetworkTopology, IoDevicesSnapshot,
+    LanDevice, LargeFileEntry, ProcessGroup, StorageCategoryData, StorageCategoryKind,
+    SystemFileEntry, SystemSnapshot, TelemetryHistory, WifiStatus,
 };
 use crate::ui::actions::{
     DiskDeleteKind, DiskModalTab, FileSortMode, HitMap, NetModalTab, ProcFilterPreset, SortMode,
@@ -61,8 +61,8 @@ use process_ops::{
     fill_storage_item_indices, fill_sys_indices, fill_visible_proc_indices,
     resolve_ram_signal_targets, start_bluetooth_scan, start_dir_size_calc, start_io_scan,
     start_junk_scan, start_large_scan, start_net_probe, start_storage_scan, start_system_scan,
-    start_wifi_scan, toggle_check_at, toggle_check_group_at, DiskScanMsg, NetProbeResult,
-    WifiScanResult,
+    start_topology_scan, start_wifi_scan, toggle_check_at, toggle_check_group_at, DiskScanMsg,
+    NetProbeResult, WifiScanResult,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::TableState;
@@ -434,6 +434,7 @@ struct NetModalState {
     scanned: bool,
     scanning: bool,
     last_wifi_poll: Option<Instant>,
+    last_sweep_poll: Option<Instant>,
     last_wifi_ip: String,
     tx: mpsc::Sender<WifiScanResult>,
     rx: mpsc::Receiver<WifiScanResult>,
@@ -457,6 +458,12 @@ struct NetModalState {
     last_io_poll: Option<Instant>,
     io_tx: mpsc::Sender<IoDevicesSnapshot>,
     io_rx: mpsc::Receiver<IoDevicesSnapshot>,
+    topology: Option<HomeNetworkTopology>,
+    selected_topo: usize,
+    topo_scanned: bool,
+    topo_scanning: bool,
+    topo_tx: mpsc::Sender<HomeNetworkTopology>,
+    topo_rx: mpsc::Receiver<HomeNetworkTopology>,
 }
 
 impl NetModalState {
@@ -465,6 +472,7 @@ impl NetModalState {
         let (probe_tx, probe_rx) = mpsc::channel();
         let (bt_tx, bt_rx) = mpsc::channel();
         let (io_tx, io_rx) = mpsc::channel();
+        let (topo_tx, topo_rx) = mpsc::channel();
         Self {
             tab: NetModalTab::WifiDevices,
             chart_expanded: false,
@@ -475,6 +483,7 @@ impl NetModalState {
             scanned: false,
             scanning: false,
             last_wifi_poll: None,
+            last_sweep_poll: None,
             last_wifi_ip: String::new(),
             tx,
             rx,
@@ -498,6 +507,12 @@ impl NetModalState {
             last_io_poll: None,
             io_tx,
             io_rx,
+            topology: None,
+            selected_topo: 0,
+            topo_scanned: false,
+            topo_scanning: false,
+            topo_tx,
+            topo_rx,
         }
     }
 
@@ -547,7 +562,7 @@ struct TuiApp {
 impl TuiApp {
     fn new(opts: TuiOptions) -> Self {
         let mut collector = SystemCollector::with_protected(opts.protected_names.clone());
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(100));
         // Start with zero background process scanning until user opens Free Up or Net/Ports
         let snapshot = collector.sample(false);
         let mut history = TelemetryHistory::new();
@@ -555,7 +570,7 @@ impl TuiApp {
 
         let mut net_modal = NetModalState::new();
         net_modal.last_wifi_ip = snapshot.net.local_ip.clone();
-        // Kick off non-blocking background scans so the live dashboard Wi-Fi, Bluetooth & I/O tables populate right away!
+        // Kick off non-blocking background scans (including gentle /24 LAN sweep) right away!
         start_wifi_scan(
             &net_modal.tx,
             &mut net_modal.scanning,
@@ -563,8 +578,10 @@ impl TuiApp {
             snapshot.net.primary_iface.clone(),
             None,
             None,
+            true,
         );
         net_modal.last_wifi_poll = Some(Instant::now());
+        net_modal.last_sweep_poll = Some(Instant::now());
         start_bluetooth_scan(&net_modal.bt_tx, &mut net_modal.bt_scanning);
         net_modal.last_bt_poll = Some(Instant::now());
         start_io_scan(&net_modal.io_tx, &mut net_modal.io_scanning);
@@ -668,7 +685,8 @@ impl TuiApp {
             self.dirty = true;
         }
         while let Ok((wifi, devices, done)) = self.net_modal.rx.try_recv() {
-            if let Some(ref w) = wifi {
+            let has_wifi = wifi.is_some();
+            if let Some(mut w) = wifi {
                 if let Some(rssi) = w.signal_dbm {
                     if (-110..=-15).contains(&rssi) && self.history.latest_probe.wifi_rssi_dbm.is_none() {
                         self.history.wifi_rssi.push(rssi as i16);
@@ -677,13 +695,50 @@ impl TuiApp {
                         self.history.latest_probe.wifi_tx_mbps = w.tx_rate_mbps;
                     }
                 }
+                // Preserve cached SSID/MCS/IP fields if a fast poll missed them while still connected
+                if w.connected {
+                    if let Some(prev) = &self.net_modal.wifi {
+                        if w.ssid.is_none() {
+                            w.ssid = prev.ssid.clone();
+                        }
+                        if w.mcs_index.is_none() {
+                            w.mcs_index = prev.mcs_index;
+                        }
+                        if w.gateway_ip.is_none() {
+                            w.gateway_ip = prev.gateway_ip.clone();
+                        }
+                        if w.subnet_mask.is_none() {
+                            w.subnet_mask = prev.subnet_mask.clone();
+                        }
+                        if w.dns_servers.is_empty() {
+                            w.dns_servers = prev.dns_servers.clone();
+                        }
+                    }
+                }
+                self.net_modal.wifi = Some(w);
             }
-            if wifi.is_some() {
-                self.net_modal.wifi = wifi;
+            if done || !devices.is_empty() {
+                if !devices.is_empty() || self.net_modal.devices.is_empty() {
+                    self.net_modal.devices = devices;
+                } else {
+                    // Retain any non-ARP ICMP-only peers if a fast passive poll skipped active sweep
+                    let existing_icmp: Vec<LanDevice> = self
+                        .net_modal
+                        .devices
+                        .iter()
+                        .filter(|d| d.mac == "-")
+                        .cloned()
+                        .collect();
+                    if existing_icmp.is_empty() {
+                        self.net_modal.devices = devices;
+                    }
+                }
             }
-            self.net_modal.devices = devices;
-            if done {
+            // Phase 1 already resolved ARP devices cleanly; never stall the UI on Phase 2 fallback
+            if has_wifi || done {
                 self.net_modal.scanned = true;
+            }
+            if done {
                 self.net_modal.scanning = false;
             }
             // Kick off immediate latency + RF probe as soon as gateway/DNS info lands!
@@ -753,6 +808,14 @@ impl TuiApp {
                 .map(|b| b.devices.len())
                 .unwrap_or(0);
             self.net_modal.selected_io = self.net_modal.selected_io.min(io_len.saturating_sub(1));
+            self.dirty = true;
+        }
+        while let Ok(topo) = self.net_modal.topo_rx.try_recv() {
+            let topo_len = topo.nodes.len();
+            self.net_modal.topology = Some(topo);
+            self.net_modal.topo_scanned = true;
+            self.net_modal.topo_scanning = false;
+            self.net_modal.selected_topo = self.net_modal.selected_topo.min(topo_len.saturating_sub(1));
             self.dirty = true;
         }
     }
@@ -906,6 +969,17 @@ impl TuiApp {
                         .io_table_state
                         .select(Some(self.net_modal.selected_io));
                 }
+                let topo_len = self
+                    .net_modal
+                    .topology
+                    .as_ref()
+                    .map(|t| t.nodes.len())
+                    .unwrap_or(0);
+                self.net_modal.selected_topo = if topo_len == 0 {
+                    0
+                } else {
+                    self.net_modal.selected_topo.min(topo_len - 1)
+                };
             }
             _ => {}
         }
@@ -928,9 +1002,9 @@ impl TuiApp {
             lan_devices: &self.net_modal.devices,
             bluetooth: self.net_modal.bluetooth.as_ref(),
             io_devices: self.net_modal.io_devices.as_ref(),
-            scanning_wifi: self.net_modal.scanning,
-            scanning_bt: self.net_modal.bt_scanning,
-            scanning_io: self.net_modal.io_scanning,
+            scanning_wifi: self.net_modal.scanning && !self.net_modal.scanned,
+            scanning_bt: self.net_modal.bt_scanning && !self.net_modal.bt_scanned,
+            scanning_io: self.net_modal.io_scanning && !self.net_modal.io_scanned,
         };
         render_dashboard(
             f,
@@ -1056,7 +1130,11 @@ impl TuiApp {
                     chart_expanded: self.net_modal.chart_expanded,
                     wifi: self.net_modal.wifi.as_ref(),
                     devices: &self.net_modal.devices,
+                    scanned: self.net_modal.scanned,
                     scanning: self.net_modal.scanning,
+                    topology: self.net_modal.topology.as_ref(),
+                    selected_topo: self.net_modal.selected_topo,
+                    topo_scanning: self.net_modal.topo_scanning,
                     bluetooth: self.net_modal.bluetooth.as_ref(),
                     bt_scanning: self.net_modal.bt_scanning,
                     io_devices: self.net_modal.io_devices.as_ref(),
@@ -1286,6 +1364,7 @@ impl TuiApp {
             KeyCode::Char('f') | KeyCode::Char('3') => Some(UiAction::OpenRam),
             KeyCode::Char('d') | KeyCode::Char('4') => Some(UiAction::OpenDisk),
             KeyCode::Char('n') | KeyCode::Char('5') => Some(UiAction::OpenNet),
+            KeyCode::Char('w') => Some(UiAction::OpenTopology),
             KeyCode::Char('b') => Some(UiAction::OpenBluetooth),
             KeyCode::Char('i') => Some(UiAction::OpenIo),
             KeyCode::Char('v') => Some(UiAction::OpenFan),
@@ -1556,13 +1635,23 @@ impl TuiApp {
             .as_ref()
             .map(|b| b.devices.len())
             .unwrap_or(0);
+        let topo_len = self
+            .net_modal
+            .topology
+            .as_ref()
+            .map(|t| t.nodes.len())
+            .unwrap_or(0);
         match code {
             KeyCode::Esc | KeyCode::Char('q') => Some(UiAction::CloseModal),
-            KeyCode::Up | KeyCode::Char('w') => {
+            KeyCode::Up | KeyCode::Left | KeyCode::Char('w') => {
                 match self.net_modal.tab {
                     NetModalTab::WifiDevices => {
                         self.net_modal.selected_device =
                             self.net_modal.selected_device.saturating_sub(1);
+                    }
+                    NetModalTab::Topology => {
+                        self.net_modal.selected_topo =
+                            self.net_modal.selected_topo.saturating_sub(1);
                     }
                     NetModalTab::Ports => {
                         self.selected_port = self.selected_port.saturating_sub(1);
@@ -1578,12 +1667,18 @@ impl TuiApp {
                 }
                 None
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Right | KeyCode::Char('j') => {
                 match self.net_modal.tab {
                     NetModalTab::WifiDevices => {
                         if !self.net_modal.devices.is_empty() {
                             self.net_modal.selected_device = (self.net_modal.selected_device + 1)
                                 .min(self.net_modal.devices.len() - 1);
+                        }
+                    }
+                    NetModalTab::Topology => {
+                        if topo_len > 0 {
+                            self.net_modal.selected_topo =
+                                (self.net_modal.selected_topo + 1).min(topo_len - 1);
                         }
                     }
                     NetModalTab::Ports => {
@@ -1608,8 +1703,22 @@ impl TuiApp {
                 None
             }
             KeyCode::Char('r') => Some(UiAction::NetRefresh),
+            KeyCode::Char('m')
+                if matches!(
+                    self.net_modal.tab,
+                    NetModalTab::WifiDevices | NetModalTab::Ports
+                ) =>
+            {
+                Some(UiAction::OpenTopology)
+            }
+            KeyCode::Char('p') if self.net_modal.tab == NetModalTab::Topology => {
+                Some(UiAction::OpenNet)
+            }
             KeyCode::Char('g') | KeyCode::Tab
-                if matches!(self.net_modal.tab, NetModalTab::WifiDevices | NetModalTab::Ports) =>
+                if matches!(
+                    self.net_modal.tab,
+                    NetModalTab::WifiDevices | NetModalTab::Topology | NetModalTab::Ports
+                ) =>
             {
                 Some(UiAction::NetToggleView)
             }
@@ -1623,6 +1732,11 @@ impl TuiApp {
                 NetModalTab::WifiDevices => {
                     self.net_modal.selected_device =
                         self.net_modal.selected_device.saturating_sub(1);
+                    None
+                }
+                NetModalTab::Topology => {
+                    self.net_modal.selected_topo =
+                        self.net_modal.selected_topo.saturating_sub(1);
                     None
                 }
                 NetModalTab::Bluetooth => {
@@ -1672,6 +1786,10 @@ impl TuiApp {
                         NetModalTab::WifiDevices => {
                             self.net_modal.selected_device =
                                 self.net_modal.selected_device.saturating_sub(2);
+                        }
+                        NetModalTab::Topology => {
+                            self.net_modal.selected_topo =
+                                self.net_modal.selected_topo.saturating_sub(1);
                         }
                         NetModalTab::Ports => {
                             self.selected_port = self.selected_port.saturating_sub(2);
@@ -1724,6 +1842,19 @@ impl TuiApp {
                                 self.net_modal.selected_device =
                                     (self.net_modal.selected_device + 2)
                                         .min(self.net_modal.devices.len() - 1);
+                                self.dirty = true;
+                            }
+                        }
+                        NetModalTab::Topology => {
+                            let topo_len = self
+                                .net_modal
+                                .topology
+                                .as_ref()
+                                .map(|t| t.nodes.len())
+                                .unwrap_or(0);
+                            if topo_len > 0 {
+                                self.net_modal.selected_topo =
+                                    (self.net_modal.selected_topo + 1).min(topo_len - 1);
                                 self.dirty = true;
                             }
                         }
@@ -1819,7 +1950,21 @@ impl TuiApp {
             UiAction::OpenWifi => {
                 self.modal = ActiveModal::NetDetail;
                 self.net_modal.tab = NetModalTab::WifiDevices;
-                if !self.net_modal.scanning {
+                let stale = self
+                    .net_modal
+                    .last_wifi_poll
+                    .map(|t| t.elapsed() >= Duration::from_secs(10))
+                    .unwrap_or(true);
+                let sweep_stale = self
+                    .net_modal
+                    .last_sweep_poll
+                    .map(|t| t.elapsed() >= Duration::from_secs(45))
+                    .unwrap_or(true);
+                if !self.net_modal.scanning && (!self.net_modal.scanned || stale || sweep_stale) {
+                    self.net_modal.last_wifi_poll = Some(Instant::now());
+                    if sweep_stale {
+                        self.net_modal.last_sweep_poll = Some(Instant::now());
+                    }
                     let cached_ssid = self.net_modal.wifi.as_ref().and_then(|w| w.ssid.clone());
                     let cached_mcs = self.net_modal.wifi.as_ref().and_then(|w| w.mcs_index);
                     start_wifi_scan(
@@ -1829,6 +1974,19 @@ impl TuiApp {
                         self.snapshot.net.primary_iface.clone(),
                         cached_ssid,
                         cached_mcs,
+                        sweep_stale,
+                    );
+                }
+            }
+            UiAction::OpenTopology => {
+                self.modal = ActiveModal::NetDetail;
+                self.net_modal.tab = NetModalTab::Topology;
+                if !self.net_modal.topo_scanned && !self.net_modal.topo_scanning {
+                    start_topology_scan(
+                        &self.net_modal.topo_tx,
+                        &mut self.net_modal.topo_scanning,
+                        self.snapshot.net.local_ip.clone(),
+                        self.snapshot.net.primary_iface.clone(),
                     );
                 }
             }
@@ -2282,6 +2440,16 @@ impl TuiApp {
                             start_io_scan(&self.net_modal.io_tx, &mut self.net_modal.io_scanning);
                         }
                     }
+                    NetModalTab::Topology => {
+                        if !self.net_modal.topo_scanning {
+                            start_topology_scan(
+                                &self.net_modal.topo_tx,
+                                &mut self.net_modal.topo_scanning,
+                                self.snapshot.net.local_ip.clone(),
+                                self.snapshot.net.primary_iface.clone(),
+                            );
+                        }
+                    }
                     NetModalTab::WifiDevices | NetModalTab::Ports => {
                         if !self.net_modal.probing {
                             self.net_modal.last_net_probe = Some(Instant::now());
@@ -2302,6 +2470,8 @@ impl TuiApp {
                             );
                         }
                         if !self.net_modal.scanning {
+                            self.net_modal.last_wifi_poll = Some(Instant::now());
+                            self.net_modal.last_sweep_poll = Some(Instant::now());
                             let cached_ssid = self.net_modal.wifi.as_ref().and_then(|w| w.ssid.clone());
                             let cached_mcs = self.net_modal.wifi.as_ref().and_then(|w| w.mcs_index);
                             start_wifi_scan(
@@ -2311,6 +2481,7 @@ impl TuiApp {
                                 self.snapshot.net.primary_iface.clone(),
                                 cached_ssid,
                                 cached_mcs,
+                                true,
                             );
                         }
                     }
@@ -2323,9 +2494,10 @@ impl TuiApp {
                         self.net_modal.tab = NetModalTab::Ports;
                         self.selected_port = 0;
                     }
-                    NetModalTab::Ports => {
+                    NetModalTab::Ports | NetModalTab::Topology => {
                         self.net_modal.tab = NetModalTab::WifiDevices;
                         if !self.net_modal.scanning && !self.net_modal.scanned {
+                            self.net_modal.last_sweep_poll = Some(Instant::now());
                             let cached_ssid = self.net_modal.wifi.as_ref().and_then(|w| w.ssid.clone());
                             let cached_mcs = self.net_modal.wifi.as_ref().and_then(|w| w.mcs_index);
                             start_wifi_scan(
@@ -2335,6 +2507,7 @@ impl TuiApp {
                                 self.snapshot.net.primary_iface.clone(),
                                 cached_ssid,
                                 cached_mcs,
+                                true,
                             );
                         }
                     }
@@ -2352,6 +2525,17 @@ impl TuiApp {
             UiAction::NetSelectDevice(idx) => {
                 if idx < self.net_modal.devices.len() {
                     self.net_modal.selected_device = idx;
+                }
+            }
+            UiAction::NetSelectTopoNode(idx) => {
+                let topo_len = self
+                    .net_modal
+                    .topology
+                    .as_ref()
+                    .map(|t| t.nodes.len())
+                    .unwrap_or(0);
+                if idx < topo_len {
+                    self.net_modal.selected_topo = idx;
                 }
             }
             UiAction::NetSelectBtDevice(idx) => {
@@ -3064,16 +3248,34 @@ impl TuiApp {
             self.net_modal.last_io_poll = Some(Instant::now());
             start_io_scan(&self.net_modal.io_tx, &mut self.net_modal.io_scanning);
         }
+        let ip_changed = self.net_modal.last_wifi_ip != self.snapshot.net.local_ip;
+        let wifi_poll_interval = if cfg!(target_os = "macos")
+            && self.net_modal.scanned
+            && self.net_modal.devices.is_empty()
+        {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(10)
+        };
         if !self.net_modal.scanning
-            && self
-                .net_modal
-                .last_wifi_poll
-                .map(|t| t.elapsed() >= Duration::from_secs(5))
-                .unwrap_or(true)
+            && (ip_changed
+                || self
+                    .net_modal
+                    .last_wifi_poll
+                    .map(|t| t.elapsed() >= wifi_poll_interval)
+                    .unwrap_or(true))
         {
             self.net_modal.last_wifi_poll = Some(Instant::now());
-            let ip_changed = self.net_modal.last_wifi_ip != self.snapshot.net.local_ip;
             self.net_modal.last_wifi_ip = self.snapshot.net.local_ip.clone();
+            let do_sweep = ip_changed
+                || self
+                    .net_modal
+                    .last_sweep_poll
+                    .map(|t| t.elapsed() >= Duration::from_secs(60))
+                    .unwrap_or(true);
+            if do_sweep {
+                self.net_modal.last_sweep_poll = Some(Instant::now());
+            }
             let cached_ssid = if ip_changed {
                 None
             } else {
@@ -3091,6 +3293,7 @@ impl TuiApp {
                 self.snapshot.net.primary_iface.clone(),
                 cached_ssid,
                 cached_mcs,
+                do_sweep,
             );
         }
 

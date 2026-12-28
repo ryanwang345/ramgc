@@ -346,6 +346,95 @@ pub struct LanDevice {
     pub is_permanent: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LanServiceInfo {
+    pub port: u16,
+    pub protocol: String,
+    pub label: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum LanNodeRole {
+    Gateway,
+    ThisMac,
+    AppleDevice,
+    NasOrServer,
+    Printer,
+    SmartIot,
+    MobilePrivate,
+    LanHost,
+}
+
+impl LanNodeRole {
+    /// Single-width crisp Unicode icon (avoids multi-cell emoji alignment drift in terminals).
+    pub fn icon(self) -> &'static str {
+        match self {
+            LanNodeRole::Gateway => "◈",
+            LanNodeRole::ThisMac => "★",
+            LanNodeRole::AppleDevice => "◆",
+            LanNodeRole::NasOrServer => "▣",
+            LanNodeRole::Printer => "⎙",
+            LanNodeRole::SmartIot => "◎",
+            LanNodeRole::MobilePrivate => "●",
+            LanNodeRole::LanHost => "○",
+        }
+    }
+
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (LanNodeRole::Gateway, true) => "网关路由",
+            (LanNodeRole::Gateway, false) => "Router",
+            (LanNodeRole::ThisMac, true) => "本机 Mac",
+            (LanNodeRole::ThisMac, false) => "This Mac",
+            (LanNodeRole::AppleDevice, true) => "Apple 设备",
+            (LanNodeRole::AppleDevice, false) => "Apple",
+            (LanNodeRole::NasOrServer, true) => "NAS/服务",
+            (LanNodeRole::NasOrServer, false) => "Server/NAS",
+            (LanNodeRole::Printer, true) => "打印机",
+            (LanNodeRole::Printer, false) => "Printer",
+            (LanNodeRole::SmartIot, true) => "智能家居",
+            (LanNodeRole::SmartIot, false) => "Smart IoT",
+            (LanNodeRole::MobilePrivate, true) => "移动终端",
+            (LanNodeRole::MobilePrivate, false) => "Mobile",
+            (LanNodeRole::LanHost, true) => "局域网设备",
+            (LanNodeRole::LanHost, false) => "LAN Host",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LanTopologyNode {
+    pub ip: String,
+    pub mac: String,
+    pub interface: String,
+    pub hostname: Option<String>,
+    pub device_model: Option<String>,
+    pub role: LanNodeRole,
+    pub rtt_ms: Option<f32>,
+    pub is_self: bool,
+    pub is_gateway: bool,
+    pub is_private_mac: bool,
+    pub open_ports: Vec<LanServiceInfo>,
+    pub mdns_services: Vec<String>,
+    pub discovery_source: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HomeNetworkTopology {
+    pub ssid: Option<String>,
+    pub interface: String,
+    pub subnet_cidr: String,
+    pub local_ip: String,
+    pub gateway_ip: Option<String>,
+    pub dns_servers: Vec<String>,
+    pub wan_target: Option<String>,
+    pub wan_rtt_ms: Option<f32>,
+    pub nodes: Vec<LanTopologyNode>,
+    pub scan_duration_ms: u64,
+    pub scanned_at: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct BluetoothController {
     pub address: String,
@@ -814,12 +903,17 @@ pub struct NetProbeSample {
 pub struct NetQualitySummary {
     pub gateway_last_ms: Option<f32>,
     pub wan_last_ms: Option<f32>,
+    pub wan_avg_ms: Option<f32>,
     pub latency_peak_ms: f32,
     pub jitter_ms: Option<f32>,
     pub loss_pct: f32,
     pub probe_count: usize,
     pub down_peak_bps: f64,
     pub up_peak_bps: f64,
+    pub down_avg_bps: f64,
+    pub up_avg_bps: f64,
+    pub rssi_min_dbm: Option<i16>,
+    pub rssi_max_dbm: Option<i16>,
 }
 
 #[derive(Debug, Clone)]
@@ -892,11 +986,14 @@ impl TelemetryHistory {
         out
     }
 
-    /// Compute rolling throughput peaks, latest Gateway/WAN latency, mean consecutive jitter, and packet loss %.
+    /// Compute rolling throughput peaks/averages, Gateway/WAN latency stats, jitter, loss %, and RSSI range.
     pub fn net_quality_summary(&self) -> NetQualitySummary {
         let net_arr = self.net_ordered();
         let mut down_peak_bps = 0.0f64;
         let mut up_peak_bps = 0.0f64;
+        let mut down_sum = 0.0f64;
+        let mut up_sum = 0.0f64;
+        let mut net_active = 0usize;
         for &(d, u) in &net_arr {
             if d > down_peak_bps {
                 down_peak_bps = d;
@@ -904,12 +1001,21 @@ impl TelemetryHistory {
             if u > up_peak_bps {
                 up_peak_bps = u;
             }
+            if d > 0.0 || u > 0.0 {
+                down_sum += d;
+                up_sum += u;
+                net_active += 1;
+            }
         }
+        let down_avg_bps = if net_active > 0 { down_sum / net_active as f64 } else { 0.0 };
+        let up_avg_bps = if net_active > 0 { up_sum / net_active as f64 } else { 0.0 };
 
         let lat_arr = self.net_latency_ordered();
         let mut gateway_last_ms = self.latest_probe.gateway_rtt_ms;
         let mut wan_last_ms = self.latest_probe.wan_rtt_ms;
         let mut latency_peak_ms = 0.0f32;
+        let mut wan_sum = 0.0f32;
+        let mut wan_ok = 0usize;
         let mut wan_attempted = 0usize;
         let mut wan_lost = 0usize;
         let mut gw_attempted = 0usize;
@@ -932,6 +1038,8 @@ impl TelemetryHistory {
 
             if wan > 0.0 {
                 wan_last_ms = Some(wan);
+                wan_sum += wan;
+                wan_ok += 1;
                 if wan > latency_peak_ms {
                     latency_peak_ms = wan;
                 }
@@ -967,15 +1075,30 @@ impl TelemetryHistory {
             None
         };
 
+        let rssi_arr = self.wifi_rssi_ordered();
+        let mut rssi_min_dbm: Option<i16> = None;
+        let mut rssi_max_dbm: Option<i16> = None;
+        for &r in &rssi_arr {
+            if r < 0 {
+                rssi_min_dbm = Some(rssi_min_dbm.map_or(r, |m| m.min(r)));
+                rssi_max_dbm = Some(rssi_max_dbm.map_or(r, |m| m.max(r)));
+            }
+        }
+
         NetQualitySummary {
             gateway_last_ms,
             wan_last_ms,
+            wan_avg_ms: (wan_ok > 0).then(|| wan_sum / wan_ok as f32),
             latency_peak_ms,
             jitter_ms,
             loss_pct,
             probe_count,
             down_peak_bps,
             up_peak_bps,
+            down_avg_bps,
+            up_avg_bps,
+            rssi_min_dbm,
+            rssi_max_dbm,
         }
     }
 

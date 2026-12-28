@@ -7,9 +7,10 @@
 use super::ram::pad_right_aligned;
 use super::{modal_frame, modal_rect};
 use crate::state::{
-    format_gib, format_gib_short, format_rate, format_rate_short, BluetoothDevice,
-    BluetoothSnapshot, IoDeviceKind, IoDevicesSnapshot, LanDevice, NetQualitySummary,
-    SystemSnapshot, TelemetryHistory, WifiStatus,
+    format_bytes_human, format_gib, format_gib_short, format_rate, format_rate_short,
+    BluetoothDevice, BluetoothSnapshot, HomeNetworkTopology, IoDeviceKind, IoDevicesSnapshot,
+    LanDevice, LanNodeRole, LanTopologyNode, NetQualitySummary, SystemSnapshot, TelemetryHistory,
+    WifiStatus,
 };
 use crate::ui::actions::{
     button_bar_rows, display_width, render_button_bar, truncate_to_width, ActionButton, HitMap,
@@ -35,7 +36,11 @@ pub struct NetModalContext<'a> {
     pub chart_expanded: bool,
     pub wifi: Option<&'a WifiStatus>,
     pub devices: &'a [LanDevice],
+    pub scanned: bool,
     pub scanning: bool,
+    pub topology: Option<&'a HomeNetworkTopology>,
+    pub selected_topo: usize,
+    pub topo_scanning: bool,
     pub bluetooth: Option<&'a BluetoothSnapshot>,
     pub bt_scanning: bool,
     pub io_devices: Option<&'a IoDevicesSnapshot>,
@@ -70,6 +75,7 @@ pub fn render_net_modal(
         .map(|i| i.devices.iter().filter(|d| d.connected).count())
         .unwrap_or(0);
     let io_total = ctx.io_devices.map(|i| i.devices.len()).unwrap_or(0);
+    let topo_total = ctx.topology.map(|t| t.nodes.len()).unwrap_or(0);
     let title = match (ctx.tab, zh, narrow) {
         (NetModalTab::WifiDevices, true, true) => {
             format!(" Wi-Fi 与设备 ({}) ", ctx.devices.len())
@@ -82,6 +88,18 @@ pub fn render_net_modal(
         }
         (NetModalTab::WifiDevices, false, false) => {
             format!(" Wi-Fi Status & Connected LAN Devices ({}) ", ctx.devices.len())
+        }
+        (NetModalTab::Topology, true, true) => {
+            format!(" 全屋拓扑 ({}) ", topo_total)
+        }
+        (NetModalTab::Topology, true, false) => {
+            format!(" 全屋家庭网络拓扑扫描图 (发现 {} 台活跃设备) ", topo_total)
+        }
+        (NetModalTab::Topology, false, true) => {
+            format!(" LAN Map ({}) ", topo_total)
+        }
+        (NetModalTab::Topology, false, false) => {
+            format!(" Home Network Topology Scanner ({} hosts) ", topo_total)
         }
         (NetModalTab::Ports, true, true) => {
             format!(" 网络与监听端口 ({}) ", snap.listening_ports.len())
@@ -144,24 +162,40 @@ pub fn render_net_modal(
     };
     let btns: Vec<ActionButton<'_>> = match (ctx.tab, zh, narrow) {
         (NetModalTab::WifiDevices, true, n) => vec![
+            ActionButton { key: "[m]", label: if n { "拓扑" } else { "全屋拓扑" }, key_color: theme.green, action: UiAction::OpenTopology },
             ActionButton { key: "[g]", label: if n { "端口" } else { "网卡与端口" }, key_color: theme.teal, action: UiAction::NetToggleView },
             ActionButton { key: "[z]", label: zoom_lbl_zh, key_color: theme.amber, action: UiAction::NetToggleChartZoom },
             ActionButton { key: "[r]", label: "刷新", key_color: theme.teal, action: UiAction::NetRefresh },
             ActionButton { key: "[Esc]", label: "返回", key_color: theme.blue, action: UiAction::CloseModal },
         ],
         (NetModalTab::WifiDevices, false, n) => vec![
+            ActionButton { key: "[m]", label: if n { "Map" } else { "LAN Map" }, key_color: theme.green, action: UiAction::OpenTopology },
             ActionButton { key: "[g]", label: if n { "Ports" } else { "Net & Ports" }, key_color: theme.teal, action: UiAction::NetToggleView },
             ActionButton { key: "[z]", label: zoom_lbl_en, key_color: theme.amber, action: UiAction::NetToggleChartZoom },
             ActionButton { key: "[r]", label: "Refresh", key_color: theme.teal, action: UiAction::NetRefresh },
             ActionButton { key: "[Esc]", label: "Close", key_color: theme.blue, action: UiAction::CloseModal },
         ],
+        (NetModalTab::Topology, true, n) => vec![
+            ActionButton { key: "[r]", label: if n { "重扫" } else { "全网扫描" }, key_color: theme.green, action: UiAction::NetRefresh },
+            ActionButton { key: "[g]", label: if n { "WiFi" } else { "Wi-Fi与曲线" }, key_color: theme.teal, action: UiAction::NetToggleView },
+            ActionButton { key: "[p]", label: if n { "端口" } else { "本机端口" }, key_color: theme.amber, action: UiAction::OpenNet },
+            ActionButton { key: "[Esc]", label: "返回", key_color: theme.blue, action: UiAction::CloseModal },
+        ],
+        (NetModalTab::Topology, false, n) => vec![
+            ActionButton { key: "[r]", label: if n { "Scan" } else { "Deep Scan" }, key_color: theme.green, action: UiAction::NetRefresh },
+            ActionButton { key: "[g]", label: if n { "WiFi" } else { "Wi-Fi" }, key_color: theme.teal, action: UiAction::NetToggleView },
+            ActionButton { key: "[p]", label: "Ports", key_color: theme.amber, action: UiAction::OpenNet },
+            ActionButton { key: "[Esc]", label: "Close", key_color: theme.blue, action: UiAction::CloseModal },
+        ],
         (NetModalTab::Ports, true, n) => vec![
-            ActionButton { key: "[g]", label: if n { "拓扑" } else { "Wi-Fi与拓扑图" }, key_color: theme.teal, action: UiAction::NetToggleView },
+            ActionButton { key: "[m]", label: if n { "拓扑" } else { "全屋拓扑" }, key_color: theme.green, action: UiAction::OpenTopology },
+            ActionButton { key: "[g]", label: if n { "WiFi" } else { "Wi-Fi与曲线" }, key_color: theme.teal, action: UiAction::NetToggleView },
             ActionButton { key: "[k]", label: if n { "关闭程序" } else { "关闭占端口程序" }, key_color: theme.amber, action: UiAction::NetTermPort },
             ActionButton { key: "[r]", label: "刷新", key_color: theme.teal, action: UiAction::NetRefresh },
             ActionButton { key: "[Esc]", label: "返回", key_color: theme.blue, action: UiAction::CloseModal },
         ],
         (NetModalTab::Ports, false, n) => vec![
+            ActionButton { key: "[m]", label: if n { "Map" } else { "LAN Map" }, key_color: theme.green, action: UiAction::OpenTopology },
             ActionButton { key: "[g]", label: if n { "WiFi" } else { "Wi-Fi & Graphs" }, key_color: theme.teal, action: UiAction::NetToggleView },
             ActionButton { key: "[k]", label: if n { "Term" } else { "Term Owner" }, key_color: theme.amber, action: UiAction::NetTermPort },
             ActionButton { key: "[r]", label: "Refresh", key_color: theme.teal, action: UiAction::NetRefresh },
@@ -190,6 +224,9 @@ pub fn render_net_modal(
         NetModalTab::WifiDevices => {
             render_wifi_and_devices_tab(f, body_chunks[0], snap, dev_table_state, ctx, narrow, zh, theme, hits);
         }
+        NetModalTab::Topology => {
+            render_topology_tab(f, body_chunks[0], ctx, narrow, zh, theme, hits);
+        }
         NetModalTab::Ports => {
             render_ports_tab(f, body_chunks[0], snap, port_table_state, ctx, narrow, zh, theme, hits);
         }
@@ -216,25 +253,32 @@ fn render_wifi_and_devices_tab(
     theme: &Theme,
     hits: &mut HitMap,
 ) {
-    let needs_two_ip_lines = narrow || area.width < 104;
+    let q = ctx.history.net_quality_summary();
+    let (diag_txt, diag_color) =
+        evaluate_net_diagnosis(snap, ctx.wifi, &q, zh, narrow || area.width < 84, theme);
+
     let wifi_card_h = if area.height < 15 {
         4
-    } else if needs_two_ip_lines {
+    } else if narrow {
         7
     } else {
         6
     };
-    let guide_h = if !ctx.chart_expanded && area.height >= 24 { 4 } else { 0 };
+    let guide_h = if !ctx.chart_expanded && area.height >= 26 { 3 } else { 0 };
     let avail_mid = area.height.saturating_sub(wifi_card_h + guide_h);
-    let chart_card_h = if avail_mid < 14 {
+    let chart_card_h = if avail_mid < 13 {
         0
     } else if ctx.chart_expanded {
-        avail_mid.saturating_sub(6).max(8)
+        avail_mid.saturating_sub(5).max(8)
     } else if narrow {
-        avail_mid.saturating_sub(14).clamp(7, 11)
+        avail_mid.saturating_sub(11).clamp(7, 11)
     } else {
-        let min_dev_h = (ctx.devices.len() as u16 + 3).clamp(7, 11);
-        avail_mid.saturating_sub(min_dev_h).clamp(8, 18)
+        let desired_dev_h = if ctx.devices.is_empty() {
+            8
+        } else {
+            (ctx.devices.len() as u16 + 3).clamp(5, 11)
+        };
+        avail_mid.saturating_sub(desired_dev_h).clamp(8, 22)
     };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -246,18 +290,47 @@ fn render_wifi_and_devices_tab(
         ])
         .split(area);
 
-    // 1. Wi-Fi Status Card (spacious rounded layout, adapts cleanly from mobile to ultrawide)
-    let w_block = Block::default()
+    // 1. Unified Wi-Fi & End-to-End Link Status Card (zero nested inner boxes!)
+    let w_title = if zh {
+        " Wi-Fi 与链路状态 "
+    } else {
+        " Wi-Fi & Link Status "
+    };
+    let mut w_block = Block::default()
         .title(Span::styled(
-            if zh { " Wi-Fi 无线连接状态 " } else { " Wi-Fi Connection Status " },
+            w_title,
             Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border))
         .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+
+    let diag_badge = format!(" {} ", diag_txt);
+    if display_width(w_title) + display_width(&diag_badge) + 4 <= chunks[0].width {
+        w_block = w_block.title_top(
+            Line::from(Span::styled(
+                diag_badge,
+                Style::default().fg(diag_color).add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
     let w_inner = w_block.inner(chunks[0]);
     f.render_widget(w_block, chunks[0]);
+
+    let gw_ip = ctx
+        .wifi
+        .and_then(|w| w.gateway_ip.as_deref())
+        .or_else(|| ctx.devices.iter().find(|d| d.is_gateway).map(|d| d.ip.as_str()))
+        .unwrap_or("-");
+    let wan_ip = if !ctx.history.wan_target.is_empty() {
+        ctx.history.wan_target.as_str()
+    } else {
+        ctx.wifi
+            .and_then(|w| w.dns_servers.first().map(|s| s.as_str()))
+            .unwrap_or("1.1.1.1")
+    };
 
     if let Some(wifi) = ctx.wifi {
         let rows = Layout::default()
@@ -276,7 +349,7 @@ fn render_wifi_and_devices_tab(
             .ssid
             .as_deref()
             .unwrap_or(if wifi.connected {
-                if ctx.scanning {
+                if !ctx.scanned && ctx.scanning {
                     if zh { "已连接（读取 SSID 中…）" } else { "Connected (reading SSID…)" }
                 } else if zh {
                     "已连接"
@@ -289,17 +362,20 @@ fn render_wifi_and_devices_tab(
                 "Disconnected"
             });
         let gen_s = wifi.wifi_gen_label().unwrap_or_default();
-        let rate_s = wifi
-            .tx_rate_mbps
-            .map(|r| format!("{} Mbps", r))
-            .unwrap_or_default();
+        let ch_s = wifi.channel.as_deref().unwrap_or("-");
+        let sec_s = wifi.security.as_deref().unwrap_or("-");
+        let rate_s = match (wifi.tx_rate_mbps, wifi.mcs_index) {
+            (Some(r), Some(mcs)) if !narrow => format!("{} Mbps · MCS {}", r, mcs),
+            (Some(r), _) => format!("{} Mbps", r),
+            _ => String::new(),
+        };
 
-        // Row 1: Status dot + SSID + Wi-Fi gen (left) | TX Rate Mbps (right)
+        // Row 1: SSID + PHY Gen + Channel + Security (left) | Link Rate & MCS (right)
         if rows[0].height >= 1 {
             let mut l1 = vec![
                 Span::styled(conn_dot, Style::default().fg(conn_c).add_modifier(Modifier::BOLD)),
                 Span::styled(
-                    truncate_to_width(ssid_txt, if narrow { 22 } else { 36 }),
+                    truncate_to_width(ssid_txt, if narrow { 20 } else { 32 }),
                     Style::default()
                         .fg(theme.text_primary)
                         .add_modifier(Modifier::BOLD),
@@ -309,7 +385,14 @@ fn render_wifi_and_devices_tab(
                 l1.push(Span::styled("  │  ", Style::default().fg(theme.text_muted)));
                 l1.push(Span::styled(gen_s, Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)));
             }
-            if !rate_s.is_empty() && rows[0].width > 16 {
+            if !narrow && rows[0].width >= 88 {
+                l1.push(Span::styled("  │  ", Style::default().fg(theme.text_muted)));
+                l1.push(Span::styled(
+                    if zh { format!("信道 {} · {}", ch_s, sec_s) } else { format!("Ch {} · {}", ch_s, sec_s) },
+                    Style::default().fg(theme.text_muted),
+                ));
+            }
+            if !rate_s.is_empty() && rows[0].width > 18 {
                 let rw = display_width(&rate_s);
                 let split = Layout::default()
                     .direction(Direction::Horizontal)
@@ -328,7 +411,7 @@ fn render_wifi_and_devices_tab(
             }
         }
 
-        // Row 2: Vivid Signal bar + dBm quality + SNR + MCS
+        // Row 2: Signal Bar + dBm + SNR + Noise + Mask (or Channel on mid widths)
         let sig_ratio = wifi.signal_ratio().unwrap_or(0.0);
         let sig_color = match wifi.signal_dbm {
             Some(s) if s >= -55 => theme.green,
@@ -346,12 +429,12 @@ fn render_wifi_and_devices_tab(
             (Some(s), false) if s >= -70 => format!("{} dBm Good", s),
             (Some(s), false) if s >= -80 => format!("{} dBm Fair", s),
             (Some(s), false) => format!("{} dBm Weak", s),
-            (None, true) if ctx.scanning => "读取射频详情中…".to_string(),
-            (None, false) if ctx.scanning => "Loading radio info…".to_string(),
+            (None, true) if !ctx.scanned && ctx.scanning => "读取射频详情中…".to_string(),
+            (None, false) if !ctx.scanned && ctx.scanning => "Loading radio info…".to_string(),
             (None, _) => "N/A".to_string(),
         };
         if rows[1].height >= 1 && rows[1].width >= 20 {
-            let bar_w = if narrow { 8u16 } else if w_inner.width < 76 { 12u16 } else { 18u16 };
+            let bar_w = if narrow { 7u16 } else if w_inner.width < 76 { 10u16 } else { 14u16 };
             let r2_parts = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([
@@ -385,7 +468,7 @@ fn render_wifi_and_devices_tab(
                 ));
             }
             if let Some(noise) = wifi.noise_dbm {
-                if !narrow && w_inner.width >= 82 {
+                if !narrow && w_inner.width >= 76 {
                     rest_spans.push(Span::styled(
                         if zh {
                             format!(" (底噪 {} dBm)", noise)
@@ -396,90 +479,99 @@ fn render_wifi_and_devices_tab(
                     ));
                 }
             }
-            if !narrow && w_inner.width >= 68 {
-                if let Some(mcs) = wifi.mcs_index {
-                    rest_spans.push(Span::styled(
-                        format!("  │  MCS {}", mcs),
-                        Style::default().fg(theme.teal),
-                    ));
-                }
+            if !narrow && w_inner.width >= 96 {
+                let mask_s = wifi.subnet_mask.as_deref().unwrap_or("-");
+                rest_spans.push(Span::styled(
+                    if zh {
+                        format!("  │  子网 {}", mask_s)
+                    } else {
+                        format!("  │  Mask {}", mask_s)
+                    },
+                    Style::default().fg(theme.text_muted),
+                ));
             }
             f.render_widget(Paragraph::new(Line::from(rest_spans)), r2_parts[2]);
         }
 
-        // Row 3: Channel / Band / Security / Interface
-        let ch_s = wifi.channel.as_deref().unwrap_or("-");
-        let sec_s = wifi.security.as_deref().unwrap_or("-");
+        // Row 3: Borderless, full-width proportional 3-Hop Link Pipeline when width >= 94,
+        // or clean IP/GW row on mid-narrow widths (where Charts card shows the compact link line).
         if rows[2].height >= 1 {
-            let mut r3 = vec![
-                Span::styled(if zh { "信道 " } else { "Ch   " }, Style::default().fg(theme.text_muted)),
-                Span::styled(ch_s, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-                Span::styled(if narrow { " · " } else { "  │  " }, Style::default().fg(theme.text_muted)),
-                Span::styled(if zh { "加密 " } else { "Sec " }, Style::default().fg(theme.text_muted)),
-                Span::styled(sec_s, Style::default().fg(theme.text_primary)),
-            ];
-            if !narrow {
-                r3.push(Span::styled("  │  ", Style::default().fg(theme.text_muted)));
-                r3.push(Span::styled(if zh { "网卡 " } else { "Iface " }, Style::default().fg(theme.text_muted)));
-                r3.push(Span::styled(wifi.interface.as_str(), Style::default().fg(theme.teal)));
+            if !narrow && rows[2].width >= 94 {
+                render_stretched_topology_pipeline(
+                    f, rows[2], snap, &q, gw_ip, wan_ip, &wifi.interface, zh, theme,
+                );
+            } else if !narrow {
+                let mask_s = wifi.subnet_mask.as_deref().unwrap_or("-");
+                let r3 = vec![
+                    Span::styled(if zh { "本机 " } else { "IP " }, Style::default().fg(theme.text_muted)),
+                    Span::styled(snap.net.local_ip.as_str(), Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+                    Span::styled("  │  ", Style::default().fg(theme.text_muted)),
+                    Span::styled(if zh { "网关 " } else { "GW " }, Style::default().fg(theme.text_muted)),
+                    Span::styled(gw_ip, Style::default().fg(theme.teal)),
+                    Span::styled("  │  ", Style::default().fg(theme.text_muted)),
+                    Span::styled(if zh { "子网 " } else { "Mask " }, Style::default().fg(theme.text_muted)),
+                    Span::styled(mask_s, Style::default().fg(theme.text_primary)),
+                ];
+                f.render_widget(Paragraph::new(Line::from(r3)), rows[2]);
+            } else {
+                let r3 = vec![
+                    Span::styled(if zh { "信道 " } else { "Ch   " }, Style::default().fg(theme.text_muted)),
+                    Span::styled(ch_s, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+                    Span::styled(" · ", Style::default().fg(theme.text_muted)),
+                    Span::styled(if zh { "加密 " } else { "Sec " }, Style::default().fg(theme.text_muted)),
+                    Span::styled(sec_s, Style::default().fg(theme.text_primary)),
+                ];
+                f.render_widget(Paragraph::new(Line::from(r3)), rows[2]);
             }
-            f.render_widget(Paragraph::new(Line::from(r3)), rows[2]);
         }
 
-        // Row 4: Local IP / Gateway / Subnet / DNS (full, zero awkward truncation!)
+        // Row 4: DNS & Cumulative Traffic (or full IP/GW/DNS on narrow screens)
         if rows[3].height >= 1 {
-            let gw_s = wifi.gateway_ip.as_deref().unwrap_or("-");
             let dns_s = if wifi.dns_servers.is_empty() {
                 "-".to_string()
             } else {
                 wifi.dns_servers.join(", ")
             };
-            let mask_s = wifi.subnet_mask.as_deref().unwrap_or("-");
-            let ip_lines = if narrow {
-                vec![
+            let (tot_rx, tot_tx) = total_physical_bytes(snap);
+            if narrow {
+                let ip_lines = vec![
                     Line::from(vec![
                         Span::styled(if zh { "本机 " } else { "IP " }, Style::default().fg(theme.text_muted)),
                         Span::styled(snap.net.local_ip.as_str(), Style::default().fg(theme.blue)),
                         Span::styled(if zh { " · 网关 " } else { " · GW " }, Style::default().fg(theme.text_muted)),
-                        Span::styled(gw_s, Style::default().fg(theme.teal)),
+                        Span::styled(gw_ip, Style::default().fg(theme.teal)),
                     ]),
                     Line::from(vec![
                         Span::styled("DNS ", Style::default().fg(theme.text_muted)),
                         Span::styled(dns_s, Style::default().fg(theme.text_primary)),
                     ]),
-                ]
-            } else if needs_two_ip_lines {
-                vec![
-                    Line::from(vec![
-                        Span::styled(if zh { "本机 " } else { "IP   " }, Style::default().fg(theme.text_muted)),
-                        Span::styled(snap.net.local_ip.as_str(), Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-                        Span::styled("  │  ", Style::default().fg(theme.text_muted)),
-                        Span::styled(if zh { "网关 " } else { "GW " }, Style::default().fg(theme.text_muted)),
-                        Span::styled(gw_s, Style::default().fg(theme.teal)),
-                        Span::styled("  │  ", Style::default().fg(theme.text_muted)),
-                        Span::styled(if zh { "子网 " } else { "Mask " }, Style::default().fg(theme.text_muted)),
-                        Span::styled(mask_s, Style::default().fg(theme.text_primary)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("DNS  ", Style::default().fg(theme.text_muted)),
-                        Span::styled(dns_s, Style::default().fg(theme.text_primary)),
-                    ]),
-                ]
+                ];
+                f.render_widget(Paragraph::new(ip_lines).wrap(Wrap { trim: true }), rows[3]);
             } else {
-                vec![Line::from(vec![
-                    Span::styled(if zh { "本机 " } else { "IP   " }, Style::default().fg(theme.text_muted)),
-                    Span::styled(snap.net.local_ip.as_str(), Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-                    Span::styled("  │  ", Style::default().fg(theme.text_muted)),
-                    Span::styled(if zh { "网关 " } else { "GW " }, Style::default().fg(theme.text_muted)),
-                    Span::styled(gw_s, Style::default().fg(theme.teal)),
-                    Span::styled("  │  ", Style::default().fg(theme.text_muted)),
-                    Span::styled(if zh { "子网 " } else { "Mask " }, Style::default().fg(theme.text_muted)),
-                    Span::styled(mask_s, Style::default().fg(theme.text_primary)),
-                    Span::styled("  │  DNS ", Style::default().fg(theme.text_muted)),
+                let mut r4 = vec![
+                    Span::styled("DNS  ", Style::default().fg(theme.text_muted)),
                     Span::styled(dns_s, Style::default().fg(theme.text_primary)),
-                ])]
-            };
-            f.render_widget(Paragraph::new(ip_lines).wrap(Wrap { trim: true }), rows[3]);
+                    Span::styled("  │  ", Style::default().fg(theme.text_muted)),
+                    Span::styled(if zh { "网卡 " } else { "Iface " }, Style::default().fg(theme.text_muted)),
+                    Span::styled(wifi.interface.as_str(), Style::default().fg(theme.teal)),
+                ];
+                if tot_rx > 0 || tot_tx > 0 {
+                    r4.push(Span::styled("  │  ", Style::default().fg(theme.text_muted)));
+                    r4.push(Span::styled(
+                        if zh { "开机累计 " } else { "Session " },
+                        Style::default().fg(theme.text_muted),
+                    ));
+                    r4.push(Span::styled(
+                        format!("↓{} ", format_bytes_human(tot_rx)),
+                        Style::default().fg(theme.blue),
+                    ));
+                    r4.push(Span::styled(
+                        format!("↑{}", format_bytes_human(tot_tx)),
+                        Style::default().fg(theme.teal),
+                    ));
+                }
+                f.render_widget(Paragraph::new(Line::from(r4)), rows[3]);
+            }
         }
     } else {
         let msg = if ctx.scanning {
@@ -495,7 +587,7 @@ fn render_wifi_and_devices_tab(
         );
     }
 
-    // 2. Live Network Waveform Charts & End-to-End Link Topology Card
+    // 2. Clean Borderless-Interior Real-Time Waveform Telemetry Card
     if chunks[1].height >= 6 {
         render_network_charts_and_topology(f, chunks[1], snap, ctx, narrow, zh, theme, true);
     }
@@ -505,7 +597,7 @@ fn render_wifi_and_devices_tab(
     let gw_cnt = ctx.devices.iter().filter(|d| d.is_gateway).count();
     let dev_title = if let Some((msg, _)) = ctx.toast {
         format!(" {} ", truncate_to_width(msg, chunks[2].width.saturating_sub(6)))
-    } else if ctx.scanning && ctx.devices.is_empty() {
+    } else if !ctx.scanned && ctx.scanning && ctx.devices.is_empty() {
         if zh {
             " 局域网 / Wi-Fi 活跃设备（扫描中…） ".to_string()
         } else {
@@ -549,7 +641,7 @@ fn render_wifi_and_devices_tab(
             .wifi
             .and_then(|w| w.gateway_ip.as_deref())
             .unwrap_or("192.168.1.1");
-        let empty_lines = if ctx.scanning {
+        let empty_lines = if !ctx.scanned && ctx.scanning {
             vec![Line::from(Span::styled(
                 if zh { "正在读取系统 ARP 活跃设备…" } else { "Reading OS ARP table…" },
                 Style::default().fg(theme.text_muted),
@@ -558,58 +650,52 @@ fn render_wifi_and_devices_tab(
             if zh {
                 vec![
                     Line::from(Span::styled(
-                        "未获取到局域网设备列表（系统隐私限制）",
+                        "普通权限下未获取到局域网设备（macOS 进程签名隐私限制）",
                         Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
                     )),
                     Line::from(Span::styled(
-                        "macOS 27 起限制未签名/自签二进制直接读取内核 ARP 邻居缓存表（sysctl 与 arp -an 均返回空）。",
+                        "macOS 会向未获本地网络授权的普通子进程返回空 ARP 表，而在终端直接运行系统 arp -an 不受此限。",
                         Style::default().fg(theme.text_muted),
                     )),
                     Line::from(""),
                     Line::from(vec![
                         Span::styled("• ", Style::default().fg(theme.teal)),
-                        Span::styled("在系统「终端」直接运行 ", Style::default().fg(theme.text_primary)),
-                        Span::styled("arp -an", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-                        Span::styled(" 查看近期与本机通信的设备", Style::default().fg(theme.text_primary)),
+                        Span::styled("使用 ", Style::default().fg(theme.text_primary)),
+                        Span::styled("sudo vitals", Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
+                        Span::styled(" 启动可在本表直接查看全部局域网已连设备", Style::default().fg(theme.text_primary)),
                     ]),
                     Line::from(vec![
                         Span::styled("• ", Style::default().fg(theme.teal)),
-                        Span::styled("或打开路由器管理页 ", Style::default().fg(theme.text_primary)),
+                        Span::styled("或在终端运行 ", Style::default().fg(theme.text_primary)),
+                        Span::styled("arp -an", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+                        Span::styled(" / 打开路由器管理页 ", Style::default().fg(theme.text_primary)),
                         Span::styled(format!("http://{}", gw_hint), Style::default().fg(theme.blue)),
-                        Span::styled(" 查看全部 Wi-Fi 已连设备", Style::default().fg(theme.text_primary)),
                     ]),
-                    Line::from(Span::styled(
-                        "（本工具不绕过系统隐私限制；在已授权环境或 Linux 下会自动读取并展示）",
-                        Style::default().fg(theme.text_muted),
-                    )),
                 ]
             } else {
                 vec![
                     Line::from(Span::styled(
-                        "No LAN devices visible (macOS privacy restriction)",
+                        "LAN devices hidden under standard privileges (macOS TCC)",
                         Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
                     )),
                     Line::from(Span::styled(
-                        "macOS 27 restricts unsigned/adhoc binaries from reading the kernel ARP neighbor cache (both sysctl and arp -an return empty).",
+                        "macOS returns an empty ARP cache to unsigned CLI subprocesses, while Apple-signed arp -an in Terminal is allowed.",
                         Style::default().fg(theme.text_muted),
                     )),
                     Line::from(""),
                     Line::from(vec![
                         Span::styled("• ", Style::default().fg(theme.teal)),
                         Span::styled("Run ", Style::default().fg(theme.text_primary)),
-                        Span::styled("arp -an", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-                        Span::styled(" directly in Terminal to list active LAN peers", Style::default().fg(theme.text_primary)),
+                        Span::styled("sudo vitals", Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
+                        Span::styled(" to display all active LAN peers directly in this table", Style::default().fg(theme.text_primary)),
                     ]),
                     Line::from(vec![
                         Span::styled("• ", Style::default().fg(theme.teal)),
-                        Span::styled("Or open your router admin page ", Style::default().fg(theme.text_primary)),
+                        Span::styled("Or run ", Style::default().fg(theme.text_primary)),
+                        Span::styled("arp -an", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+                        Span::styled(" in Terminal / visit router ", Style::default().fg(theme.text_primary)),
                         Span::styled(format!("http://{}", gw_hint), Style::default().fg(theme.blue)),
-                        Span::styled(" for the full Wi-Fi client list", Style::default().fg(theme.text_primary)),
                     ]),
-                    Line::from(Span::styled(
-                        "(vitals does not bypass OS privacy boundaries; permitted environments and Linux populate this automatically)",
-                        Style::default().fg(theme.text_muted),
-                    )),
                 ]
             }
         } else {
@@ -664,9 +750,17 @@ fn render_wifi_and_devices_tab(
             .map(|d| {
                 let (role, rc) = device_role(d, zh, theme);
                 let note = if d.is_gateway {
-                    if zh { "默认网关 / Wi-Fi 路由器" } else { "Default gateway / Wi-Fi router" }
+                    if d.mac == "-" {
+                        if zh { "默认网关 / 路由器 (sudo 可看 MAC)" } else { "Gateway / router (run sudo for MAC)" }
+                    } else if zh {
+                        "默认网关 / Wi-Fi 路由器"
+                    } else {
+                        "Default gateway / Wi-Fi router"
+                    }
                 } else if d.is_self {
                     if zh { "当前 Mac 本机" } else { "This Mac" }
+                } else if d.mac == "-" {
+                    if zh { "ICMP 在线设备（sudo 可看 MAC）" } else { "ICMP live peer (run sudo for MAC)" }
                 } else if d.is_private_mac {
                     if zh { "私有随机 MAC（iPhone/iPad/Mac/Android）" } else { "Private Wi-Fi MAC (phone/tablet/laptop)" }
                 } else if zh {
@@ -722,38 +816,37 @@ fn render_wifi_and_devices_tab(
 
     if chunks[3].height >= 3 {
         let guide_block = Block::default()
-            .title(Span::styled(
-                if zh { " 参数说明 " } else { " Guide " },
-                Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
-            ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.border))
             .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
         let gi = guide_block.inner(chunks[3]);
         f.render_widget(guide_block, chunks[3]);
+        let tight_guide = gi.width < 88;
         let guide = if zh {
-            vec![
-                Line::from(vec![
-                    Span::styled("信号/SNR  ", Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
-                    Span::styled("≥-55dBm 极佳 · -55~-70dBm 良好 · SNR（信噪比）越高连接越稳定", Style::default().fg(theme.text_primary)),
-                ]),
-                Line::from(vec![
-                    Span::styled("设备发现  ", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-                    Span::styled("基于系统 ARP 表显示近期与本机通信的局域网设备；[随机MAC] 表示开启了隐私无线地址", Style::default().fg(theme.text_muted)),
-                ]),
-            ]
+            Line::from(vec![
+                Span::styled("说明 ", Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    if tight_guide {
+                        "≥-55dBm 极佳 · 虚线 -70dBm · [随机MAC] 为隐私地址"
+                    } else {
+                        "≥-55dBm 极佳 · -70dBm 为良好分界虚线 · 基于 ARP 显示活跃局域网设备（[随机MAC] 为隐私地址）"
+                    },
+                    Style::default().fg(theme.text_muted),
+                ),
+            ])
         } else {
-            vec![
-                Line::from(vec![
-                    Span::styled("RSSI/SNR  ", Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
-                    Span::styled("≥-55dBm Excellent · -55..-70dBm Good · higher SNR means cleaner signal", Style::default().fg(theme.text_primary)),
-                ]),
-                Line::from(vec![
-                    Span::styled("Discovery ", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-                    Span::styled("Uses OS ARP cache (no sudo/flooding); [PRIV] marks randomized private Wi-Fi MACs", Style::default().fg(theme.text_muted)),
-                ]),
-            ]
+            Line::from(vec![
+                Span::styled("Note ", Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    if tight_guide {
+                        "≥-55dBm Exc · -70dBm threshold · [PRIV] = random MAC"
+                    } else {
+                        "≥-55dBm Excellent · dotted -70dBm Good threshold · OS ARP cache ([PRIV] = randomized MAC)"
+                    },
+                    Style::default().fg(theme.text_muted),
+                ),
+            ])
         };
         f.render_widget(Paragraph::new(guide).wrap(Wrap { trim: true }), gi);
     }
@@ -764,6 +857,8 @@ fn device_role(d: &LanDevice, zh: bool, theme: &Theme) -> (&'static str, Color) 
         (if zh { "[网关]" } else { "[ROUTER]" }, theme.teal)
     } else if d.is_self {
         (if zh { "[本机]" } else { "[SELF]" }, theme.green)
+    } else if d.mac == "-" {
+        (if zh { "[在线]" } else { "[LIVE]" }, theme.green)
     } else if d.is_private_mac {
         (if zh { "[随机MAC]" } else { "[PRIV]" }, theme.amber)
     } else {
@@ -893,10 +988,200 @@ fn evaluate_net_diagnosis(
     (badge, theme.green)
 }
 
-/// Render live visual network link topology (`Mac ━━▶ Router ━━▶ Internet`) + high-res Braille waveform suite:
-/// 1. Download `↓` & Upload `↑` real-time throughput waveform (`DualSeriesBrailleChart`)
-/// 2. Local Gateway vs External WAN ping latency & packet-loss waveform (`LatencyBrailleChart`)
-/// 3. Wi-Fi RF signal strength (`dBm`) stability waveform (`WifiSignalChart`)
+fn total_physical_bytes(snap: &SystemSnapshot) -> (u64, u64) {
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    for i in &snap.net.interfaces {
+        if i.name.starts_with("en") || i.name.starts_with("eth") || i.name.starts_with("wl") {
+            rx = rx.saturating_add(i.rx_bytes);
+            tx = tx.saturating_add(i.tx_bytes);
+        }
+    }
+    (rx, tx)
+}
+
+/// Draw a sleek 1-column vertical hairline divider (`│`) between borderless chart panels.
+fn render_vdivider(f: &mut Frame, area: Rect, color: Color) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let buf = f.buffer_mut();
+    for y in area.y..area.y + area.height {
+        buf[(area.x, y)].set_char('│').set_fg(color);
+    }
+}
+
+/// Draw right-aligned Y-axis scale ticks (`top`, `mid`, `bot`) next to a Braille waveform canvas.
+fn render_y_scale_rail(
+    f: &mut Frame,
+    area: Rect,
+    top_lbl: &str,
+    mid_lbl: &str,
+    bot_lbl: &str,
+    theme: &Theme,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let w = area.width as usize;
+    let style = Style::default().fg(theme.text_muted).bg(theme.chart_bg);
+    let mut lines = Vec::with_capacity(area.height as usize);
+    let mid_row = area.height as usize / 2;
+    for r in 0..area.height as usize {
+        let lbl = if r == 0 {
+            top_lbl
+        } else if r + 1 == area.height as usize && area.height >= 2 {
+            bot_lbl
+        } else if r == mid_row && area.height >= 3 {
+            mid_lbl
+        } else {
+            ""
+        };
+        let txt = if lbl.is_empty() {
+            " ".repeat(w)
+        } else {
+            format!("{:>width$}", truncate_to_width(lbl, area.width), width = w)
+        };
+        lines.push(Line::from(Span::styled(txt, style)));
+    }
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+/// Render a clean, edge-to-edge borderless 3-node link path pipeline:
+/// `[● 本机 10.0.0.83] ━━━━ 3.9 ms ━━━━▶ [● 网关 10.0.0.1] ━━━━ 18.7 ms ━━━━▶ [● 外网 64.71.255.204]`
+#[allow(clippy::too_many_arguments)]
+fn render_stretched_topology_pipeline(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    q: &NetQualitySummary,
+    gw_ip: &str,
+    wan_ip: &str,
+    iface: &str,
+    zh: bool,
+    theme: &Theme,
+) {
+    let online = !snap.net.local_ip.is_empty() && snap.net.local_ip != "Offline";
+    let gw_ok = q.gateway_last_ms.is_some() || (online && q.probe_count == 0);
+    let wan_ok = q.wan_last_ms.is_some() || (online && q.probe_count == 0);
+
+    let host_lbl = if zh {
+        format!("本机({}) {}", iface, snap.net.local_ip)
+    } else {
+        format!("Host({}) {}", iface, snap.net.local_ip)
+    };
+    let gw_lbl = if zh {
+        format!("网关 {}", gw_ip)
+    } else {
+        format!("GW {}", gw_ip)
+    };
+    let wan_lbl = if zh {
+        format!("外网 {}", wan_ip)
+    } else {
+        format!("WAN {}", wan_ip)
+    };
+
+    let (hop1_tag, hop1_c, hop1_ch) = match q.gateway_last_ms {
+        Some(ms) if ms < 15.0 => (format!(" {:>4.1}ms ", ms), theme.green, '━'),
+        Some(ms) if ms < 40.0 => (format!(" {:>4.1}ms ", ms), theme.amber, '━'),
+        Some(ms) => (format!(" {:>4.0}ms ", ms), theme.red, '╌'),
+        None if q.probe_count > 0 && q.gateway_last_ms.is_none() => (
+            if zh { " 超时 ".to_string() } else { " Timeout ".to_string() },
+            theme.red,
+            '╌',
+        ),
+        None => ("  …  ".to_string(), theme.teal, '─'),
+    };
+    let (hop2_tag, hop2_c, hop2_ch) = match q.wan_last_ms {
+        Some(ms) if ms < 60.0 => (format!(" {:>4.1}ms ", ms), theme.green, '━'),
+        Some(ms) if ms < 120.0 => (format!(" {:>4.1}ms ", ms), theme.amber, '━'),
+        Some(ms) => (format!(" {:>4.0}ms ", ms), theme.red, '╌'),
+        None if q.probe_count > 0 => (
+            if zh { " 超时 × ".to_string() } else { " Timeout × ".to_string() },
+            theme.red,
+            '╌',
+        ),
+        None => ("  …  ".to_string(), theme.blue, '─'),
+    };
+
+    let wan_c = if !online || (q.probe_count > 0 && q.wan_last_ms.is_none()) {
+        theme.red
+    } else if q.loss_pct >= 10.0 || q.wan_last_ms.unwrap_or(0.0) >= 100.0 {
+        theme.amber
+    } else {
+        theme.green
+    };
+
+    // `[● label]` adds 4 cols (`[● ` + `]`), connectors add ` ━━...━━▶ ` (overhead = 3 cols for spaces + `▶`)
+    let fixed_w = (4 + display_width(&host_lbl))
+        + (4 + display_width(&gw_lbl))
+        + (4 + display_width(&wan_lbl))
+        + display_width(&hop1_tag)
+        + display_width(&hop2_tag)
+        + 6; // two connectors: leading space + `▶ ` each = 3 * 2 = 6
+
+    let slack = area.width.saturating_sub(fixed_w);
+    let c1_total = (slack / 2).max(2) as usize;
+    let c2_total = (slack - (slack / 2)).max(2) as usize;
+    let make_conn = |total: usize, ch: char, tag: &str| -> String {
+        let left = total / 2;
+        let right = total.saturating_sub(left).max(1);
+        let l_dash: String = std::iter::repeat(ch).take(left).collect();
+        let r_dash: String = std::iter::repeat(ch).take(right).collect();
+        format!(" {}{}{}▶ ", l_dash, tag, r_dash)
+    };
+
+    let line = Line::from(vec![
+        Span::styled("[", Style::default().fg(theme.border_focus)),
+        Span::styled(
+            if online { "● " } else { "○ " },
+            Style::default()
+                .fg(if online { theme.green } else { theme.red })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            host_lbl,
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("]", Style::default().fg(theme.border_focus)),
+        Span::styled(
+            make_conn(c1_total, hop1_ch, &hop1_tag),
+            Style::default().fg(hop1_c).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("[", Style::default().fg(theme.teal)),
+        Span::styled(
+            if gw_ok { "● " } else { "▲ " },
+            Style::default()
+                .fg(if gw_ok { theme.teal } else { theme.amber })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            gw_lbl,
+            Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("]", Style::default().fg(theme.teal)),
+        Span::styled(
+            make_conn(c2_total, hop2_ch, &hop2_tag),
+            Style::default().fg(hop2_c).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("[", Style::default().fg(wan_c)),
+        Span::styled(
+            if wan_ok { "● " } else { "× " },
+            Style::default().fg(wan_c).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            wan_lbl,
+            Style::default().fg(wan_c).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("]", Style::default().fg(wan_c)),
+    ]);
+    f.render_widget(Paragraph::new(line), area);
+}
+
+/// Render unified borderless-interior real-time network waveform suite:
+/// 1. Download `↓` & Upload `↑` smooth Braille waveform + Y-axis scale + Peak/Avg summary
+/// 2. Gateway vs WAN ping latency smooth curve + Y-axis scale + Jitter/Loss summary
+/// 3. Wi-Fi RF signal (`dBm`) curve against `-70 dBm` threshold + SNR/Noise summary
 #[allow(clippy::too_many_arguments)]
 fn render_network_charts_and_topology(
     f: &mut Frame,
@@ -909,72 +1194,10 @@ fn render_network_charts_and_topology(
     include_wifi_chart: bool,
 ) {
     let q = ctx.history.net_quality_summary();
-    let (diag_txt, diag_color) =
-        evaluate_net_diagnosis(snap, ctx.wifi, &q, zh, narrow || area.width < 84, theme);
-
-    let title_str = if zh {
-        if narrow {
-            " 网络实时图表 "
-        } else {
-            " 网络实时态势图表与链路拓扑 "
-        }
-    } else if narrow {
-        " Live Net Graphs "
-    } else {
-        " Live Network Waveforms & Link Topology "
-    };
-
-    let mut outer_block = Block::default()
-        .title(Span::styled(
-            title_str,
-            Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border))
-        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
-
-    let badge_str = format!(" {} ", diag_txt);
-    if display_width(title_str) + display_width(&badge_str) + 4 <= area.width {
-        outer_block = outer_block.title_top(
-            Line::from(Span::styled(
-                badge_str,
-                Style::default().fg(diag_color).add_modifier(Modifier::BOLD),
-            ))
-            .alignment(Alignment::Right),
-        );
-    }
-    let inner = outer_block.inner(area);
-    f.render_widget(outer_block, area);
-    if inner.width < 16 || inner.height < 3 {
-        return;
-    }
-
-    // Decide between full 3-row box-and-arrow topology diagram (desktop >=86 cols & >=9 inner rows)
-    // vs crisp 1-row end-to-end link path bar on compact heights/widths.
-    let show_box_topo = !narrow && inner.width >= 86 && inner.height >= 9;
-    let topo_h: u16 = if show_box_topo {
-        3
-    } else if inner.height >= 5 {
-        1
-    } else {
-        0
-    };
-
-    let vchunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(topo_h), Constraint::Min(3)])
-        .split(inner);
-
     let gw_ip = ctx
         .wifi
         .and_then(|w| w.gateway_ip.as_deref())
-        .or_else(|| {
-            ctx.devices
-                .iter()
-                .find(|d| d.is_gateway)
-                .map(|d| d.ip.as_str())
-        })
+        .or_else(|| ctx.devices.iter().find(|d| d.is_gateway).map(|d| d.ip.as_str()))
         .unwrap_or("-");
     let wan_ip = if !ctx.history.wan_target.is_empty() {
         ctx.history.wan_target.as_str()
@@ -984,9 +1207,66 @@ fn render_network_charts_and_topology(
             .unwrap_or("1.1.1.1")
     };
 
-    if topo_h == 3 {
-        render_three_node_topology(f, vchunks[0], snap, ctx, &q, gw_ip, wan_ip, zh, theme);
-    } else if topo_h == 1 {
+    let title_str = if zh {
+        if narrow { " 实时网络曲线 " } else { " 实时网络监控图表 " }
+    } else if narrow {
+        " Live Net Graphs "
+    } else {
+        " Real-Time Network Telemetry "
+    };
+
+    let (diag_txt, diag_color) =
+        evaluate_net_diagnosis(snap, ctx.wifi, &q, zh, narrow || area.width < 84, theme);
+
+    let mut outer_block = Block::default()
+        .title(Span::styled(
+            title_str,
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+
+    let right_pill = if !include_wifi_chart {
+        (format!(" {} ", diag_txt), diag_color)
+    } else {
+        (
+            if zh {
+                " 60 点滑动窗口 · ~1.2s/次 ".to_string()
+            } else {
+                " 60-sample window · ~1.2s probe ".to_string()
+            },
+            theme.text_muted,
+        )
+    };
+    if !narrow && display_width(title_str) + display_width(&right_pill.0) + 4 <= area.width {
+        outer_block = outer_block.title_top(
+            Line::from(Span::styled(
+                right_pill.0,
+                Style::default()
+                    .fg(right_pill.1)
+                    .add_modifier(if !include_wifi_chart { Modifier::BOLD } else { Modifier::empty() }),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
+
+    let inner = outer_block.inner(area);
+    f.render_widget(outer_block, area);
+    if inner.width < 16 || inner.height < 3 {
+        return;
+    }
+
+    // On mid/narrow screens (or Ports tab), include 1-line link strip cleanly without duplicating top card's pipeline
+    let need_topo_line = (!include_wifi_chart || narrow || area.width < 98) && inner.height >= 5;
+    let topo_h: u16 = if need_topo_line { 1 } else { 0 };
+    let vchunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(topo_h), Constraint::Min(3)])
+        .split(inner);
+
+    if topo_h == 1 {
         render_compact_topology_line(f, vchunks[0], snap, &q, gw_ip, wan_ip, narrow, zh, theme);
     }
 
@@ -1001,8 +1281,7 @@ fn render_network_charts_and_topology(
         .wifi_rssi_dbm
         .or_else(|| ctx.wifi.and_then(|w| w.signal_dbm));
     let rssi_hist = ctx.history.wifi_rssi_ordered();
-    let has_wifi_rf = include_wifi_chart
-        && (live_rssi.is_some() || rssi_hist.iter().any(|&v| v < 0));
+    let has_wifi_rf = include_wifi_chart && (live_rssi.is_some() || rssi_hist.iter().any(|&v| v < 0));
 
     if !narrow && chart_area.width >= 78 {
         if has_wifi_rf {
@@ -1010,277 +1289,76 @@ fn render_network_charts_and_topology(
                 .direction(Direction::Horizontal)
                 .constraints([
                     Constraint::Percentage(34),
-                    Constraint::Length(1),
+                    Constraint::Length(3),
                     Constraint::Percentage(33),
-                    Constraint::Length(1),
+                    Constraint::Length(3),
                     Constraint::Percentage(33),
                 ])
                 .split(chart_area);
             render_throughput_subchart(f, cols[0], snap, ctx.history, &q, false, zh, theme);
+            render_vdivider(
+                f,
+                Rect::new(cols[1].x + 1, cols[1].y, 1, cols[1].height),
+                theme.border,
+            );
             render_latency_subchart(f, cols[2], ctx.history, &q, false, zh, theme);
-            render_wifi_rf_subchart(f, cols[4], ctx.wifi, ctx.history, &rssi_hist, live_rssi, false, zh, theme);
+            render_vdivider(
+                f,
+                Rect::new(cols[3].x + 1, cols[3].y, 1, cols[3].height),
+                theme.border,
+            );
+            render_wifi_rf_subchart(
+                f,
+                cols[4],
+                ctx.wifi,
+                ctx.history,
+                &rssi_hist,
+                live_rssi,
+                false,
+                zh,
+                theme,
+            );
         } else {
             let cols = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([
                     Constraint::Percentage(50),
-                    Constraint::Length(1),
+                    Constraint::Length(3),
                     Constraint::Percentage(50),
                 ])
                 .split(chart_area);
             render_throughput_subchart(f, cols[0], snap, ctx.history, &q, false, zh, theme);
+            render_vdivider(
+                f,
+                Rect::new(cols[1].x + 1, cols[1].y, 1, cols[1].height),
+                theme.border,
+            );
             render_latency_subchart(f, cols[2], ctx.history, &q, false, zh, theme);
         }
     } else if chart_area.height >= 6 {
-        // Mobile / narrow window: stack Throughput waveform on top, Latency (or Signal) waveform below!
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(chart_area);
         render_throughput_subchart(f, rows[0], snap, ctx.history, &q, true, zh, theme);
         if has_wifi_rf && q.probe_count == 0 {
-            render_wifi_rf_subchart(f, rows[1], ctx.wifi, ctx.history, &rssi_hist, live_rssi, true, zh, theme);
+            render_wifi_rf_subchart(
+                f,
+                rows[1],
+                ctx.wifi,
+                ctx.history,
+                &rssi_hist,
+                live_rssi,
+                true,
+                zh,
+                theme,
+            );
         } else {
             render_latency_subchart(f, rows[1], ctx.history, &q, true, zh, theme);
         }
     } else {
         render_throughput_subchart(f, chart_area, snap, ctx.history, &q, true, zh, theme);
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_three_node_topology(
-    f: &mut Frame,
-    area: Rect,
-    snap: &SystemSnapshot,
-    ctx: &NetModalContext<'_>,
-    q: &NetQualitySummary,
-    gw_ip: &str,
-    wan_ip: &str,
-    zh: bool,
-    theme: &Theme,
-) {
-    let node_w = ((area.width as usize * 23) / 100).clamp(19, 28) as u16;
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(node_w),
-            Constraint::Min(12),
-            Constraint::Length(node_w),
-            Constraint::Min(12),
-            Constraint::Length(node_w),
-        ])
-        .split(area);
-
-    let render_node = |f: &mut Frame,
-                       rect: Rect,
-                       hdr: &str,
-                       mid_dot: &str,
-                       mid_txt: &str,
-                       bot_txt: &str,
-                       border_c: Color,
-                       dot_c: Color| {
-        let nb = Block::default()
-            .title(Span::styled(
-                format!(" {} ", hdr),
-                Style::default().fg(border_c).add_modifier(Modifier::BOLD),
-            ))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(border_c));
-        let ni = nb.inner(rect);
-        f.render_widget(nb, rect);
-        if ni.height >= 1 && ni.width >= 4 {
-            let line = Line::from(vec![
-                Span::styled(mid_dot, Style::default().fg(dot_c).add_modifier(Modifier::BOLD)),
-                Span::styled(
-                    truncate_to_width(mid_txt, ni.width.saturating_sub(3)),
-                    Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
-                ),
-            ]);
-            f.render_widget(Paragraph::new(line).alignment(Alignment::Center), ni);
-        }
-        // Bottom border subtitle pill centered neatly on bottom frame row
-        let sub = format!(" {} ", truncate_to_width(bot_txt, rect.width.saturating_sub(4)));
-        let sw = display_width(&sub);
-        if rect.height >= 3 && rect.width > sw + 2 {
-            let sx = rect.x + (rect.width - sw) / 2;
-            let sy = rect.y + rect.height - 1;
-            f.render_widget(
-                Paragraph::new(Span::styled(sub, Style::default().fg(theme.text_muted))),
-                Rect::new(sx, sy, sw, 1),
-            );
-        }
-    };
-
-    // Node 1: This Mac / Host
-    let n1_hdr = if zh {
-        format!("本机 ({})", snap.net.primary_iface)
-    } else {
-        format!("Host ({})", snap.net.primary_iface)
-    };
-    let n1_bot = format!(
-        "↓{} ↑{}",
-        format_rate_short(snap.net.down_bytes_per_sec),
-        format_rate_short(snap.net.up_bytes_per_sec)
-    );
-    let online = snap.net.local_ip != "Offline" && !snap.net.local_ip.is_empty();
-    render_node(
-        f,
-        cols[0],
-        &n1_hdr,
-        if online { "● " } else { "○ " },
-        &snap.net.local_ip,
-        &n1_bot,
-        theme.blue,
-        if online { theme.green } else { theme.red },
-    );
-
-    // Arrow 1: Host -> Router (Wi-Fi / LAN hop)
-    let rssi = ctx
-        .history
-        .latest_probe
-        .wifi_rssi_dbm
-        .or_else(|| ctx.wifi.and_then(|w| w.signal_dbm));
-    let hop1_top = match (ctx.wifi.and_then(|w| w.wifi_gen_label()), rssi) {
-        (Some(g), Some(s)) => {
-            let short_g = g.split(" (").next().unwrap_or(&g);
-            format!("{} · {}dBm", short_g, s)
-        }
-        (_, Some(s)) => format!("Wi-Fi {}dBm", s),
-        _ => if zh { "局域网链路".to_string() } else { "LAN Link".to_string() },
-    };
-    let (hop1_mid, hop1_c) = match q.gateway_last_ms {
-        Some(ms) if ms < 15.0 => (format!("━━ {:.1} ms ━━▶", ms), theme.green),
-        Some(ms) if ms < 40.0 => (format!("━━ {:.1} ms ━━▶", ms), theme.amber),
-        Some(ms) => (format!("╌╌ {:.0} ms ╌╌▶", ms), theme.red),
-        None if q.probe_count > 0 && ctx.history.latest_probe.gateway_attempted => {
-            (if zh { "╌╌ 超时 × ╌╌▶".to_string() } else { "╌╌ Timeout ╌▶".to_string() }, theme.red)
-        }
-        None => ("─── ─── ───▶".to_string(), theme.teal),
-    };
-    let hop1_bot = ctx
-        .history
-        .latest_probe
-        .wifi_tx_mbps
-        .or_else(|| ctx.wifi.and_then(|w| w.tx_rate_mbps))
-        .map(|r| format!("{} Mbps", r))
-        .unwrap_or_else(|| if zh { "本地直连".to_string() } else { "Direct".to_string() });
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
-                truncate_to_width(&hop1_top, cols[1].width),
-                Style::default().fg(theme.text_muted),
-            )),
-            Line::from(Span::styled(
-                truncate_to_width(&hop1_mid, cols[1].width),
-                Style::default().fg(hop1_c).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                truncate_to_width(&hop1_bot, cols[1].width),
-                Style::default().fg(theme.amber),
-            )),
-        ])
-        .alignment(Alignment::Center),
-        cols[1],
-    );
-
-    // Node 2: Gateway Router
-    let n2_hdr = if zh { "网关路由器" } else { "Gateway Router" };
-    let n2_bot = if ctx.devices.is_empty() {
-        if zh { "默认网关".to_string() } else { "Default GW".to_string() }
-    } else if zh {
-        format!("局域网 {} 台", ctx.devices.len())
-    } else {
-        format!("{} LAN peers", ctx.devices.len())
-    };
-    let gw_ok = q.gateway_last_ms.is_some() || (online && q.probe_count == 0);
-    render_node(
-        f,
-        cols[2],
-        n2_hdr,
-        if gw_ok { "● " } else { "▲ " },
-        gw_ip,
-        &n2_bot,
-        theme.teal,
-        if gw_ok { theme.teal } else { theme.amber },
-    );
-
-    // Arrow 2: Router -> External WAN / DNS
-    let hop2_top = if zh { "外网 DNS 链路" } else { "ISP / WAN Hop" };
-    let (hop2_mid, hop2_c) = match q.wan_last_ms {
-        Some(ms) if ms < 60.0 => (format!("━━ {:.1} ms ━━▶", ms), theme.green),
-        Some(ms) if ms < 120.0 => (format!("━━ {:.1} ms ━━▶", ms), theme.amber),
-        Some(ms) => (format!("╌╌ {:.0} ms ╌╌▶", ms), theme.red),
-        None if q.probe_count > 0 => {
-            (if zh { "╌╌ 超时 × ╌╌▶".to_string() } else { "╌╌ Timeout ╌▶".to_string() }, theme.red)
-        }
-        None => ("─── ─── ───▶".to_string(), theme.blue),
-    };
-    let hop2_bot = match q.jitter_ms {
-        Some(j) => {
-            if zh {
-                format!("±{:.1}ms · 丢{:.0}%", j, q.loss_pct)
-            } else {
-                format!("±{:.1}ms · {:.0}% loss", j, q.loss_pct)
-            }
-        }
-        None => {
-            if zh {
-                format!("丢包 {:.0}%", q.loss_pct)
-            } else {
-                format!("Loss {:.0}%", q.loss_pct)
-            }
-        }
-    };
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
-                truncate_to_width(hop2_top, cols[3].width),
-                Style::default().fg(theme.text_muted),
-            )),
-            Line::from(Span::styled(
-                truncate_to_width(&hop2_mid, cols[3].width),
-                Style::default().fg(hop2_c).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                truncate_to_width(&hop2_bot, cols[3].width),
-                Style::default().fg(theme.text_muted),
-            )),
-        ])
-        .alignment(Alignment::Center),
-        cols[3],
-    );
-
-    // Node 3: External Internet / WAN
-    let wan_ok = q.wan_last_ms.is_some() || (online && q.probe_count == 0);
-    let n3_c = if !online || (q.probe_count > 0 && q.wan_last_ms.is_none()) {
-        theme.red
-    } else if q.loss_pct >= 10.0 || q.wan_last_ms.unwrap_or(0.0) >= 100.0 {
-        theme.amber
-    } else {
-        theme.green
-    };
-    let n3_hdr = if zh { "外网互联网" } else { "Internet WAN" };
-    let n3_bot = if !online {
-        if zh { "未连接" } else { "Offline" }
-    } else if q.probe_count > 0 && q.wan_last_ms.is_none() {
-        if zh { "外网不可达" } else { "Unreachable" }
-    } else if zh {
-        "DNS 连通稳定"
-    } else {
-        "WAN Reachable"
-    };
-    render_node(
-        f,
-        cols[4],
-        n3_hdr,
-        if wan_ok { "● " } else { "× " },
-        wan_ip,
-        n3_bot,
-        n3_c,
-        n3_c,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1303,14 +1381,52 @@ fn render_compact_topology_line(
         .wan_last_ms
         .map(|m| format!("{:.1}ms", m))
         .unwrap_or_else(|| if q.probe_count > 0 { "×".to_string() } else { "…".to_string() });
-    let spans = if narrow {
+    let wan_c = if q.wan_last_ms.is_none() && q.probe_count > 0 {
+        theme.red
+    } else {
+        theme.green
+    };
+    let spans = if narrow || area.width < 52 {
         vec![
             Span::styled("● ", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-            Span::styled(if zh { "本机" } else { "Mac" }, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                if zh { "本机" } else { "Mac" },
+                Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(format!(" ─{}▶ ", gw_ms_s), Style::default().fg(theme.teal)),
-            Span::styled(if zh { "网关" } else { "GW" }, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" ─{}▶ ", wan_ms_s), Style::default().fg(if q.wan_last_ms.is_none() && q.probe_count > 0 { theme.red } else { theme.green })),
-            Span::styled(if zh { "外网" } else { "WAN" }, Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                if zh { "网关" } else { "GW" },
+                Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" ─{}▶ ", wan_ms_s), Style::default().fg(wan_c)),
+            Span::styled(
+                if zh { "外网" } else { "WAN" },
+                Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
+            ),
+        ]
+    } else if area.width < 76 {
+        vec![
+            Span::styled("● ", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                snap.net.local_ip.as_str(),
+                Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" ─{}▶ ", gw_ms_s),
+                Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} {}", if zh { "网关" } else { "GW" }, gw_ip),
+                Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" ─{}▶ ", wan_ms_s),
+                Style::default().fg(wan_c).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                wan_ip,
+                Style::default().fg(wan_c).add_modifier(Modifier::BOLD),
+            ),
         ]
     } else {
         vec![
@@ -1319,16 +1435,17 @@ fn render_compact_topology_line(
                 format!("{} {}", if zh { "本机" } else { "Host" }, snap.net.local_ip),
                 Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!(" ━━ {} ━━▶ ", gw_ms_s), Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" ━━ {} ━━▶ ", gw_ms_s),
+                Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!("{} {}", if zh { "网关" } else { "GW" }, gw_ip),
                 Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" ━━ {} ━━▶ ", wan_ms_s),
-                Style::default()
-                    .fg(if q.wan_last_ms.is_none() && q.probe_count > 0 { theme.red } else { theme.green })
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(wan_c).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("{} {}", if zh { "外网" } else { "WAN" }, wan_ip),
@@ -1350,46 +1467,53 @@ fn render_throughput_subchart(
     zh: bool,
     theme: &Theme,
 ) {
+    if area.width < 8 || area.height == 0 {
+        return;
+    }
     let peak = q.down_peak_bps.max(q.up_peak_bps).max(16.0 * 1024.0);
     let title = if zh {
-        if compact { " ↓下载 / ↑上传 " } else { " ↓ 实时下载 / ↑ 上传流量 " }
+        if compact { "↓↑ 速率" } else { "↓↑ 实时流量" }
     } else if compact {
-        " ↓Down / ↑Up "
+        "↓↑ Rate"
     } else {
-        " ↓ Download / ↑ Upload "
+        "↓↑ Throughput"
     };
-    let badge = if zh {
-        format!(" 峰值 {} ", format_rate(peak))
+    let right_hdr = if zh {
+        format!("峰 {}", format_rate(peak))
     } else {
-        format!(" Peak {} ", format_rate(peak))
+        format!("Pk {}", format_rate(peak))
     };
-    let mut block = Block::default()
-        .title(Span::styled(
+
+    let has_hdr = area.height >= 3;
+    let has_ftr = area.height >= 2;
+    let vrows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(if has_hdr { 1 } else { 0 }),
+            Constraint::Min(1),
+            Constraint::Length(if has_ftr { 1 } else { 0 }),
+        ])
+        .split(area);
+
+    if has_hdr {
+        super::super::cards::render_split_line(
+            f,
+            vrows[0],
             title,
             Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.card_bg));
-    if display_width(title) + display_width(&badge) + 2 <= area.width {
-        block = block.title_top(
-            Line::from(Span::styled(badge, Style::default().fg(theme.text_muted)))
-                .alignment(Alignment::Right),
+            &right_hdr,
+            Style::default().fg(theme.text_muted),
         );
-    }
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
     }
 
     let net_data = history.net_ordered();
-    if inner.height >= 2 {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(1)])
-            .split(inner);
+    let canvas_area = vrows[1];
+    if !compact && canvas_area.width >= 18 && canvas_area.height >= 2 {
+        let rail_w = 5u16;
+        let lr = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(8), Constraint::Length(rail_w)])
+            .split(canvas_area);
         f.render_widget(
             DualSeriesBrailleChart {
                 data: &net_data,
@@ -1400,35 +1524,11 @@ fn render_throughput_subchart(
                 bg: theme.chart_bg,
                 gridline: theme.gridline,
             },
-            rows[0],
+            lr[0],
         );
-        let tot_rx: u64 = snap
-            .net
-            .interfaces
-            .iter()
-            .filter(|i| i.name.starts_with("en") || i.name.starts_with("eth") || i.name.starts_with("wl"))
-            .map(|i| i.rx_bytes)
-            .sum();
-        let tot_tx: u64 = snap
-            .net
-            .interfaces
-            .iter()
-            .filter(|i| i.name.starts_with("en") || i.name.starts_with("eth") || i.name.starts_with("wl"))
-            .map(|i| i.tx_bytes)
-            .sum();
-        let mut leg = vec![
-            Span::styled("■↓ ", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-            Span::styled(format_rate(snap.net.down_bytes_per_sec), Style::default().fg(theme.text_primary)),
-            Span::styled("  ■↑ ", Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
-            Span::styled(format_rate(snap.net.up_bytes_per_sec), Style::default().fg(theme.text_primary)),
-        ];
-        if rows[1].width >= 38 && (tot_rx > 0 || tot_tx > 0) {
-            leg.push(Span::styled(
-                format!(" · {}/{}", format_gib_short(tot_rx), format_gib_short(tot_tx)),
-                Style::default().fg(theme.text_muted),
-            ));
-        }
-        f.render_widget(Paragraph::new(Line::from(leg)), rows[1]);
+        let top_t = format_rate_short(peak);
+        let mid_t = format_rate_short(peak * 0.5);
+        render_y_scale_rail(f, lr[1], &top_t, &mid_t, "0", theme);
     } else {
         f.render_widget(
             DualSeriesBrailleChart {
@@ -1440,8 +1540,51 @@ fn render_throughput_subchart(
                 bg: theme.chart_bg,
                 gridline: theme.gridline,
             },
-            inner,
+            canvas_area,
         );
+    }
+
+    if has_ftr {
+        let left = Line::from(vec![
+            Span::styled("■↓ ", Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format_rate(snap.net.down_bytes_per_sec),
+                Style::default().fg(theme.text_primary),
+            ),
+            Span::styled("  ■↑ ", Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format_rate(snap.net.up_bytes_per_sec),
+                Style::default().fg(theme.text_primary),
+            ),
+        ]);
+        let avg_txt = if q.down_avg_bps >= 1024.0 || q.up_avg_bps >= 1024.0 {
+            if zh {
+                format!(
+                    "均 ↓{} ↑{}",
+                    format_rate_short(q.down_avg_bps),
+                    format_rate_short(q.up_avg_bps)
+                )
+            } else {
+                format!(
+                    "Avg ↓{} ↑{}",
+                    format_rate_short(q.down_avg_bps),
+                    format_rate_short(q.up_avg_bps)
+                )
+            }
+        } else {
+            String::new()
+        };
+        if !avg_txt.is_empty() && vrows[2].width >= 32 {
+            super::super::cards::render_split_line_widget(
+                f,
+                vrows[2],
+                left,
+                &avg_txt,
+                Style::default().fg(theme.text_muted),
+            );
+        } else {
+            f.render_widget(Paragraph::new(left), vrows[2]);
+        }
     }
 }
 
@@ -1454,46 +1597,58 @@ fn render_latency_subchart(
     zh: bool,
     theme: &Theme,
 ) {
+    if area.width < 8 || area.height == 0 {
+        return;
+    }
     let ceil_ms = q.latency_peak_ms.max(30.0);
     let title = if zh {
-        if compact { " 延迟曲线 (ms) " } else { " 网关 / 外网延迟曲线 " }
+        if compact { "⇄ 延迟" } else { "⇄ 延迟 (ms)" }
     } else if compact {
-        " Ping RTT (ms) "
+        "⇄ RTT"
     } else {
-        " Gateway & WAN Ping "
+        "⇄ Latency (ms)"
     };
-    let badge = if zh {
-        format!(" 量程 {:.0}ms ", ceil_ms)
-    } else {
-        format!(" Max {:.0}ms ", ceil_ms)
+    let right_hdr = match q.wan_avg_ms {
+        Some(avg) => {
+            if zh {
+                format!("均 {:.1} · 峰 {:.0}ms", avg, ceil_ms)
+            } else {
+                format!("Avg {:.1} · Pk {:.0}ms", avg, ceil_ms)
+            }
+        }
+        None => format!("Max {:.0}ms", ceil_ms),
     };
-    let mut block = Block::default()
-        .title(Span::styled(
+
+    let has_hdr = area.height >= 3;
+    let has_ftr = area.height >= 2;
+    let vrows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(if has_hdr { 1 } else { 0 }),
+            Constraint::Min(1),
+            Constraint::Length(if has_ftr { 1 } else { 0 }),
+        ])
+        .split(area);
+
+    if has_hdr {
+        super::super::cards::render_split_line(
+            f,
+            vrows[0],
             title,
             Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.card_bg));
-    if display_width(title) + display_width(&badge) + 2 <= area.width {
-        block = block.title_top(
-            Line::from(Span::styled(badge, Style::default().fg(theme.text_muted)))
-                .alignment(Alignment::Right),
+            &right_hdr,
+            Style::default().fg(theme.text_muted),
         );
-    }
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
     }
 
     let lat_data = history.net_latency_ordered();
-    if inner.height >= 2 {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(1)])
-            .split(inner);
+    let canvas_area = vrows[1];
+    if !compact && canvas_area.width >= 18 && canvas_area.height >= 2 {
+        let rail_w = 5u16;
+        let lr = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(8), Constraint::Length(rail_w)])
+            .split(canvas_area);
         f.render_widget(
             LatencyBrailleChart {
                 data: &lat_data,
@@ -1503,8 +1658,26 @@ fn render_latency_subchart(
                 bg: theme.chart_bg,
                 gridline: theme.gridline,
             },
-            rows[0],
+            lr[0],
         );
+        let top_t = format!("{:.0}ms", ceil_ms);
+        let mid_t = format!("{:.0}ms", ceil_ms * 0.5);
+        render_y_scale_rail(f, lr[1], &top_t, &mid_t, "0ms", theme);
+    } else {
+        f.render_widget(
+            LatencyBrailleChart {
+                data: &lat_data,
+                gw_color: theme.teal,
+                wan_color: theme.amber,
+                loss_color: theme.red,
+                bg: theme.chart_bg,
+                gridline: theme.gridline,
+            },
+            canvas_area,
+        );
+    }
+
+    if has_ftr {
         let gw_s = q
             .gateway_last_ms
             .map(|m| format!("{:.1}ms", m))
@@ -1513,36 +1686,38 @@ fn render_latency_subchart(
             .wan_last_ms
             .map(|m| format!("{:.1}ms", m))
             .unwrap_or_else(|| if q.probe_count > 0 { "×".to_string() } else { "…".to_string() });
-        let mut leg = vec![
-            Span::styled(if zh { "■网关 " } else { "■GW " }, Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
-            Span::styled(gw_s, Style::default().fg(theme.text_primary)),
-            Span::styled(if zh { "  ■外网 " } else { "  ■WAN " }, Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
-            Span::styled(wan_s, Style::default().fg(theme.text_primary)),
-        ];
-        if rows[1].width >= 34 {
-            let loss_c = if q.loss_pct > 0.5 { theme.red } else { theme.text_muted };
-            leg.push(Span::styled(
-                if zh {
-                    format!(" · 丢{:.0}%", q.loss_pct)
-                } else {
-                    format!(" · {:.0}%L", q.loss_pct)
-                },
-                Style::default().fg(loss_c),
-            ));
+        let left = Line::from(vec![
+            Span::styled(
+                if zh { "■网关 " } else { "■GW " },
+                Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(gw_s.clone(), Style::default().fg(theme.text_primary)),
+            Span::styled(
+                if zh { "  ■外网 " } else { "  ■WAN " },
+                Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(wan_s.clone(), Style::default().fg(theme.text_primary)),
+        ]);
+        let left_w = display_width(if zh { "■网关 " } else { "■GW " })
+            + display_width(&gw_s)
+            + display_width(if zh { "  ■外网 " } else { "  ■WAN " })
+            + display_width(&wan_s);
+        let right_stats = match q.jitter_ms {
+            Some(j) => format!("±{:.1}ms {:.0}%", j, q.loss_pct),
+            None => format!("{:.0}%L", q.loss_pct),
+        };
+        let right_w = display_width(&right_stats);
+        if vrows[2].width >= left_w + right_w + 2 {
+            super::super::cards::render_split_line_widget(
+                f,
+                vrows[2],
+                left,
+                &right_stats,
+                Style::default().fg(if q.loss_pct > 0.5 { theme.red } else { theme.text_muted }),
+            );
+        } else {
+            f.render_widget(Paragraph::new(left), vrows[2]);
         }
-        f.render_widget(Paragraph::new(Line::from(leg)), rows[1]);
-    } else {
-        f.render_widget(
-            LatencyBrailleChart {
-                data: &lat_data,
-                gw_color: theme.teal,
-                wan_color: theme.amber,
-                loss_color: theme.red,
-                bg: theme.chart_bg,
-                gridline: theme.gridline,
-            },
-            inner,
-        );
     }
 }
 
@@ -1558,75 +1733,65 @@ fn render_wifi_rf_subchart(
     zh: bool,
     theme: &Theme,
 ) {
+    if area.width < 8 || area.height == 0 {
+        return;
+    }
     let title = if zh {
-        if compact { " Wi-Fi 信号 " } else { " Wi-Fi 信号稳定性 " }
+        if compact { "〰 信号" } else { "〰 Wi-Fi 信号" }
     } else if compact {
-        " Wi-Fi RSSI "
+        "〰 RSSI"
     } else {
-        " Wi-Fi Signal (dBm) "
+        "〰 Wi-Fi RSSI"
     };
     let (badge, sig_c) = match live_rssi {
         Some(s) if s >= -55 => (
-            if zh { format!(" {} dBm 极佳 ", s) } else { format!(" {} dBm Exc ", s) },
+            if zh { format!("{} dBm 极佳", s) } else { format!("{} dBm Exc", s) },
             theme.green,
         ),
         Some(s) if s >= -70 => (
-            if zh { format!(" {} dBm 良好 ", s) } else { format!(" {} dBm Good ", s) },
+            if zh { format!("{} dBm 良好", s) } else { format!("{} dBm Good", s) },
             theme.teal,
         ),
         Some(s) if s >= -80 => (
-            if zh { format!(" {} dBm 一般 ", s) } else { format!(" {} dBm Fair ", s) },
+            if zh { format!("{} dBm 一般", s) } else { format!("{} dBm Fair", s) },
             theme.amber,
         ),
         Some(s) => (
-            if zh { format!(" {} dBm 较弱 ", s) } else { format!(" {} dBm Weak ", s) },
+            if zh { format!("{} dBm 较弱", s) } else { format!("{} dBm Weak", s) },
             theme.red,
         ),
         None => (String::new(), theme.text_muted),
     };
 
-    let mut block = Block::default()
-        .title(Span::styled(
+    let has_hdr = area.height >= 3;
+    let has_ftr = area.height >= 2;
+    let vrows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(if has_hdr { 1 } else { 0 }),
+            Constraint::Min(1),
+            Constraint::Length(if has_ftr { 1 } else { 0 }),
+        ])
+        .split(area);
+
+    if has_hdr {
+        super::super::cards::render_split_line(
+            f,
+            vrows[0],
             title,
             Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.card_bg));
-    if !badge.is_empty() && display_width(title) + display_width(&badge) + 2 <= area.width {
-        block = block.title_top(
-            Line::from(Span::styled(
-                badge,
-                Style::default().fg(sig_c).add_modifier(Modifier::BOLD),
-            ))
-            .alignment(Alignment::Right),
+            &badge,
+            Style::default().fg(sig_c).add_modifier(Modifier::BOLD),
         );
     }
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
 
-    let noise = history
-        .latest_probe
-        .wifi_noise_dbm
-        .or_else(|| wifi.and_then(|w| w.noise_dbm));
-    let snr = match (live_rssi, noise) {
-        (Some(s), Some(n)) => Some((s - n).max(0)),
-        _ => wifi.and_then(|w| w.snr_db()),
-    };
-    let tx_rate = history
-        .latest_probe
-        .wifi_tx_mbps
-        .or_else(|| wifi.and_then(|w| w.tx_rate_mbps));
-
-    if inner.height >= 2 {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(1)])
-            .split(inner);
+    let canvas_area = vrows[1];
+    if !compact && canvas_area.width >= 18 && canvas_area.height >= 2 {
+        let rail_w = 4u16;
+        let lr = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(8), Constraint::Length(rail_w)])
+            .split(canvas_area);
         f.render_widget(
             WifiSignalChart {
                 data: rssi_hist,
@@ -1638,33 +1803,9 @@ fn render_wifi_rf_subchart(
                 bg: theme.chart_bg,
                 gridline: theme.gridline,
             },
-            rows[0],
+            lr[0],
         );
-        let mut leg = Vec::with_capacity(4);
-        if let Some(snr_v) = snr {
-            leg.push(Span::styled(
-                format!("SNR {} dB", snr_v),
-                Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
-            ));
-        }
-        if let Some(r) = tx_rate {
-            if !leg.is_empty() {
-                leg.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
-            }
-            leg.push(Span::styled(
-                format!("{} Mbps", r),
-                Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
-            ));
-        }
-        if rows[1].width >= 36 {
-            if let Some(n) = noise {
-                leg.push(Span::styled(
-                    if zh { format!(" · 底噪 {}dBm", n) } else { format!(" · Noise {}dBm", n) },
-                    Style::default().fg(theme.text_muted),
-                ));
-            }
-        }
-        f.render_widget(Paragraph::new(Line::from(leg)), rows[1]);
+        render_y_scale_rail(f, lr[1], "-30", "-60", "-90", theme);
     } else {
         f.render_widget(
             WifiSignalChart {
@@ -1677,8 +1818,58 @@ fn render_wifi_rf_subchart(
                 bg: theme.chart_bg,
                 gridline: theme.gridline,
             },
-            inner,
+            canvas_area,
         );
+    }
+
+    if has_ftr {
+        let q = history.net_quality_summary();
+        let noise = history
+            .latest_probe
+            .wifi_noise_dbm
+            .or_else(|| wifi.and_then(|w| w.noise_dbm));
+        let snr = match (live_rssi, noise) {
+            (Some(s), Some(n)) => Some((s - n).max(0)),
+            _ => wifi.and_then(|w| w.snr_db()),
+        };
+        let mut left_spans = Vec::with_capacity(3);
+        if let Some(snr_v) = snr {
+            left_spans.push(Span::styled(
+                format!("SNR {} dB", snr_v),
+                Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if let Some(n) = noise {
+            if !left_spans.is_empty() {
+                left_spans.push(Span::styled(" · ", Style::default().fg(theme.text_muted)));
+            }
+            left_spans.push(Span::styled(
+                if zh { format!("底噪 {}dBm", n) } else { format!("Noise {}dBm", n) },
+                Style::default().fg(theme.text_muted),
+            ));
+        }
+        let range_txt = match (q.rssi_min_dbm, q.rssi_max_dbm) {
+            (Some(mn), Some(mx)) if mn != mx => format!("{}..{} dBm", mn, mx),
+            (Some(mn), Some(_)) => {
+                if zh {
+                    format!("稳定 {} dBm", mn)
+                } else {
+                    format!("Steady {} dBm", mn)
+                }
+            }
+            _ => String::new(),
+        };
+        if !range_txt.is_empty() && vrows[2].width >= 30 {
+            super::super::cards::render_split_line_widget(
+                f,
+                vrows[2],
+                Line::from(left_spans),
+                &range_txt,
+                Style::default().fg(theme.text_muted),
+            );
+        } else {
+            f.render_widget(Paragraph::new(Line::from(left_spans)), vrows[2]);
+        }
     }
 }
 
@@ -2757,4 +2948,645 @@ fn render_io_devices_tab(
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), di);
         }
     }
+}
+
+fn role_color(role: LanNodeRole, theme: &Theme) -> Color {
+    match role {
+        LanNodeRole::Gateway => theme.amber,
+        LanNodeRole::ThisMac => theme.green,
+        LanNodeRole::AppleDevice => theme.blue,
+        LanNodeRole::NasOrServer => theme.teal,
+        LanNodeRole::Printer => Color::Rgb(192, 132, 252),
+        LanNodeRole::SmartIot => theme.teal,
+        LanNodeRole::MobilePrivate => Color::Rgb(244, 143, 177),
+        LanNodeRole::LanHost => theme.text_muted,
+    }
+}
+
+fn topo_node_display_name(node: &LanTopologyNode, zh: bool) -> String {
+    if let Some(ref host) = node.hostname {
+        return host.trim_end_matches(".local").to_string();
+    }
+    if let Some(ref model) = node.device_model {
+        return model.clone();
+    }
+    if node.is_gateway {
+        return if zh { "主路由网关" } else { "Gateway" }.to_string();
+    }
+    if node.is_self {
+        return if zh { "本机 Mac" } else { "This Mac" }.to_string();
+    }
+    if node.is_private_mac {
+        return if zh { "移动/隐私MAC" } else { "Private MAC" }.to_string();
+    }
+    node.ip.clone()
+}
+
+fn format_topo_rtt(rtt_ms: Option<f32>) -> String {
+    match rtt_ms {
+        Some(ms) if ms < 1.0 => format!("{:.1}ms", ms),
+        Some(ms) => format!("{:.0}ms", ms),
+        None => "-".to_string(),
+    }
+}
+
+fn render_topology_tab(
+    f: &mut Frame,
+    area: Rect,
+    ctx: &NetModalContext<'_>,
+    narrow: bool,
+    zh: bool,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    let hdr_h = if narrow { 4 } else { 3 };
+    let insp_h = if narrow { 7 } else { 6 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(hdr_h),
+            Constraint::Min(6),
+            Constraint::Length(insp_h.min(area.height / 2).max(4)),
+        ])
+        .split(area);
+
+    // 1. Top Network Header Banner
+    let hdr_block = Block::default()
+        .title(Span::styled(
+            if zh { " 子网总览与主动探测范围 " } else { " Subnet Overview & Discovery " },
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let hdr_inner = hdr_block.inner(chunks[0]);
+    f.render_widget(hdr_block, chunks[0]);
+
+    let Some(topo) = ctx.topology else {
+        let msg = if ctx.topo_scanning {
+            if zh {
+                "正在扫描全屋局域网：ICMP /24 全段探测 + mDNS 服务发现 + 端口指纹识别..."
+            } else {
+                "Scanning home network: ICMP /24 sweep + mDNS Bonjour + TCP port & banner probes..."
+            }
+        } else if zh {
+            "点击 [r]全网扫描 开始绘制家庭网络拓扑图。"
+        } else {
+            "Press [r] Deep Scan to map the home network topology."
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(msg, Style::default().fg(theme.teal)))),
+            hdr_inner,
+        );
+        return;
+    };
+
+    let ssid_lbl = topo.ssid.as_deref().unwrap_or(topo.interface.as_str());
+    let scan_tag = if ctx.topo_scanning {
+        if zh { "扫描中..." } else { "Scanning..." }.to_string()
+    } else {
+        format!("{}ms @ {}", topo.scan_duration_ms, topo.scanned_at)
+    };
+    let apple_cnt = topo
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.role, LanNodeRole::AppleDevice | LanNodeRole::ThisMac))
+        .count();
+    let other_cnt = topo.nodes.len().saturating_sub(apple_cnt);
+
+    let summary_lines = if narrow {
+        vec![
+            Line::from(vec![
+                Span::styled("● ", Style::default().fg(theme.green)),
+                Span::styled(ssid_lbl, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" · {}", topo.subnet_cidr), Style::default().fg(theme.teal)),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!(
+                        "{}:{} · ",
+                        if zh { "设备" } else { "Hosts" },
+                        topo.nodes.len()
+                    ),
+                    Style::default().fg(theme.amber),
+                ),
+                Span::styled(scan_tag, Style::default().fg(theme.text_muted)),
+            ]),
+        ]
+    } else {
+        vec![Line::from(vec![
+            Span::styled("● ", Style::default().fg(theme.green)),
+            Span::styled(
+                ssid_lbl,
+                Style::default()
+                    .fg(theme.text_primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" ({})", topo.interface), Style::default().fg(theme.text_muted)),
+            Span::styled("  │  ", Style::default().fg(theme.border)),
+            Span::styled(
+                if zh { "子网 " } else { "CIDR " },
+                Style::default().fg(theme.text_muted),
+            ),
+            Span::styled(&topo.subnet_cidr, Style::default().fg(theme.teal)),
+            Span::styled("  │  ", Style::default().fg(theme.border)),
+            Span::styled(
+                format!(
+                    "{}: {} (Apple {}, {} {})",
+                    if zh { "发现节点" } else { "Nodes" },
+                    topo.nodes.len(),
+                    apple_cnt,
+                    if zh { "其他" } else { "Other" },
+                    other_cnt
+                ),
+                Style::default().fg(theme.amber),
+            ),
+            Span::styled("  │  ", Style::default().fg(theme.border)),
+            Span::styled(scan_tag, Style::default().fg(theme.text_muted)),
+        ])]
+    };
+    f.render_widget(Paragraph::new(summary_lines), hdr_inner);
+
+    // 2. Main Visual Hub-and-Spoke Map Area
+    let map_title = match (zh, narrow) {
+        (true, true) => " 拓扑节点 (点选查看端口) ",
+        (true, false) => " 家庭网络拓扑结构图（↑↓←→ 或鼠标点选节点查看端口与详情） ",
+        (false, true) => " LAN Tree (Select node) ",
+        (false, false) => " Home Network Hub-and-Spoke Map (Click or Arrow keys to inspect) ",
+    };
+    let map_block = Block::default()
+        .title(Span::styled(
+            map_title,
+            Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let map_inner = map_block.inner(chunks[1]);
+    f.render_widget(map_block, chunks[1]);
+
+    if topo.nodes.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                if zh { "暂未发现活跃局域网节点，请检查网络或按 [r] 重扫。" } else { "No active LAN hosts found. Press [r] to scan." },
+                Style::default().fg(theme.text_muted),
+            ))),
+            map_inner,
+        );
+    } else if narrow || map_inner.width < 64 {
+        render_topology_tree_mobile(f, map_inner, topo, ctx.selected_topo, zh, theme, hits);
+    } else {
+        render_topology_hub_desktop(f, map_inner, topo, ctx.selected_topo, zh, theme, hits);
+    }
+
+    // 3. Bottom Selected Node Inspector
+    if chunks[2].height >= 3 {
+        let sel = topo.nodes.get(ctx.selected_topo);
+        render_topology_inspector(f, chunks[2], sel, narrow, zh, theme);
+    }
+}
+
+fn render_topology_hub_desktop(
+    f: &mut Frame,
+    area: Rect,
+    topo: &HomeNetworkTopology,
+    selected_idx: usize,
+    zh: bool,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    if area.height < 6 || area.width < 40 {
+        return;
+    }
+    let gw_idx = topo.nodes.iter().position(|n| n.is_gateway);
+    let leaf_indices: Vec<usize> = topo
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != gw_idx)
+        .map(|(i, _)| i)
+        .collect();
+
+    let v_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3), // Top tier: Internet + Gateway Hub
+            Constraint::Length(1), // Bus connector line
+            Constraint::Min(3),    // Bottom tier: LAN leaf grid
+        ])
+        .split(area);
+
+    // Top Tier: [ WAN Internet ] <--- rtt ---> [ ◈ Gateway Hub ]
+    let top_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(42),
+            Constraint::Length(14),
+            Constraint::Min(24),
+        ])
+        .split(v_chunks[0]);
+
+    let wan_ip = topo.wan_target.as_deref().unwrap_or("Internet");
+    let wan_rtt_str = format_topo_rtt(topo.wan_rtt_ms);
+    let wan_block = Block::default()
+        .title(Span::styled(
+            if zh { " 广域网出口 " } else { " WAN Uplink " },
+            Style::default().fg(theme.text_muted),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.green));
+    let wi = wan_block.inner(top_cols[0]);
+    f.render_widget(wan_block, top_cols[0]);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("● ", Style::default().fg(theme.green)),
+            Span::styled(wan_ip, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("  DNS {}", topo.dns_servers.first().map(String::as_str).unwrap_or("-")),
+                Style::default().fg(theme.text_muted),
+            ),
+        ])),
+        wi,
+    );
+
+    let link_color = match topo.wan_rtt_ms {
+        Some(ms) if ms <= 40.0 => theme.green,
+        Some(_) => theme.amber,
+        None => theme.text_muted,
+    };
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("◀─", Style::default().fg(link_color)),
+                Span::styled(format!("{:^6}", wan_rtt_str), Style::default().fg(link_color).add_modifier(Modifier::BOLD)),
+                Span::styled("─▶", Style::default().fg(link_color)),
+            ]),
+        ])
+        .alignment(Alignment::Center),
+        top_cols[1],
+    );
+
+    if let Some(gi) = gw_idx {
+        let gw = &topo.nodes[gi];
+        let is_sel = selected_idx == gi;
+        let gw_border = if is_sel { theme.amber } else { theme.blue };
+        let gw_block = Block::default()
+            .title(Span::styled(
+                if zh { " ◈ 核心网关路由器 " } else { " ◈ Router Gateway " },
+                Style::default().fg(gw_border).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(if is_sel { BorderType::Thick } else { BorderType::Rounded })
+            .border_style(Style::default().fg(gw_border));
+        let gwi = gw_block.inner(top_cols[2]);
+        f.render_widget(gw_block, top_cols[2]);
+        let gw_mac = if gw.mac == "-" {
+            if zh { "MAC隐藏" } else { "MAC hidden" }.to_string()
+        } else {
+            gw.mac.clone()
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(&gw.ip, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  {}  ", gw_mac), Style::default().fg(theme.text_muted)),
+                Span::styled(format_topo_rtt(gw.rtt_ms), Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
+            ])),
+            gwi,
+        );
+        hits.push(top_cols[2], UiAction::NetSelectTopoNode(gi));
+    } else {
+        let gw_ip = topo.gateway_ip.as_deref().unwrap_or("-");
+        let gw_block = Block::default()
+            .title(Span::styled(" ◈ Gateway ", Style::default().fg(theme.blue)))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border));
+        let gwi = gw_block.inner(top_cols[2]);
+        f.render_widget(gw_block, top_cols[2]);
+        f.render_widget(Paragraph::new(gw_ip), gwi);
+    }
+
+    // Horizontal Distribution Bus Connector
+    let cols_per_row: usize = if v_chunks[2].width >= 96 && leaf_indices.len() >= 3 {
+        3
+    } else if leaf_indices.len() >= 2 {
+        2
+    } else {
+        1
+    };
+    let bus_w = v_chunks[1].width as usize;
+    let mut bus_chars = vec!['─'; bus_w.max(1)];
+    if bus_w >= 6 {
+        bus_chars[0] = '┌';
+        bus_chars[bus_w - 1] = '┐';
+        bus_chars[bus_w / 2] = '┴';
+        if cols_per_row == 3 {
+            bus_chars[bus_w / 6] = '┬';
+            bus_chars[bus_w * 5 / 6] = '┬';
+        } else if cols_per_row == 2 {
+            bus_chars[bus_w / 4] = '┬';
+            bus_chars[bus_w * 3 / 4] = '┬';
+        }
+    }
+    let bus_line: String = bus_chars.into_iter().collect();
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(bus_line, Style::default().fg(theme.border)))),
+        v_chunks[1],
+    );
+
+    // Leaf Node Cards Grid
+    if leaf_indices.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                if zh { "未发现其他局域网终端设备。" } else { "No other LAN devices detected." },
+                Style::default().fg(theme.text_muted),
+            ))),
+            v_chunks[2],
+        );
+        return;
+    }
+
+    let row_count = leaf_indices.len().div_ceil(cols_per_row);
+    let card_h: u16 = if v_chunks[2].height >= (row_count as u16) * 4 { 4 } else { 3 };
+    let visible_rows = (v_chunks[2].height / card_h).max(1) as usize;
+    let sel_leaf_pos = leaf_indices.iter().position(|&i| i == selected_idx).unwrap_or(0);
+    let sel_row = sel_leaf_pos / cols_per_row;
+    let start_row = sel_row.saturating_sub(visible_rows.saturating_sub(1));
+
+    let row_constraints: Vec<Constraint> = (0..visible_rows.min(row_count))
+        .map(|_| Constraint::Length(card_h))
+        .collect();
+    let grid_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(row_constraints)
+        .split(v_chunks[2]);
+
+    for (r_vis, &row_rect) in grid_rows.iter().enumerate() {
+        let abs_row = start_row + r_vis;
+        if abs_row >= row_count {
+            break;
+        }
+        let col_constraints: Vec<Constraint> = (0..cols_per_row)
+            .map(|_| Constraint::Ratio(1, cols_per_row as u32))
+            .collect();
+        let row_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(col_constraints)
+            .split(row_rect);
+
+        for c in 0..cols_per_row {
+            let leaf_pos = abs_row * cols_per_row + c;
+            let Some(&node_idx) = leaf_indices.get(leaf_pos) else {
+                break;
+            };
+            let node = &topo.nodes[node_idx];
+            let card_rect = row_cols[c];
+            let is_sel = node_idx == selected_idx;
+            let rc = role_color(node.role, theme);
+            let border_col = if is_sel { theme.amber } else { rc };
+
+            let name = topo_node_display_name(node, zh);
+            let rtt_s = format_topo_rtt(node.rtt_ms);
+            let inner_w = card_rect.width.saturating_sub(4) as usize;
+            let max_name = inner_w.saturating_sub(rtt_s.len() + 3);
+            let card_title = format!(
+                " {} {} ",
+                node.role.icon(),
+                truncate_to_width(&name, max_name.max(6) as u16)
+            );
+
+            let block = Block::default()
+                .title(Span::styled(
+                    card_title,
+                    Style::default()
+                        .fg(if is_sel { theme.amber } else { rc })
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(if is_sel { BorderType::Thick } else { BorderType::Rounded })
+                .border_style(Style::default().fg(border_col));
+            let inner = block.inner(card_rect);
+            f.render_widget(block, card_rect);
+
+            let line1 = Line::from(vec![
+                Span::styled(
+                    &node.ip,
+                    Style::default()
+                        .fg(theme.text_primary)
+                        .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(" · ", Style::default().fg(theme.text_muted)),
+                Span::styled(node.role.label(zh), Style::default().fg(rc)),
+                Span::styled(format!("  {}", rtt_s), Style::default().fg(theme.green)),
+            ]);
+
+            let svc_summary = if !node.open_ports.is_empty() {
+                let ports: Vec<String> = node
+                    .open_ports
+                    .iter()
+                    .take(3)
+                    .map(|p| format!(":{}", p.port))
+                    .collect();
+                let extra = node.open_ports.len().saturating_sub(3);
+                if extra > 0 {
+                    format!("{} +{}", ports.join(" "), extra)
+                } else {
+                    ports.join(" ")
+                }
+            } else if !node.mdns_services.is_empty() {
+                node.mdns_services.iter().take(2).cloned().collect::<Vec<_>>().join(" · ")
+            } else if node.mac != "-" {
+                node.mac.clone()
+            } else {
+                node.discovery_source.clone()
+            };
+
+            let mut lines = vec![line1];
+            if inner.height >= 2 {
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width(&svc_summary, inner.width),
+                    Style::default().fg(theme.text_muted),
+                )));
+            }
+            f.render_widget(Paragraph::new(lines), inner);
+            hits.push(card_rect, UiAction::NetSelectTopoNode(node_idx));
+        }
+    }
+}
+
+fn render_topology_tree_mobile(
+    f: &mut Frame,
+    area: Rect,
+    topo: &HomeNetworkTopology,
+    selected_idx: usize,
+    zh: bool,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    if area.height == 0 || area.width < 12 {
+        return;
+    }
+    let mut y = area.y;
+    let end_y = area.y + area.height;
+
+    // Header Uplink line
+    let wan_line = Line::from(vec![
+        Span::styled("● WAN ", Style::default().fg(theme.green)),
+        Span::styled(topo.wan_target.as_deref().unwrap_or("-"), Style::default().fg(theme.text_primary)),
+        Span::styled(format!(" ({})", format_topo_rtt(topo.wan_rtt_ms)), Style::default().fg(theme.teal)),
+    ]);
+    f.render_widget(Paragraph::new(wan_line), Rect { x: area.x, y, width: area.width, height: 1 });
+    y += 1;
+
+    let rows_avail = (end_y.saturating_sub(y)) as usize;
+    let scroll_start = selected_idx.saturating_sub(rows_avail.saturating_sub(1));
+
+    for (idx, node) in topo.nodes.iter().enumerate().skip(scroll_start) {
+        if y >= end_y {
+            break;
+        }
+        let is_sel = idx == selected_idx;
+        let rc = role_color(node.role, theme);
+        let branch = if node.is_gateway {
+            "▼ "
+        } else if idx + 1 == topo.nodes.len() {
+            "└─"
+        } else {
+            "├─"
+        };
+        let marker = if is_sel { "▶" } else { " " };
+        let name = topo_node_display_name(node, zh);
+        let rtt = format_topo_rtt(node.rtt_ms);
+        let name_budget = (area.width as usize).saturating_sub(node.ip.len() + rtt.len() + 9);
+
+        let row_rect = Rect { x: area.x, y, width: area.width, height: 1 };
+        let bg = if is_sel {
+            Style::default().bg(Color::Rgb(35, 45, 65))
+        } else {
+            Style::default()
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(marker, Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
+                Span::styled(branch, Style::default().fg(theme.border)),
+                Span::styled(format!("{} ", node.role.icon()), Style::default().fg(rc)),
+                Span::styled(&node.ip, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!(" {} ", truncate_to_width(&name, name_budget.max(4) as u16)),
+                    Style::default().fg(rc),
+                ),
+                Span::styled(rtt, Style::default().fg(theme.green)),
+            ]))
+            .style(bg),
+            row_rect,
+        );
+        hits.push(row_rect, UiAction::NetSelectTopoNode(idx));
+        y += 1;
+    }
+}
+
+fn render_topology_inspector(
+    f: &mut Frame,
+    area: Rect,
+    selected: Option<&LanTopologyNode>,
+    narrow: bool,
+    zh: bool,
+    theme: &Theme,
+) {
+    let block = Block::default()
+        .title(Span::styled(
+            if zh { " 选中设备端口与服务档案 " } else { " Selected Node Inspector " },
+            Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let Some(node) = selected else {
+        return;
+    };
+    let rc = role_color(node.role, theme);
+    let host_lbl = node.hostname.as_deref().unwrap_or("-");
+    let mac_lbl = if node.mac == "-" {
+        if zh { "MAC 已由系统隐藏 (sudo vitals lan 可显全)" } else { "MAC hidden by OS privacy" }
+    } else {
+        node.mac.as_str()
+    };
+    let ports_text = if node.open_ports.is_empty() {
+        if zh { "无常见开放 TCP 服务端口" } else { "No common open TCP ports" }.to_string()
+    } else {
+        node.open_ports
+            .iter()
+            .map(|p| match &p.detail {
+                Some(det) => format!(":{} {} ({})", p.port, p.label, det),
+                None => format!(":{} {}", p.port, p.label),
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+    };
+    let mdns_text = if node.mdns_services.is_empty() {
+        "-".to_string()
+    } else {
+        node.mdns_services.join(", ")
+    };
+
+    let lines = if narrow {
+        vec![
+            Line::from(vec![
+                Span::styled(format!("{} ", node.role.icon()), Style::default().fg(rc)),
+                Span::styled(&node.ip, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" ({}) ", host_lbl), Style::default().fg(theme.teal)),
+                Span::styled(format_topo_rtt(node.rtt_ms), Style::default().fg(theme.green)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "MAC: " } else { "MAC: " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    truncate_to_width(mac_lbl, inner.width.saturating_sub(6)),
+                    Style::default().fg(theme.text_primary),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("mDNS: ", Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    truncate_to_width(&mdns_text, inner.width.saturating_sub(7)),
+                    Style::default().fg(theme.blue),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "端口: " } else { "Ports: " }, Style::default().fg(theme.text_muted)),
+                Span::styled(ports_text, Style::default().fg(theme.amber)),
+            ]),
+        ]
+    } else {
+        vec![
+            Line::from(vec![
+                Span::styled(format!("{} ", node.role.icon()), Style::default().fg(rc)),
+                Span::styled(node.role.label(zh), Style::default().fg(rc).add_modifier(Modifier::BOLD)),
+                Span::styled("  │  ", Style::default().fg(theme.border)),
+                Span::styled(&node.ip, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" ({})  ", host_lbl), Style::default().fg(theme.teal)),
+                Span::styled(format!("RTT {}  ", format_topo_rtt(node.rtt_ms)), Style::default().fg(theme.green)),
+                Span::styled(format!("[{}]", node.discovery_source), Style::default().fg(theme.text_muted)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "硬件 MAC: " } else { "MAC: " }, Style::default().fg(theme.text_muted)),
+                Span::styled(mac_lbl, Style::default().fg(theme.text_primary)),
+                Span::styled("  │  mDNS: ", Style::default().fg(theme.text_muted)),
+                Span::styled(mdns_text, Style::default().fg(theme.blue)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "开放端口: " } else { "Ports: " }, Style::default().fg(theme.text_muted)),
+                Span::styled(ports_text, Style::default().fg(theme.amber)),
+            ]),
+        ]
+    };
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 }

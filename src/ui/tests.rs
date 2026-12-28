@@ -590,7 +590,11 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                 chart_expanded: false,
                 wifi: None,
                 devices: &[],
+                scanned: true,
                 scanning: false,
+                topology: None,
+                selected_topo: 0,
+                topo_scanning: false,
                 bluetooth: None,
                 bt_scanning: false,
                 io_devices: None,
@@ -1281,7 +1285,11 @@ fn test_mobile_and_desktop_information_parity() {
         chart_expanded: false,
         wifi: Some(&sample_wifi),
         devices: &sample_devs,
+        scanned: true,
         scanning: false,
+        topology: None,
+        selected_topo: 0,
+        topo_scanning: false,
         bluetooth: Some(&sample_bt),
         bt_scanning: false,
         io_devices: Some(&sample_io),
@@ -1408,7 +1416,11 @@ fn test_mobile_and_desktop_information_parity() {
         chart_expanded: false,
         wifi: Some(&sample_wifi),
         devices: &sample_devs,
+        scanned: true,
         scanning: false,
+        topology: None,
+        selected_topo: 0,
+        topo_scanning: false,
         bluetooth: Some(&sample_bt),
         bt_scanning: false,
         io_devices: Some(&sample_io),
@@ -1433,16 +1445,20 @@ fn test_mobile_and_desktop_information_parity() {
         })
         .unwrap();
     let desk_wifi_txt = buffer_to_text(desk_term.backend().buffer());
+    println!("=== ZH DESKTOP NETWORK MODAL 140x44 ===\n{}", desk_wifi_txt);
     for needle in [
-        "网络实时态势图表与链路拓扑",
+        "Wi-Fi 与链路状态",
+        "实时网络监控图表",
         "网络流畅极佳",
-        "本机 (en0)",
-        "网关路由器",
-        "外网互联网",
-        "64.71.255.204",
-        "↓ 实时下载 / ↑ 上传流量",
-        "网关 / 外网延迟曲线",
-        "Wi-Fi 信号稳定性",
+        "本机(en1)",
+        "网关 10.0.0.1",
+        "外网 64.71.255.204",
+        "↓↑ 实时流量",
+        "⇄ 延迟 (ms)",
+        "22.3ms",
+        "〰 Wi-Fi 信号",
+        "-30",
+        "-90",
         "[g]网卡与端口",
         "[z]放大图表",
     ] {
@@ -1497,4 +1513,183 @@ fn test_mobile_and_desktop_information_parity() {
         "Expected WAN packet loss pinpointing router OK, got:\n{}",
         zoom_txt
     );
+
+    // Verify background Wi-Fi/ARP re-scan (`scanned: true, scanning: true`) NEVER flickers or hides the device panel
+    let empty_rescan_ctx = NetModalContext {
+        devices: &[],
+        scanned: true,
+        scanning: true,
+        chart_expanded: false,
+        ..desk_wifi_ctx
+    };
+    desk_term
+        .draw(|f| {
+            render_net_modal(
+                f,
+                f.area(),
+                &snap,
+                &mut net_ts,
+                &mut dev_ts,
+                &mut bt_ts,
+                &mut io_ts,
+                &empty_rescan_ctx,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let rescan_txt = buffer_to_text(desk_term.backend().buffer());
+    assert!(
+        !rescan_txt.contains("扫描中…") && !rescan_txt.contains("正在读取系统 ARP 活跃设备"),
+        "Background re-scan after initial scan must not flash scanning placeholder:\n{}",
+        rescan_txt
+    );
+
+    // Verify Home Network Topology modal renders cleanly on BOTH 140x44 desktop and 42x40 mobile
+    let sample_topo = crate::state::HomeNetworkTopology {
+        ssid: Some("HomeWiFi".to_string()),
+        interface: "en1".to_string(),
+        subnet_cidr: "10.0.0.0/24".to_string(),
+        local_ip: "10.0.0.83".to_string(),
+        gateway_ip: Some("10.0.0.1".to_string()),
+        dns_servers: vec!["64.71.255.204".to_string()],
+        wan_target: Some("64.71.255.204".to_string()),
+        wan_rtt_ms: Some(18.5),
+        scan_duration_ms: 820,
+        scanned_at: "16:45:00".to_string(),
+        nodes: vec![
+            crate::state::LanTopologyNode {
+                ip: "10.0.0.1".to_string(),
+                mac: "80:da:c2:a1:7f:5b".to_string(),
+                interface: "en1".to_string(),
+                hostname: None,
+                device_model: None,
+                role: crate::state::LanNodeRole::Gateway,
+                rtt_ms: Some(3.8),
+                is_self: false,
+                is_gateway: true,
+                is_private_mac: false,
+                open_ports: vec![crate::state::LanServiceInfo {
+                    port: 80,
+                    protocol: "TCP".to_string(),
+                    label: "HTTP".to_string(),
+                    detail: None,
+                }],
+                mdns_services: vec![],
+                discovery_source: "ARP+ICMP+TCP".to_string(),
+            },
+            crate::state::LanTopologyNode {
+                ip: "10.0.0.83".to_string(),
+                mac: "c6:86:03:cb:3b:48".to_string(),
+                interface: "en1".to_string(),
+                hostname: Some("nova.local".to_string()),
+                device_model: None,
+                role: crate::state::LanNodeRole::ThisMac,
+                rtt_ms: Some(0.1),
+                is_self: true,
+                is_gateway: false,
+                is_private_mac: false,
+                open_ports: vec![],
+                mdns_services: vec![],
+                discovery_source: "ARP+mDNS".to_string(),
+            },
+            crate::state::LanTopologyNode {
+                ip: "10.0.0.210".to_string(),
+                mac: "90:9b:6f:17:a4:a5".to_string(),
+                interface: "en1".to_string(),
+                hostname: Some("rwang-ltm.local".to_string()),
+                device_model: Some("Mac16,1".to_string()),
+                role: crate::state::LanNodeRole::AppleDevice,
+                rtt_ms: Some(4.2),
+                is_self: false,
+                is_gateway: false,
+                is_private_mac: false,
+                open_ports: vec![
+                    crate::state::LanServiceInfo {
+                        port: 5000,
+                        protocol: "TCP".to_string(),
+                        label: "AirTunes/AirPlay".to_string(),
+                        detail: Some("AirTunes/865.7.1".to_string()),
+                    },
+                    crate::state::LanServiceInfo {
+                        port: 62077,
+                        protocol: "TCP".to_string(),
+                        label: "Apple Sync".to_string(),
+                        detail: None,
+                    },
+                ],
+                mdns_services: vec!["AirPlay".to_string(), "Apple Companion".to_string()],
+                discovery_source: "ARP+ICMP+mDNS+TCP".to_string(),
+            },
+        ],
+    };
+    let topo_ctx = NetModalContext {
+        tab: NetModalTab::Topology,
+        topology: Some(&sample_topo),
+        selected_topo: 2,
+        topo_scanning: false,
+        ..desk_wifi_ctx
+    };
+    desk_term
+        .draw(|f| {
+            render_net_modal(
+                f,
+                f.area(),
+                &snap,
+                &mut net_ts,
+                &mut dev_ts,
+                &mut bt_ts,
+                &mut io_ts,
+                &topo_ctx,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let desk_topo_txt = buffer_to_text(desk_term.backend().buffer());
+    for needle in [
+        "全屋家庭网络拓扑扫描图",
+        "10.0.0.0/24",
+        "64.71.255.204",
+        "10.0.0.1",
+        "rwang-ltm",
+        "AirTunes/865.7.1",
+        ":5000",
+        "Apple Companion",
+        "[r]全网扫描",
+    ] {
+        assert!(
+            desk_topo_txt.contains(needle),
+            "Desktop topology modal missing '{}':\n{}",
+            needle,
+            desk_topo_txt
+        );
+    }
+
+    let mut mob_term = Terminal::new(TestBackend::new(42, 40)).unwrap();
+    mob_term
+        .draw(|f| {
+            render_net_modal(
+                f,
+                f.area(),
+                &snap,
+                &mut net_ts,
+                &mut dev_ts,
+                &mut bt_ts,
+                &mut io_ts,
+                &topo_ctx,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let mob_topo_txt = buffer_to_text(mob_term.backend().buffer());
+    for needle in ["10.0.0.1", "10.0.0.83", "10.0.0.210", "rwang-ltm", ":5000"] {
+        assert!(
+            mob_topo_txt.contains(needle),
+            "Mobile 42x40 topology modal missing '{}':\n{}",
+            needle,
+            mob_topo_txt
+        );
+    }
 }

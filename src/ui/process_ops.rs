@@ -7,12 +7,13 @@ use crate::collectors::files::{
     calc_dir_sizes, scan_large_files, scan_storage_categories_streaming, scan_system_files,
 };
 use crate::collectors::io_devices::scan_io_devices;
+use crate::collectors::topology::scan_home_network_topology;
 use crate::collectors::wifi::{probe_network_quality, scan_wifi_and_devices_streaming};
 use crate::collectors::SystemCollector;
 use crate::state::{
-    format_gib, BluetoothSnapshot, DevJunkEntry, DirItemEntry, IoDevicesSnapshot, LanDevice,
-    LargeFileEntry, NetProbeSample, ProcessGroup, StorageCategoryData, StorageItemEntry,
-    SystemFileEntry, SystemSnapshot, WifiStatus,
+    format_gib, BluetoothSnapshot, DevJunkEntry, DirItemEntry, HomeNetworkTopology,
+    IoDevicesSnapshot, LanDevice, LargeFileEntry, NetProbeSample, ProcessGroup,
+    StorageCategoryData, StorageItemEntry, SystemFileEntry, SystemSnapshot, WifiStatus,
 };
 use crate::ui::actions::{FileSortMode, ProcFilterPreset, SortMode};
 use crate::ui::cards::ToastKind;
@@ -584,6 +585,7 @@ pub(super) fn start_wifi_scan(
     primary_iface: String,
     cached_ssid: Option<String>,
     cached_mcs: Option<u8>,
+    active_sweep: bool,
 ) {
     *scanning = true;
     let tx_clone = tx.clone();
@@ -593,6 +595,7 @@ pub(super) fn start_wifi_scan(
             &primary_iface,
             cached_ssid.as_deref(),
             cached_mcs,
+            active_sweep,
             |wifi, devs, done| {
                 let _ = tx_clone.send((wifi, devs, done));
             },
@@ -616,6 +619,20 @@ pub(super) fn start_io_scan(tx: &mpsc::Sender<IoDevicesSnapshot>, scanning: &mut
     let tx_clone = tx.clone();
     std::thread::spawn(move || {
         let _ = tx_clone.send(scan_io_devices());
+    });
+}
+
+pub(super) fn start_topology_scan(
+    tx: &mpsc::Sender<HomeNetworkTopology>,
+    scanning: &mut bool,
+    local_ip: String,
+    primary_iface: String,
+) {
+    *scanning = true;
+    let tx_clone = tx.clone();
+    std::thread::spawn(move || {
+        let topo = scan_home_network_topology(&local_ip, &primary_iface);
+        let _ = tx_clone.send(topo);
     });
 }
 

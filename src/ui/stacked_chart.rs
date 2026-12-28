@@ -239,7 +239,72 @@ impl<'a> Widget for SegmentedBar<'a> {
     }
 }
 
-/// Compact dual-channel Braille sparkline for real-time Network Download (blue) / Upload (teal).
+/// Interpolate a slice of non-negative `f64` samples smoothly across `0..px_w` dot columns,
+/// returning `None` for columns below `visible_floor` when `only_above_floor` is used.
+fn resample_f64_curve(
+    values: impl Fn(usize) -> f64,
+    n: usize,
+    px_w: usize,
+    px_h: usize,
+    peak: f64,
+    visible_floor: f64,
+    out_y: &mut [i16; MAX_PX_W],
+) {
+    out_y[..px_w].fill(-1);
+    if n == 0 || px_w == 0 || px_h == 0 {
+        return;
+    }
+    let max_y = (px_h - 1) as f64;
+    for x in 0..px_w {
+        let pos = if px_w <= 1 || n <= 1 {
+            (n - 1) as f64
+        } else {
+            (x as f64 * (n - 1) as f64) / (px_w - 1) as f64
+        };
+        let i0 = (pos.floor() as usize).min(n - 1);
+        let i1 = (i0 + 1).min(n - 1);
+        let frac = pos - i0 as f64;
+        let v0 = values(i0).max(0.0);
+        let v1 = values(i1).max(0.0);
+        let v = v0 + (v1 - v0) * frac;
+        if v >= visible_floor {
+            let py = ((v / peak).clamp(0.0, 1.0) * max_y).round() as i16;
+            out_y[x] = py.clamp(0, (px_h - 1) as i16);
+        }
+    }
+}
+
+/// Compute inclusive vertical `[lo, hi]` dot range at column `x` so adjacent curve points
+/// connect smoothly without gaps or detached dots.
+#[inline]
+fn connected_stroke_span(ys: &[i16], x: usize, px_h: usize, bold: bool) -> Option<(usize, usize)> {
+    let cur = ys[x];
+    if cur < 0 {
+        return None;
+    }
+    let cur_u = cur as usize;
+    let prev = if x > 0 && ys[x - 1] >= 0 {
+        ys[x - 1] as usize
+    } else {
+        cur_u
+    };
+    let next = if x + 1 < ys.len() && ys[x + 1] >= 0 {
+        ys[x + 1] as usize
+    } else {
+        cur_u
+    };
+    // Meet neighbors halfway vertically so transitions render as crisp diagonals/steps
+    let mid_prev = (prev + cur_u) / 2;
+    let mid_next = (cur_u + next) / 2;
+    let mut lo = cur_u.min(mid_prev).min(mid_next);
+    let hi = cur_u.max(mid_prev).max(mid_next);
+    if bold && hi == lo && cur_u > 0 {
+        lo = cur_u - 1;
+    }
+    Some((lo.min(px_h - 1), hi.min(px_h - 1)))
+}
+
+/// Compact dual-channel Braille curve sparkline for real-time Network Download (blue) / Upload (teal).
 pub struct NetSparkline<'a> {
     pub data: &'a [(f64, f64)],
     pub down_color: Color,
@@ -256,7 +321,6 @@ impl<'a> Widget for NetSparkline<'a> {
         let px_h = (area.height as usize) * 4;
         let n = self.data.len();
 
-        // Dynamic auto-scaling peak (minimum 8 KB/s floor so idle noise doesn't jump to 100%)
         let mut peak = 8.0 * 1024.0;
         for &(d, u) in self.data {
             if d > peak {
@@ -267,20 +331,10 @@ impl<'a> Widget for NetSparkline<'a> {
             }
         }
 
-        let mut down_h = [0u16; MAX_PX_W];
-        let mut up_h = [0u16; MAX_PX_W];
-        for x in 0..px_w {
-            let idx = if px_w <= 1 {
-                n - 1
-            } else {
-                (x * (n - 1)) / (px_w - 1)
-            };
-            let (d, u) = self.data[idx];
-            let dh = ((d / peak).clamp(0.0, 1.0) * px_h as f64).round() as u16;
-            let uh = ((u / peak).clamp(0.0, 1.0) * px_h as f64).round() as u16;
-            down_h[x] = if d >= 128.0 { dh.max(1) } else { 0 };
-            up_h[x] = if u >= 128.0 { uh.max(1) } else { 0 };
-        }
+        let mut down_y = [-1i16; MAX_PX_W];
+        let mut up_y = [-1i16; MAX_PX_W];
+        resample_f64_curve(|i| self.data[i].0, n, px_w, px_h, peak, 128.0, &mut down_y);
+        resample_f64_curve(|i| self.data[i].1, n, px_w, px_h, peak, 128.0, &mut up_y);
 
         for cy in 0..area.height as usize {
             for cx in 0..(px_w / 2) {
@@ -290,19 +344,28 @@ impl<'a> Widget for NetSparkline<'a> {
 
                 for dx in 0..2 {
                     let px = cx * 2 + dx;
-                    let dh = down_h[px] as usize;
-                    let uh = up_h[px] as usize;
+                    let d_span = connected_stroke_span(&down_y[..px_w], px, px_h, false);
+                    let u_span = connected_stroke_span(&up_y[..px_w], px, px_h, false);
+                    let dy_top = down_y[px];
+
                     for dy in 0..4 {
                         let py_from_bottom = px_h - 1 - (cy * 4 + dy);
-                        let is_d = py_from_bottom < dh;
-                        let is_u = py_from_bottom < uh;
-                        if is_d || is_u {
+                        let is_d_line = d_span
+                            .map(|(lo, hi)| py_from_bottom >= lo && py_from_bottom <= hi)
+                            .unwrap_or(false);
+                        let is_d_fill = dy_top > 1
+                            && py_from_bottom < (dy_top as usize)
+                            && ((px + py_from_bottom) % 2 == 0);
+                        let is_u_line = u_span
+                            .map(|(lo, hi)| py_from_bottom >= lo && py_from_bottom <= hi)
+                            .unwrap_or(false);
+
+                        if is_d_line || is_d_fill || is_u_line {
                             mask |= BRAILLE_DOTS[dx][dy];
-                            if is_d {
+                            if is_u_line {
+                                up_dots += 2;
+                            } else {
                                 down_dots += 1;
-                            }
-                            if is_u {
-                                up_dots += 1;
                             }
                         }
                     }
@@ -325,8 +388,9 @@ impl<'a> Widget for NetSparkline<'a> {
     }
 }
 
-/// High-resolution dual-series Unicode Braille waveform chart (`2x4` sub-cell dot matrix)
-/// for real-time Download/Upload throughput with auto-scaling peak and 50% dotted reference guide.
+/// High-resolution dual-series Unicode Braille continuous waveform chart (`2x4` sub-cell dot matrix):
+/// renders Download as a crisp contour + light translucent dot shading underneath,
+/// and Upload as a distinct bright continuous trace on top, with a 50% dotted reference line.
 pub struct DualSeriesBrailleChart<'a> {
     pub data: &'a [(f64, f64)],
     pub min_scale: f64,
@@ -356,43 +420,48 @@ impl<'a> Widget for DualSeriesBrailleChart<'a> {
             }
         }
 
-        let mut p_cols = [0u16; MAX_PX_W];
-        let mut s_cols = [0u16; MAX_PX_W];
-        for x in 0..px_w {
-            let idx = if px_w <= 1 {
-                n - 1
-            } else {
-                (x * (n - 1)) / (px_w - 1)
-            };
-            let (a, b) = self.data[idx];
-            let ph = ((a / peak).clamp(0.0, 1.0) * px_h as f64).round() as u16;
-            let sh = ((b / peak).clamp(0.0, 1.0) * px_h as f64).round() as u16;
-            p_cols[x] = if a >= self.visible_floor { ph.max(1) } else { 0 };
-            s_cols[x] = if b >= self.visible_floor { sh.max(1) } else { 0 };
-        }
+        let mut p_y = [-1i16; MAX_PX_W];
+        let mut s_y = [-1i16; MAX_PX_W];
+        resample_f64_curve(|i| self.data[i].0, n, px_w, px_h, peak, self.visible_floor, &mut p_y);
+        resample_f64_curve(|i| self.data[i].1, n, px_w, px_h, peak, self.visible_floor, &mut s_y);
 
         let mid_row = area.height as usize / 2;
         for cy in 0..area.height as usize {
             for cx in 0..(px_w / 2) {
                 let mut mask: u8 = 0;
-                let mut p_top = 0u8;
-                let mut s_top = 0u8;
+                let mut p_weight = 0u8;
+                let mut s_weight = 0u8;
 
                 for dx in 0..2 {
                     let px = cx * 2 + dx;
-                    let ph = p_cols[px] as usize;
-                    let sh = s_cols[px] as usize;
+                    let p_span = connected_stroke_span(&p_y[..px_w], px, px_h, true);
+                    let s_span = connected_stroke_span(&s_y[..px_w], px, px_h, false);
+                    let p_top = p_y[px];
+
                     for dy in 0..4 {
                         let py_from_bottom = px_h - 1 - (cy * 4 + dy);
-                        let in_p = py_from_bottom < ph;
-                        let in_s = py_from_bottom < sh;
-                        if in_p || in_s {
+                        let in_p_line = p_span
+                            .map(|(lo, hi)| py_from_bottom >= lo && py_from_bottom <= hi)
+                            .unwrap_or(false);
+                        // Subtle translucent stipple beneath primary Download curve so curves stay readable
+                        let in_p_fill = p_top > 1
+                            && py_from_bottom < (p_top as usize)
+                            && ((px + py_from_bottom) % 2 == 0)
+                            && (py_from_bottom % 2 == 0);
+                        let in_s_line = s_span
+                            .map(|(lo, hi)| py_from_bottom >= lo && py_from_bottom <= hi)
+                            .unwrap_or(false);
+
+                        if in_p_line || in_p_fill || in_s_line {
                             mask |= BRAILLE_DOTS[dx][dy];
-                            // Highlight the upper/distinct series at this row so neither series hides the other
-                            if in_s && (!in_p || sh <= ph) {
-                                s_top += 1;
+                            if in_s_line && !in_p_line {
+                                s_weight += 3;
+                            } else if in_s_line {
+                                s_weight += 2;
+                            } else if in_p_line {
+                                p_weight += 2;
                             } else {
-                                p_top += 1;
+                                p_weight += 1;
                             }
                         }
                     }
@@ -407,7 +476,7 @@ impl<'a> Widget for DualSeriesBrailleChart<'a> {
                     }
                 } else {
                     let ch = char::from_u32(0x2800 + mask as u32).unwrap_or('⣿');
-                    let fg = if s_top > p_top {
+                    let fg = if s_weight > p_weight {
                         self.secondary_color
                     } else {
                         self.primary_color
@@ -419,10 +488,10 @@ impl<'a> Widget for DualSeriesBrailleChart<'a> {
     }
 }
 
-/// Dual-hop network ping latency (`(gateway_ms, wan_ms)`) Braille waveform chart:
-/// - `> 0.0`: measured RTT in milliseconds (Gateway in `gw_color`, WAN in `wan_color`)
-/// - `< 0.0`: timeout / packet drop rendered with vivid `loss_color` spike markers
-/// - `== 0.0`: unprobed history slot
+/// Dual-hop network ping latency (`(gateway_ms, wan_ms)`) continuous Braille waveform chart:
+/// - `> 0.0`: connected smooth line curve for Gateway (`gw_color`) and WAN (`wan_color`)
+/// - `< 0.0`: timeout / packet drop highlighted with `×` and vertical dashed loss marker
+/// - `== 0.0`: unprobed history slot (kept blank until probed)
 pub struct LatencyBrailleChart<'a> {
     pub data: &'a [(f32, f32)],
     pub gw_color: Color,
@@ -441,7 +510,6 @@ impl<'a> Widget for LatencyBrailleChart<'a> {
         let px_h = (area.height as usize) * 4;
         let n = self.data.len();
 
-        // Keep at least a 30ms ceiling so healthy 2ms LAN / 20ms WAN traces sit at natural heights
         let mut peak_ms = 30.0f32;
         for &(gw, wan) in self.data {
             if gw > peak_ms {
@@ -452,26 +520,39 @@ impl<'a> Widget for LatencyBrailleChart<'a> {
             }
         }
 
-        let mut gw_cols = [0u16; MAX_PX_W];
-        let mut wan_cols = [0u16; MAX_PX_W];
+        let max_y = (px_h - 1) as f32;
+        let mut gw_y = [-1i16; MAX_PX_W];
+        let mut wan_y = [-1i16; MAX_PX_W];
         let mut loss_cols = [false; MAX_PX_W];
+
         for x in 0..px_w {
-            let idx = if px_w <= 1 {
-                n - 1
+            let pos = if px_w <= 1 || n <= 1 {
+                (n - 1) as f32
             } else {
-                (x * (n - 1)) / (px_w - 1)
+                (x as f32 * (n - 1) as f32) / (px_w - 1) as f32
             };
-            let (gw, wan) = self.data[idx];
-            if gw < 0.0 || wan < 0.0 {
+            let i0 = (pos.floor() as usize).min(n - 1);
+            let i1 = (i0 + 1).min(n - 1);
+            let frac = pos - i0 as f32;
+            let (g0, w0) = self.data[i0];
+            let (g1, w1) = self.data[i1];
+
+            if g0 < 0.0 || w0 < 0.0 || (frac > 0.5 && (g1 < 0.0 || w1 < 0.0)) {
                 loss_cols[x] = true;
             }
-            if gw > 0.0 {
-                let h = ((gw / peak_ms).clamp(0.0, 1.0) * px_h as f32).round() as u16;
-                gw_cols[x] = h.max(1);
+
+            if g0 > 0.0 {
+                let gv = if g1 > 0.0 { g0 + (g1 - g0) * frac } else { g0 };
+                gw_y[x] = ((gv / peak_ms).clamp(0.0, 1.0) * max_y).round() as i16;
+            } else if g1 > 0.0 && frac >= 0.5 {
+                gw_y[x] = ((g1 / peak_ms).clamp(0.0, 1.0) * max_y).round() as i16;
             }
-            if wan > 0.0 {
-                let h = ((wan / peak_ms).clamp(0.0, 1.0) * px_h as f32).round() as u16;
-                wan_cols[x] = h.max(1);
+
+            if w0 > 0.0 {
+                let wv = if w1 > 0.0 { w0 + (w1 - w0) * frac } else { w0 };
+                wan_y[x] = ((wv / peak_ms).clamp(0.0, 1.0) * max_y).round() as i16;
+            } else if w1 > 0.0 && frac >= 0.5 {
+                wan_y[x] = ((w1 / peak_ms).clamp(0.0, 1.0) * max_y).round() as i16;
             }
         }
 
@@ -479,30 +560,34 @@ impl<'a> Widget for LatencyBrailleChart<'a> {
         for cy in 0..area.height as usize {
             for cx in 0..(px_w / 2) {
                 let mut mask: u8 = 0;
-                let mut gw_dots = 0u8;
-                let mut wan_dots = 0u8;
+                let mut gw_weight = 0u8;
+                let mut wan_weight = 0u8;
                 let mut has_loss = false;
 
                 for dx in 0..2 {
                     let px = cx * 2 + dx;
                     if loss_cols[px] {
                         has_loss = true;
-                        // Dotted vertical drop marker on even vertical dots
                         mask |= BRAILLE_DOTS[dx][0] | BRAILLE_DOTS[dx][2];
                         continue;
                     }
-                    let gh = gw_cols[px] as usize;
-                    let wh = wan_cols[px] as usize;
+                    let g_span = connected_stroke_span(&gw_y[..px_w], px, px_h, false);
+                    let w_span = connected_stroke_span(&wan_y[..px_w], px, px_h, true);
                     for dy in 0..4 {
                         let py_from_bottom = px_h - 1 - (cy * 4 + dy);
-                        let in_g = py_from_bottom < gh;
-                        let in_w = py_from_bottom < wh;
+                        let in_g = g_span
+                            .map(|(lo, hi)| py_from_bottom >= lo && py_from_bottom <= hi)
+                            .unwrap_or(false);
+                        let in_w = w_span
+                            .map(|(lo, hi)| py_from_bottom >= lo && py_from_bottom <= hi)
+                            .unwrap_or(false);
                         if in_g || in_w {
                             mask |= BRAILLE_DOTS[dx][dy];
+                            if in_w {
+                                wan_weight += 1;
+                            }
                             if in_g {
-                                gw_dots += 1;
-                            } else {
-                                wan_dots += 1;
+                                gw_weight += 1;
                             }
                         }
                     }
@@ -521,10 +606,10 @@ impl<'a> Widget for LatencyBrailleChart<'a> {
                     let ch = char::from_u32(0x2800 + mask as u32).unwrap_or('⣿');
                     let fg = if has_loss {
                         self.loss_color
-                    } else if gw_dots >= wan_dots && gw_dots > 0 {
-                        self.gw_color
-                    } else {
+                    } else if wan_weight >= gw_weight && wan_weight > 0 {
                         self.wan_color
+                    } else {
+                        self.gw_color
                     };
                     cell.set_char(ch).set_fg(fg).set_bg(self.bg);
                 }
@@ -533,8 +618,8 @@ impl<'a> Widget for LatencyBrailleChart<'a> {
     }
 }
 
-/// Live Wi-Fi RF signal strength (`-90 dBm` .. `-35 dBm`) Braille waveform chart,
-/// dynamically colored per column by dBm quality tier.
+/// Live Wi-Fi RF signal strength (`-90 dBm` .. `-30 dBm`) continuous Braille trace chart
+/// with a subtle `-70 dBm` (Good/Fair threshold) dotted baseline so micro-fluctuations stay crisp.
 pub struct WifiSignalChart<'a> {
     pub data: &'a [i16],
     pub fallback_dbm: Option<i32>,
@@ -556,19 +641,33 @@ impl<'a> Widget for WifiSignalChart<'a> {
         let n = self.data.len();
         let any_history = self.data.iter().any(|&v| v < 0);
 
-        let mut cols = [0u16; MAX_PX_W];
+        let max_y = (px_h - 1) as f32;
+        let mut rssi_y = [-1i16; MAX_PX_W];
         let mut dbms = [0i16; MAX_PX_W];
         for x in 0..px_w {
-            let idx = if px_w <= 1 {
-                n - 1
+            let pos = if px_w <= 1 || n <= 1 {
+                (n - 1) as f32
             } else {
-                (x * (n - 1)) / (px_w - 1)
+                (x as f32 * (n - 1) as f32) / (px_w - 1) as f32
             };
+            let i0 = (pos.floor() as usize).min(n - 1);
+            let i1 = (i0 + 1).min(n - 1);
+            let frac = pos - i0 as f32;
+
             let raw = if any_history {
-                self.data[idx]
+                let d0 = self.data[i0];
+                let d1 = self.data[i1];
+                if d0 < 0 && d1 < 0 {
+                    (d0 as f32 + (d1 - d0) as f32 * frac).round() as i16
+                } else if d0 < 0 {
+                    d0
+                } else if d1 < 0 && frac >= 0.5 {
+                    d1
+                } else {
+                    0
+                }
             } else if let Some(fb) = self.fallback_dbm {
-                // Seed rightmost columns on frame 1 before periodic history fills
-                if x + 6 >= px_w {
+                if x + 12 >= px_w {
                     fb.clamp(-100, -20) as i16
                 } else {
                     0
@@ -578,19 +677,23 @@ impl<'a> Widget for WifiSignalChart<'a> {
             };
             dbms[x] = raw;
             if raw < 0 {
-                let ratio = ((raw as f32 + 90.0) / 55.0).clamp(0.04, 1.0);
-                cols[x] = ((ratio * px_h as f32).round() as u16).max(1);
+                // Map -90 dBm (bottom) .. -30 dBm (top)
+                let ratio = ((raw as f32 + 90.0) / 60.0).clamp(0.03, 1.0);
+                rssi_y[x] = (ratio * max_y).round() as i16;
             }
         }
 
+        // -70 dBm threshold reference guide row (`(-70 + 90) / 60 = 1/3` from bottom)
+        let thresh_row = (area.height as usize).saturating_sub(1 + area.height as usize / 3);
         let mid_row = area.height as usize / 2;
+
         for cy in 0..area.height as usize {
             for cx in 0..(px_w / 2) {
                 let mut mask: u8 = 0;
                 let mut col_dbm: i16 = 0;
                 for dx in 0..2 {
                     let px = cx * 2 + dx;
-                    let h = cols[px] as usize;
+                    let span = connected_stroke_span(&rssi_y[..px_w], px, px_h, true);
                     if dbms[px] < 0 {
                         col_dbm = if col_dbm < 0 {
                             col_dbm.min(dbms[px])
@@ -600,7 +703,11 @@ impl<'a> Widget for WifiSignalChart<'a> {
                     }
                     for dy in 0..4 {
                         let py_from_bottom = px_h - 1 - (cy * 4 + dy);
-                        if py_from_bottom < h {
+                        let on_line = span
+                            .map(|(lo, hi)| py_from_bottom >= lo && py_from_bottom <= hi)
+                            .unwrap_or(false);
+                        // Very subtle baseline shading only right below (-70dBm threshold) so trace stays airy
+                        if on_line {
                             mask |= BRAILLE_DOTS[dx][dy];
                         }
                     }
@@ -608,7 +715,11 @@ impl<'a> Widget for WifiSignalChart<'a> {
 
                 let cell = &mut buf[(area.x + cx as u16, area.y + cy as u16)];
                 if mask == 0 {
-                    if area.height >= 2 && cy == mid_row && cx % 2 == 0 {
+                    if area.height >= 3 && (cy == thresh_row || cy == mid_row) && cx % 2 == 0 {
+                        cell.set_char(if cy == thresh_row { '┄' } else { '·' })
+                            .set_fg(self.gridline)
+                            .set_bg(self.bg);
+                    } else if area.height >= 2 && cy == mid_row && cx % 2 == 0 {
                         cell.set_char('·').set_fg(self.gridline).set_bg(self.bg);
                     } else {
                         cell.set_char(' ').set_bg(self.bg);

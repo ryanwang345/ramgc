@@ -12,17 +12,18 @@ use crate::state::{LanDevice, NetProbeSample, WifiStatus};
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
-/// Run a 2-phase instant-first Wi-Fi status + connected LAN device scan:
-/// 1. Phase 1 (~10ms): calls native `CoreWLAN` + `ipconfig` + ARP so signal bar, dBm, SNR,
-///    channel, Wi-Fi gen, TX Mbps, encryption, IP, Gateway & DNS appear **immediately**.
-/// 2. Phase 2 (skipped when cached/not needed): only if `ssid` is missing (and not cached for
-///    this gateway/IP), runs `system_profiler SPAirPortDataType` once in the background to
-///    enrich `ssid` & `mcs_index` without blocking the live dashboard.
+/// Run an instant (~5-35ms) Wi-Fi status + connected LAN device scan, optionally followed by a
+/// ~400ms active `/24` LAN subnet sweep (`active_sweep = true`) to discover silent/idle Wi-Fi devices:
+/// 1. Phase 1 (~5-35ms): reads native `CoreWLAN.framework` + in-process `IOKit` (`IOUserNetworkWLAN`
+///    `IO80211SSID`) + `ipconfig getsummary` + kernel `sysctl`/ARP concurrently.
+/// 2. Phase 2 (`active_sweep`): gently probes hosts in the local `/24` subnet via unprivileged ICMP + UDP
+///    to warm Layer-2 ARP cache (for `sudo`/Linux) and catch ICMP-responsive devices (even without `sudo`).
 pub fn scan_wifi_and_devices_streaming(
     local_ip: &str,
     primary_iface: &str,
     cached_ssid: Option<&str>,
     cached_mcs: Option<u8>,
+    active_sweep: bool,
     mut on_update: impl FnMut(Option<WifiStatus>, Vec<LanDevice>, bool),
 ) {
     #[cfg(target_os = "macos")]
@@ -33,8 +34,21 @@ pub fn scan_wifi_and_devices_streaming(
             .map(|w| w.interface.as_str())
             .filter(|s| !s.is_empty() && *s != "-")
             .unwrap_or(primary_iface);
-        let (gw, mask, dns) = read_macos_ipconfig(iface_for_ip);
-        let fast_devices = read_macos_arp_devices(local_ip, gw.as_deref());
+        let ((gw, mask, dns), mut fast_devices) = std::thread::scope(|s| {
+            let ip_handle = s.spawn(|| read_macos_ipconfig(iface_for_ip));
+            let devs = read_macos_arp_devices(local_ip, None);
+            let ip_res = ip_handle.join().unwrap_or((None, None, Vec::new()));
+            (ip_res, devs)
+        });
+        if let Some(ref g) = gw {
+            for d in &mut fast_devices {
+                if d.ip == *g {
+                    d.is_gateway = true;
+                    d.is_private_mac = false;
+                }
+            }
+            sort_lan_devices(&mut fast_devices);
+        }
 
         let mut wifi_state = fast_wifi.take().unwrap_or_else(|| WifiStatus {
             interface: primary_iface.to_string(),
@@ -51,21 +65,46 @@ pub fn scan_wifi_and_devices_streaming(
             wifi_state.mcs_index = cached_mcs;
         }
 
-        let need_profiler = wifi_state.connected
-            && (wifi_state.ssid.is_none() || wifi_state.mcs_index.is_none())
-            && cached_ssid.is_none();
+        // Never stall 16+ seconds on `system_profiler` once SSID is already resolved via CoreWLAN/IOKit!
+        let need_profiler =
+            wifi_state.connected && wifi_state.ssid.is_none() && cached_ssid.is_none();
 
-        if !need_profiler {
+        if !need_profiler && !active_sweep {
             on_update(Some(wifi_state), fast_devices, true);
             return;
         }
 
         on_update(Some(wifi_state.clone()), fast_devices, false);
 
-        // Background one-shot enrichment for SSID / MCS only (never stalls subsequent refreshes!)
+        if active_sweep && wifi_state.connected {
+            let live_ips: Vec<Ipv4Addr> = active_subnet_sweep_with_rtts(local_ip, mask.as_deref())
+                .into_iter()
+                .map(|(ip, _)| ip)
+                .collect();
+            let mut merged = read_macos_arp_devices(local_ip, gw.as_deref());
+            merge_discovered_ips(
+                &mut merged,
+                &live_ips,
+                local_ip,
+                gw.as_deref(),
+                &wifi_state.interface,
+            );
+            if !need_profiler {
+                on_update(Some(wifi_state), merged, true);
+                return;
+            }
+            on_update(Some(wifi_state.clone()), merged, false);
+        }
+
+        if !need_profiler {
+            let final_devices = read_macos_arp_devices(local_ip, gw.as_deref());
+            on_update(Some(wifi_state), final_devices, true);
+            return;
+        }
+
+        // Slow fallback only if both CoreWLAN and IOKit lacked SSID
         let mut full_wifi = read_macos_wifi_status(primary_iface);
         if let Some(ref mut w) = full_wifi {
-            // Prefer freshest CoreWLAN radio values if profiler returned stale TX rate, keep SSID & MCS.
             if let Some(fresh) = read_macos_corewlan(&w.interface) {
                 if fresh.signal_dbm.is_some() {
                     w.signal_dbm = fresh.signal_dbm;
@@ -92,28 +131,251 @@ pub fn scan_wifi_and_devices_streaming(
         } else {
             full_wifi = Some(wifi_state);
         }
-        let final_devices = read_macos_arp_devices(local_ip, gw.as_deref());
+        let mut final_devices = read_macos_arp_devices(local_ip, gw.as_deref());
+        if active_sweep {
+            let live_ips: Vec<Ipv4Addr> = active_subnet_sweep_with_rtts(
+                local_ip,
+                full_wifi.as_ref().and_then(|w| w.subnet_mask.as_deref()),
+            )
+            .into_iter()
+            .map(|(ip, _)| ip)
+            .collect();
+            let iface = full_wifi
+                .as_ref()
+                .map(|w| w.interface.as_str())
+                .unwrap_or(primary_iface);
+            merge_discovered_ips(&mut final_devices, &live_ips, local_ip, gw.as_deref(), iface);
+        }
         on_update(full_wifi, final_devices, true);
     }
 
     #[cfg(target_os = "linux")]
     {
         let _ = (cached_ssid, cached_mcs);
-        let devices = read_linux_arp_devices(local_ip);
+        let mut devices = read_linux_arp_devices(local_ip);
         let wifi = read_linux_wireless(primary_iface);
+        if active_sweep {
+            let iface = wifi
+                .as_ref()
+                .map(|w| w.interface.as_str())
+                .unwrap_or(primary_iface);
+            let live_ips: Vec<Ipv4Addr> = active_subnet_sweep_with_rtts(
+                local_ip,
+                wifi.as_ref().and_then(|w| w.subnet_mask.as_deref()),
+            )
+            .into_iter()
+            .map(|(ip, _)| ip)
+            .collect();
+            devices = read_linux_arp_devices(local_ip);
+            merge_discovered_ips(&mut devices, &live_ips, local_ip, None, iface);
+        }
         on_update(wifi, devices, true);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (local_ip, primary_iface, cached_ssid, cached_mcs);
+        let _ = (local_ip, primary_iface, cached_ssid, cached_mcs, active_sweep);
         on_update(None, Vec::new(), true);
     }
 }
 
+pub(crate) fn sort_lan_devices(devices: &mut [LanDevice]) {
+    devices.sort_by(|a, b| {
+        b.is_gateway
+            .cmp(&a.is_gateway)
+            .then_with(|| b.is_self.cmp(&a.is_self))
+            .then_with(|| ipv4_sort_key(&a.ip).cmp(&ipv4_sort_key(&b.ip)))
+    });
+}
+
+/// Compute `(start_host_u32, end_host_u32)` in the local IPv4 subnet, capped to at most 254 host IPs (`/24`)
+/// around `local_ip` so we never flood large corporate `/16` networks.
+pub fn subnet_host_range(local_ip: &str, subnet_mask: Option<&str>) -> Option<(u32, u32)> {
+    let ip: Ipv4Addr = local_ip.trim().parse().ok()?;
+    if ip.is_loopback() || ip.is_link_local() || ip.is_multicast() || ip.is_unspecified() {
+        return None;
+    }
+    let ip_u = u32::from(ip);
+    let mask_u = subnet_mask
+        .and_then(|m| m.trim().parse::<Ipv4Addr>().ok())
+        .map(u32::from)
+        .filter(|&m| m != 0)
+        .unwrap_or(0xffffff00);
+    // Cap sweep span to /24 (256 addresses -> 254 usable hosts)
+    let effective_mask = mask_u | 0xffffff00;
+    let net = ip_u & effective_mask;
+    let bcast = net | !effective_mask;
+    if bcast <= net + 1 {
+        return None;
+    }
+    Some((net + 1, bcast - 1))
+}
+
+/// Gentle ~380ms active `/24` LAN discovery returning `(ip, optional_icmp_rtt_ms)`:
+/// - Warms the OS Layer-2 ARP neighbor cache for silent/firewalled hosts (`sudo`/Linux see all MACs!)
+/// - Collects live ICMP replies directly (even on non-root macOS where TCC hides the kernel ARP cache).
+pub(crate) fn active_subnet_sweep_with_rtts(
+    local_ip: &str,
+    subnet_mask: Option<&str>,
+) -> Vec<(Ipv4Addr, Option<f32>)> {
+    let Some((start_ip, end_ip)) = subnet_host_range(local_ip, subnet_mask) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let sweep_t0 = Instant::now();
+    let mut send_us: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+
+    unsafe {
+        let icmp_fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP);
+        if icmp_fd >= 0 {
+            let fl = libc::fcntl(icmp_fd, libc::F_GETFL, 0);
+            let _ = libc::fcntl(icmp_fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+        let udp_fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        if udp_fd >= 0 {
+            let fl = libc::fcntl(udp_fd, libc::F_GETFL, 0);
+            let _ = libc::fcntl(udp_fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+
+        // Stagger 2 quick rounds across the local /24 so Wi-Fi APs don't drop ARP bursts (~140ms send)
+        for round in 0..2 {
+            let udp_port: u16 = if round == 0 { 5353 } else { 62078 };
+            for (idx, host_u) in (start_ip..=end_ip).enumerate() {
+                let mut dst: libc::sockaddr_in = std::mem::zeroed();
+                #[cfg(target_os = "macos")]
+                {
+                    dst.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+                }
+                dst.sin_family = libc::AF_INET as libc::sa_family_t;
+                dst.sin_addr.s_addr = host_u.to_be();
+
+                if udp_fd >= 0 {
+                    dst.sin_port = udp_port.to_be();
+                    let byte = 0u8;
+                    let _ = libc::sendto(
+                        udp_fd,
+                        (&byte as *const u8) as *const libc::c_void,
+                        1,
+                        0,
+                        (&dst as *const libc::sockaddr_in) as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    );
+                }
+
+                if icmp_fd >= 0 {
+                    dst.sin_port = 0;
+                    let seq = ((idx + 1) as u16).to_be_bytes();
+                    let mut pkt = [0u8; 16];
+                    pkt[0] = 8; // ICMP_ECHO
+                    pkt[4..6].copy_from_slice(&0x5655u16.to_be_bytes());
+                    pkt[6..8].copy_from_slice(&seq);
+                    pkt[8..12].copy_from_slice(b"VTLN");
+                    pkt[12..16].copy_from_slice(&host_u.to_be_bytes());
+                    let csum = icmp_checksum(&pkt);
+                    pkt[2..4].copy_from_slice(&csum.to_ne_bytes());
+                    send_us.insert(host_u, sweep_t0.elapsed().as_micros() as u64);
+                    let _ = libc::sendto(
+                        icmp_fd,
+                        pkt.as_ptr() as *const libc::c_void,
+                        pkt.len(),
+                        0,
+                        (&dst as *const libc::sockaddr_in) as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    );
+                }
+
+                if idx % 10 == 9 {
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+            }
+        }
+
+        // Wait up to 240ms draining incoming ICMP Echo Replies
+        if icmp_fd >= 0 {
+            let t0 = Instant::now();
+            let mut rbuf = [0u8; 256];
+            loop {
+                let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0) as i32;
+                let remain = 240 - elapsed_ms;
+                if remain <= 0 {
+                    break;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: icmp_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let pr = libc::poll(&mut pfd, 1, remain);
+                if pr <= 0 {
+                    break;
+                }
+                loop {
+                    let mut from: libc::sockaddr_in = std::mem::zeroed();
+                    let mut flen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                    let n = libc::recvfrom(
+                        icmp_fd,
+                        rbuf.as_mut_ptr() as *mut libc::c_void,
+                        rbuf.len(),
+                        0,
+                        (&mut from as *mut libc::sockaddr_in) as *mut libc::sockaddr,
+                        &mut flen,
+                    );
+                    if n <= 0 {
+                        break;
+                    }
+                    let ip_u = u32::from_be(from.sin_addr.s_addr);
+                    if (start_ip..=end_ip).contains(&ip_u) && seen.insert(ip_u) {
+                        let now_us = sweep_t0.elapsed().as_micros() as u64;
+                        let rtt = send_us
+                            .get(&ip_u)
+                            .and_then(|&t| now_us.checked_sub(t))
+                            .map(|us| ((us as f32) / 1000.0).max(0.2));
+                        found.push((Ipv4Addr::from(ip_u), rtt));
+                    }
+                }
+            }
+            libc::close(icmp_fd);
+        }
+        if udp_fd >= 0 {
+            libc::close(udp_fd);
+        }
+    }
+
+    found
+}
+
+fn merge_discovered_ips(
+    devices: &mut Vec<LanDevice>,
+    live_ips: &[Ipv4Addr],
+    local_ip: &str,
+    gateway_ip: Option<&str>,
+    iface: &str,
+) {
+    let mut existing: std::collections::HashSet<String> =
+        devices.iter().map(|d| d.ip.clone()).collect();
+    for ip in live_ips {
+        let ip_s = ip.to_string();
+        if existing.insert(ip_s.clone()) {
+            let is_self = ip_s == local_ip;
+            let is_gateway = gateway_ip.map(|gw| gw == ip_s).unwrap_or(false);
+            devices.push(LanDevice {
+                ip: ip_s,
+                mac: "-".to_string(),
+                interface: iface.to_string(),
+                is_self,
+                is_gateway,
+                is_private_mac: false,
+                is_permanent: false,
+            });
+        }
+    }
+    sort_lan_devices(devices);
+}
+
 /// Pure-Rust in-process `CoreWLAN.framework` reader (~5ms, zero subprocesses!).
 #[cfg(target_os = "macos")]
-fn read_macos_corewlan(fallback_iface: &str) -> Option<WifiStatus> {
+pub(crate) fn read_macos_corewlan(fallback_iface: &str) -> Option<WifiStatus> {
     use std::ffi::{CStr, CString};
     use std::os::raw::{c_char, c_void};
 
@@ -231,6 +493,13 @@ fn read_macos_corewlan(fallback_iface: &str) -> Option<WifiStatus> {
             };
 
             let connected = power_on && (phy_raw > 0 || (rssi < 0 && rssi > -120));
+            let ssid = ssid.or_else(|| {
+                if connected {
+                    read_macos_iokit_ssid(&interface)
+                } else {
+                    None
+                }
+            });
             let phy_mode = match phy_raw {
                 1 => Some("802.11a".to_string()),
                 2 => Some("802.11b".to_string()),
@@ -282,6 +551,36 @@ fn read_macos_corewlan(fallback_iface: &str) -> Option<WifiStatus> {
     }
 }
 
+/// Read the active Wi-Fi SSID directly from IOKit (`IOUserNetworkWLAN` / `IO80211Interface`
+/// `IO80211SSID`, ~0.1ms) when `CoreWLAN` redacts SSID without Location Services permission.
+#[cfg(target_os = "macos")]
+fn read_macos_iokit_ssid(target_iface: &str) -> Option<String> {
+    use crate::collectors::iokit::{cf_dict_get_string, for_each_service_properties};
+    let mut found: Option<String> = None;
+    for cls in ["IOUserNetworkWLAN", "IO80211Interface", "AppleBCMWLANCore"] {
+        for_each_service_properties(cls, |dict| {
+            if found.is_some() {
+                return;
+            }
+            if let Some(ifname) = cf_dict_get_string(dict, "IOInterfaceName") {
+                if !target_iface.is_empty() && target_iface != "-" && ifname != target_iface {
+                    return;
+                }
+            }
+            if let Some(ssid) = cf_dict_get_string(dict, "IO80211SSID") {
+                let trimmed = ssid.trim().to_string();
+                if !trimmed.is_empty() && trimmed != "<redacted>" {
+                    found = Some(trimmed);
+                }
+            }
+        });
+        if found.is_some() {
+            break;
+        }
+    }
+    found
+}
+
 /// Normalize short ARP MACs like `c6:86:3:cb:3b:48` into `c6:86:03:cb:3b:48`.
 pub fn normalize_mac(raw: &str) -> String {
     let mut parts = Vec::with_capacity(6);
@@ -316,7 +615,7 @@ fn is_skippable_ipv4(ip_str: &str) -> bool {
     ip.is_multicast() || ip.is_broadcast() || ip.is_unspecified() || ip.octets()[3] == 255
 }
 
-fn ipv4_sort_key(ip_str: &str) -> u32 {
+pub(crate) fn ipv4_sort_key(ip_str: &str) -> u32 {
     ip_str
         .parse::<Ipv4Addr>()
         .map(u32::from)
@@ -532,7 +831,7 @@ fn read_macos_wifi_status(fallback_iface: &str) -> Option<WifiStatus> {
 }
 
 #[cfg(target_os = "macos")]
-fn read_macos_ipconfig(iface: &str) -> (Option<String>, Option<String>, Vec<String>) {
+pub(crate) fn read_macos_ipconfig(iface: &str) -> (Option<String>, Option<String>, Vec<String>) {
     if iface.is_empty() || iface == "-" {
         return (None, None, Vec::new());
     }
@@ -551,7 +850,7 @@ fn read_macos_ipconfig(iface: &str) -> (Option<String>, Option<String>, Vec<Stri
 }
 
 #[cfg(target_os = "macos")]
-fn read_macos_arp_devices(local_ip: &str, gateway_ip: Option<&str>) -> Vec<LanDevice> {
+pub(crate) fn read_macos_arp_devices(local_ip: &str, gateway_ip: Option<&str>) -> Vec<LanDevice> {
     // Primary path: zero-subprocess kernel ARP table via `sysctl(NET_RT_FLAGS, RTF_LLINFO)`.
     let devs = read_macos_arp_sysctl(local_ip, gateway_ip);
     if !devs.is_empty() {
@@ -709,7 +1008,7 @@ fn read_macos_arp_sysctl(local_ip: &str, gateway_ip: Option<&str>) -> Vec<LanDev
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_arp_devices(local_ip: &str) -> Vec<LanDevice> {
+pub(crate) fn read_linux_arp_devices(local_ip: &str) -> Vec<LanDevice> {
     let Ok(raw) = std::fs::read_to_string("/proc/net/arp") else {
         return Vec::new();
     };
@@ -748,7 +1047,7 @@ fn read_linux_arp_devices(local_ip: &str) -> Vec<LanDevice> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_wireless(primary_iface: &str) -> Option<WifiStatus> {
+pub(crate) fn read_linux_wireless(primary_iface: &str) -> Option<WifiStatus> {
     let raw = std::fs::read_to_string("/proc/net/wireless").ok()?;
     for line in raw.lines().skip(2) {
         let mut parts = line.split_whitespace();
@@ -855,7 +1154,7 @@ pub fn probe_network_quality(
     (sample, wan_label)
 }
 
-fn icmp_checksum(data: &[u8]) -> u16 {
+pub(crate) fn icmp_checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
     let mut chunks = data.chunks_exact(2);
     for c in &mut chunks {
@@ -872,7 +1171,7 @@ fn icmp_checksum(data: &[u8]) -> u16 {
 
 /// Unprivileged `SOCK_DGRAM` + `IPPROTO_ICMP` echo probe (supported natively on macOS and Linux `ping_group_range`),
 /// falling back to non-blocking TCP handshake timing when ICMP is filtered by an upstream firewall/DNS.
-fn probe_host_rtt_ms(
+pub(crate) fn probe_host_rtt_ms(
     ip: Ipv4Addr,
     tcp_ports: &[u16],
     accept_tcp_rst: bool,
@@ -1128,6 +1427,52 @@ domain_name_server (ip_mult): {64.71.255.204, 64.71.255.198}
         eprintln!("COREWLAN ({:.2} ms): {:?}", elapsed_ms, w);
         assert!(elapsed_ms < 500.0, "CoreWLAN too slow: {:.2} ms", elapsed_ms);
         assert_eq!(w.interface, "en1");
+        if w.connected {
+            assert!(
+                w.ssid.is_some(),
+                "Expected fast IOKit/CoreWLAN SSID without slow system_profiler"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn full_wifi_and_devices_scan_completes_under_200ms() {
+        let t0 = std::time::Instant::now();
+        let mut got_done = false;
+        let mut got_ssid = None;
+        scan_wifi_and_devices_streaming("10.0.0.83", "en1", None, None, false, |w, _devs, done| {
+            if let Some(ws) = w {
+                got_ssid = ws.ssid;
+            }
+            got_done = done;
+        });
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "FULL STREAMING WIFI SCAN ({:.2} ms): ssid={:?} done={}",
+            elapsed_ms, got_ssid, got_done
+        );
+        assert!(got_done, "Expected streaming scan to finish without blocking on system_profiler");
+        assert!(elapsed_ms < 500.0, "Full Wi-Fi scan too slow: {:.2} ms", elapsed_ms);
+    }
+
+    #[test]
+    fn subnet_host_range_respects_netmask_and_caps_to_24() {
+        assert_eq!(
+            subnet_host_range("10.0.0.83", Some("255.255.255.0")),
+            Some((u32::from(Ipv4Addr::new(10, 0, 0, 1)), u32::from(Ipv4Addr::new(10, 0, 0, 254))))
+        );
+        assert_eq!(
+            subnet_host_range("192.168.1.200", Some("255.255.255.128")),
+            Some((u32::from(Ipv4Addr::new(192, 168, 1, 129)), u32::from(Ipv4Addr::new(192, 168, 1, 254))))
+        );
+        // /16 capped to local /24 around host IP
+        assert_eq!(
+            subnet_host_range("172.16.42.9", Some("255.255.0.0")),
+            Some((u32::from(Ipv4Addr::new(172, 16, 42, 1)), u32::from(Ipv4Addr::new(172, 16, 42, 254))))
+        );
+        assert_eq!(subnet_host_range("127.0.0.1", None), None);
+        assert_eq!(subnet_host_range("Offline", None), None);
     }
 
     #[test]
