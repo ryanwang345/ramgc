@@ -1317,6 +1317,7 @@ pub(super) fn render_io_card(
         let kind_c = match d.kind {
             IoDeviceKind::Display => theme.blue,
             IoDeviceKind::Audio => theme.teal,
+            IoDeviceKind::Storage => if d.is_external { theme.amber } else { theme.green },
             IoDeviceKind::Usb => if d.is_hub { theme.text_muted } else { theme.amber },
             IoDeviceKind::Thunderbolt => if d.connected { theme.green } else { theme.text_muted },
         };

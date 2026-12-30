@@ -256,6 +256,9 @@ pub enum UiAction {
     NetSelectTopoNode(usize),
     NetSelectBtDevice(usize),
     NetSelectIoDevice(usize),
+    IoOpenMonitor,
+    IoCloseMonitor,
+    IoResetPeak,
 
     // Smart Fan & Cooling Control Modal
     FanSetAuto,

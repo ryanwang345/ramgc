@@ -26,14 +26,16 @@ use crate::collectors::files::{
     delete_permanently, empty_trash, inspect_file, is_protected_delete_target, list_directory,
     move_to_trash, quick_roots, rename_entry, reveal_in_file_manager,
 };
+use crate::collectors::io_devices::{sample_all_block_devices, sample_block_device_stats};
 use crate::collectors::ram::inspect_process;
 use crate::collectors::SystemCollector;
 use crate::config::AppConfig;
 use crate::state::{
-    format_bytes_human, format_bytes_short, format_storage_size, BluetoothSnapshot, DevJunkEntry,
-    DirItemEntry, FanControlMode, FileInspectInfo, HomeNetworkTopology, IoDevicesSnapshot,
-    LanDevice, LargeFileEntry, ProcessGroup, StorageCategoryData, StorageCategoryKind,
-    SystemFileEntry, SystemSnapshot, TelemetryHistory, WifiStatus,
+    format_bytes_human, format_bytes_short, format_storage_size, BlockDeviceRawStats,
+    BluetoothSnapshot, DevJunkEntry, DirItemEntry, FanControlMode, FileInspectInfo,
+    HomeNetworkTopology, IoDevice, IoDeviceKind, IoDevicesSnapshot, IoMonitorViewData, LanDevice,
+    LargeFileEntry, ProcessGroup, RingHistory, StorageCategoryData, StorageCategoryKind,
+    SystemFileEntry, SystemSnapshot, TelemetryHistory, WifiStatus, HISTORY_LEN,
 };
 use crate::ui::actions::{
     DiskDeleteKind, DiskModalTab, FileSortMode, HitMap, NetModalTab, ProcFilterPreset, SortMode,
@@ -423,6 +425,247 @@ impl Default for FanUiState {
     }
 }
 
+/// Per-device real-time I/O throughput, SMART temperature, and SMC power delta tracker.
+struct IoMonitorTracker {
+    source_kind: IoDeviceKind,
+    target_bsd: Option<String>,
+    watch_external_tb: bool,
+    watch_net_iface: Option<String>,
+    prev_raw: Option<BlockDeviceRawStats>,
+    prev_time: Instant,
+    prev_net_rx_tx: Option<(u64, u64)>,
+    history: RingHistory<(f64, f64)>,
+    view: IoMonitorViewData,
+}
+
+impl IoMonitorTracker {
+    fn from_device(dev: &IoDevice, snap: &SystemSnapshot, lang: crate::ui::i18n::Lang) -> Self {
+        let watch_external_tb = dev.kind == IoDeviceKind::Thunderbolt && dev.bsd_name.is_none();
+        let watch_net_iface = if dev.kind == IoDeviceKind::Usb {
+            let lower = dev.name.to_ascii_lowercase();
+            if lower.contains("ax88179")
+                || lower.contains("ethernet")
+                || lower.contains("rtl815")
+                || lower.contains("lan")
+            {
+                snap.net
+                    .interfaces
+                    .iter()
+                    .find(|i| i.is_up && i.name.starts_with("en"))
+                    .map(|i| i.name.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut target_bsd = dev.bsd_name.clone();
+        if target_bsd.is_none() && watch_external_tb {
+            target_bsd = sample_all_block_devices()
+                .into_iter()
+                .find(|d| d.is_external)
+                .map(|d| d.bsd_name);
+        }
+
+        let prev_raw = target_bsd.as_deref().and_then(sample_block_device_stats);
+        let prev_net_rx_tx = watch_net_iface.as_ref().and_then(|iface| {
+            snap.net
+                .interfaces
+                .iter()
+                .find(|i| &i.name == iface)
+                .map(|i| (i.rx_bytes, i.tx_bytes))
+        });
+
+        let mut view = IoMonitorViewData {
+            device_name: dev.name.clone(),
+            vendor_name: dev.vendor.clone(),
+            firmware_rev: None,
+            serial_number: None,
+            kind_label: dev.kind.label(lang.is_zh()).to_string(),
+            transport: dev.transport.clone(),
+            link_spec: dev.speed_or_spec.clone(),
+            bsd_name: target_bsd.clone(),
+            is_external: dev.is_external,
+            capacity_bytes: dev.capacity_bytes,
+            is_waiting_for_device: watch_external_tb && prev_raw.is_none(),
+            is_network_fallback: watch_net_iface.is_some() && prev_raw.is_none(),
+            system_power_w: snap.system_power_watts,
+            internal_ssd_power_w: snap.disk.ssd_power_watts,
+            history_ordered: [(0.0, 0.0); HISTORY_LEN],
+            ..Default::default()
+        };
+        if let Some(ref raw) = prev_raw {
+            view.smart = raw.smart.clone();
+            if raw.vendor_name.is_some() {
+                view.vendor_name = raw.vendor_name.clone();
+            }
+            view.firmware_rev = raw.firmware_rev.clone();
+            view.serial_number = raw.serial_number.clone();
+            view.total_read_bytes = raw.bytes_read;
+            view.total_write_bytes = raw.bytes_write;
+            view.errors = raw.errors_read.saturating_add(raw.errors_write);
+            view.retries = raw.retries_read.saturating_add(raw.retries_write);
+            view.capacity_bytes = Some(raw.capacity_bytes);
+            if watch_external_tb {
+                view.device_name = raw.product_name.clone();
+                view.is_external = raw.is_external;
+                view.transport = raw.interconnect.clone();
+            }
+        }
+        // Built-in Apple Silicon SSD does not expose raw NVMeSMARTData on IOKit;
+        // fall back to `snap.disk`'s real IOHID/SMC NAND thermal sensor (never for external drives!).
+        if !view.is_external && view.bsd_name.is_some() {
+            if view.smart.temp_c.is_none() {
+                view.smart.temp_c = snap.disk.ssd_temp_c;
+            }
+            if view.smart.health_pct.is_none() {
+                view.smart.health_pct = snap.disk.ssd_health_pct;
+            }
+            if view.smart.written_tb.is_none() {
+                view.smart.written_tb = snap.disk.ssd_tbw_tb;
+            }
+        }
+
+        Self {
+            source_kind: dev.kind,
+            target_bsd,
+            watch_external_tb,
+            watch_net_iface,
+            prev_raw,
+            prev_time: Instant::now(),
+            prev_net_rx_tx,
+            history: RingHistory::new((0.0, 0.0)),
+            view,
+        }
+    }
+
+    fn reset_peaks(&mut self) {
+        self.view.peak_read_bps = 0.0;
+        self.view.peak_write_bps = 0.0;
+        self.history = RingHistory::new((0.0, 0.0));
+        self.view.history_ordered = [(0.0, 0.0); HISTORY_LEN];
+    }
+
+    fn sample_tick(&mut self, snap: &SystemSnapshot, lang: crate::ui::i18n::Lang) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.prev_time).as_secs_f64().max(0.05);
+        self.prev_time = now;
+
+        self.view.kind_label = self.source_kind.label(lang.is_zh()).to_string();
+        self.view.system_power_w = snap.system_power_watts;
+        self.view.internal_ssd_power_w = snap.disk.ssd_power_watts;
+
+        // Auto-attach newly plugged external enclosure when watching a Thunderbolt/USB4 bus
+        if self.target_bsd.is_none() && self.watch_external_tb {
+            if let Some(ext) = sample_all_block_devices()
+                .into_iter()
+                .find(|d| d.is_external)
+            {
+                self.target_bsd = Some(ext.bsd_name.clone());
+                self.view.bsd_name = Some(ext.bsd_name.clone());
+                self.view.device_name = ext.product_name.clone();
+                self.view.is_external = true;
+                self.view.capacity_bytes = Some(ext.capacity_bytes);
+                self.view.vendor_name = ext.vendor_name.clone();
+                self.view.firmware_rev = ext.firmware_rev.clone();
+                self.view.serial_number = ext.serial_number.clone();
+                self.view.transport = ext.interconnect.clone();
+                self.view.is_waiting_for_device = false;
+                self.view.smart = ext.smart.clone();
+                self.prev_raw = Some(ext);
+                return;
+            }
+        }
+
+        if let Some(ref bsd) = self.target_bsd {
+            if let Some(cur) = sample_block_device_stats(bsd) {
+                self.view.is_waiting_for_device = false;
+                if let Some(ref prev) = self.prev_raw {
+                    let d_read_b = cur.bytes_read.saturating_sub(prev.bytes_read) as f64;
+                    let d_write_b = cur.bytes_write.saturating_sub(prev.bytes_write) as f64;
+                    let d_read_ops = cur.ops_read.saturating_sub(prev.ops_read) as f64;
+                    let d_write_ops = cur.ops_write.saturating_sub(prev.ops_write) as f64;
+                    let d_read_ns = cur.total_time_read_ns.saturating_sub(prev.total_time_read_ns) as f64;
+                    let d_write_ns = cur.total_time_write_ns.saturating_sub(prev.total_time_write_ns) as f64;
+
+                    let r_bps = d_read_b / dt;
+                    let w_bps = d_write_b / dt;
+                    self.view.read_bps = r_bps;
+                    self.view.write_bps = w_bps;
+                    if r_bps > self.view.peak_read_bps {
+                        self.view.peak_read_bps = r_bps;
+                    }
+                    if w_bps > self.view.peak_write_bps {
+                        self.view.peak_write_bps = w_bps;
+                    }
+                    self.view.read_iops = d_read_ops / dt;
+                    self.view.write_iops = d_write_ops / dt;
+                    self.view.avg_read_us = if d_read_ops > 0.0 && d_read_ns > 0.0 {
+                        Some((d_read_ns / d_read_ops) / 1000.0)
+                    } else {
+                        None
+                    };
+                    self.view.avg_write_us = if d_write_ops > 0.0 && d_write_ns > 0.0 {
+                        Some((d_write_ns / d_write_ops) / 1000.0)
+                    } else {
+                        None
+                    };
+                    self.history.push((r_bps, w_bps));
+                }
+                self.view.total_read_bytes = cur.bytes_read;
+                self.view.total_write_bytes = cur.bytes_write;
+                self.view.errors = cur.errors_read.saturating_add(cur.errors_write);
+                self.view.retries = cur.retries_read.saturating_add(cur.retries_write);
+                self.view.smart = cur.smart.clone();
+                if !self.view.is_external {
+                    if self.view.smart.temp_c.is_none() {
+                        self.view.smart.temp_c = snap.disk.ssd_temp_c;
+                    }
+                    if self.view.smart.health_pct.is_none() {
+                        self.view.smart.health_pct = snap.disk.ssd_health_pct;
+                    }
+                    if self.view.smart.written_tb.is_none() {
+                        self.view.smart.written_tb = snap.disk.ssd_tbw_tb;
+                    }
+                }
+                self.prev_raw = Some(cur);
+            } else {
+                // Enclosure unplugged while monitoring
+                self.view.is_waiting_for_device = true;
+                self.view.read_bps = 0.0;
+                self.view.write_bps = 0.0;
+                self.history.push((0.0, 0.0));
+                self.prev_raw = None;
+                if self.watch_external_tb {
+                    self.target_bsd = None;
+                }
+            }
+        } else if let Some(ref iface) = self.watch_net_iface {
+            if let Some(ni) = snap.net.interfaces.iter().find(|i| &i.name == iface) {
+                if let Some((pr, pt)) = self.prev_net_rx_tx {
+                    let r_bps = ni.rx_bytes.saturating_sub(pr) as f64 / dt;
+                    let w_bps = ni.tx_bytes.saturating_sub(pt) as f64 / dt;
+                    self.view.read_bps = r_bps;
+                    self.view.write_bps = w_bps;
+                    if r_bps > self.view.peak_read_bps {
+                        self.view.peak_read_bps = r_bps;
+                    }
+                    if w_bps > self.view.peak_write_bps {
+                        self.view.peak_write_bps = w_bps;
+                    }
+                    self.history.push((r_bps, w_bps));
+                }
+                self.view.total_read_bytes = ni.rx_bytes;
+                self.view.total_write_bytes = ni.tx_bytes;
+                self.prev_net_rx_tx = Some((ni.rx_bytes, ni.tx_bytes));
+            }
+        }
+
+        self.history.copy_ordered(&mut self.view.history_ordered);
+    }
+}
+
 /// State owned by the Network, Wi-Fi Devices, Listening Ports, Bluetooth & I/O modal (`[n]` / `[b]` / `[i]`).
 struct NetModalState {
     tab: NetModalTab,
@@ -458,6 +701,7 @@ struct NetModalState {
     last_io_poll: Option<Instant>,
     io_tx: mpsc::Sender<IoDevicesSnapshot>,
     io_rx: mpsc::Receiver<IoDevicesSnapshot>,
+    io_monitor: Option<IoMonitorTracker>,
     topology: Option<HomeNetworkTopology>,
     selected_topo: usize,
     topo_scanned: bool,
@@ -507,6 +751,7 @@ impl NetModalState {
             last_io_poll: None,
             io_tx,
             io_rx,
+            io_monitor: None,
             topology: None,
             selected_topo: 0,
             topo_scanned: false,
@@ -1139,6 +1384,7 @@ impl TuiApp {
                     bt_scanning: self.net_modal.bt_scanning,
                     io_devices: self.net_modal.io_devices.as_ref(),
                     io_scanning: self.net_modal.io_scanning,
+                    io_monitor: self.net_modal.io_monitor.as_ref().map(|m| &m.view),
                     lang: self.lang,
                     toast: toast_ref,
                 };
@@ -1642,7 +1888,27 @@ impl TuiApp {
             .map(|t| t.nodes.len())
             .unwrap_or(0);
         match code {
-            KeyCode::Esc | KeyCode::Char('q') => Some(UiAction::CloseModal),
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if self.net_modal.tab == NetModalTab::IoDevices
+                    && self.net_modal.io_monitor.is_some()
+                {
+                    Some(UiAction::IoCloseMonitor)
+                } else {
+                    Some(UiAction::CloseModal)
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ')
+                if self.net_modal.tab == NetModalTab::IoDevices
+                    && self.net_modal.io_monitor.is_none() =>
+            {
+                Some(UiAction::IoOpenMonitor)
+            }
+            KeyCode::Char('z')
+                if self.net_modal.tab == NetModalTab::IoDevices
+                    && self.net_modal.io_monitor.is_some() =>
+            {
+                Some(UiAction::IoResetPeak)
+            }
             KeyCode::Up | KeyCode::Left | KeyCode::Char('w') => {
                 match self.net_modal.tab {
                     NetModalTab::WifiDevices => {
@@ -2557,7 +2823,32 @@ impl TuiApp {
                     .map(|b| b.devices.len())
                     .unwrap_or(0);
                 if idx < io_len {
-                    self.net_modal.selected_io = idx;
+                    let can_mon = self
+                        .net_modal
+                        .io_devices
+                        .as_ref()
+                        .and_then(|b| b.devices.get(idx))
+                        .map(|d| d.supports_throughput_monitor())
+                        .unwrap_or(false);
+                    if self.net_modal.selected_io == idx
+                        && self.net_modal.io_monitor.is_none()
+                        && can_mon
+                    {
+                        self.open_io_monitor_for(idx);
+                    } else {
+                        self.net_modal.selected_io = idx;
+                    }
+                }
+            }
+            UiAction::IoOpenMonitor => {
+                self.open_io_monitor_for(self.net_modal.selected_io);
+            }
+            UiAction::IoCloseMonitor => {
+                self.net_modal.io_monitor = None;
+            }
+            UiAction::IoResetPeak => {
+                if let Some(ref mut mon) = self.net_modal.io_monitor {
+                    mon.reset_peaks();
                 }
             }
             UiAction::NetTermPort => self.terminate_selected_port(),
@@ -3149,6 +3440,32 @@ impl TuiApp {
         );
     }
 
+    fn open_io_monitor_for(&mut self, idx: usize) {
+        let Some(dev) = self
+            .net_modal
+            .io_devices
+            .as_ref()
+            .and_then(|s| s.devices.get(idx))
+            .cloned()
+        else {
+            return;
+        };
+        if !dev.supports_throughput_monitor() {
+            let msg = if self.lang.is_zh() {
+                format!("「{}」无读写吞吐指标；请选择硬盘、雷电总线或 USB 网卡", dev.name)
+            } else {
+                format!("'{}' has no throughput counters; pick a drive, TB bus, or USB NIC", dev.name)
+            };
+            self.show_toast(msg, ToastKind::Info);
+            return;
+        }
+        self.net_modal.io_monitor = Some(IoMonitorTracker::from_device(
+            &dev,
+            &self.snapshot,
+            self.lang,
+        ));
+    }
+
     fn terminate_selected_port(&mut self) {
         if let Some(lp) = self.snapshot.listening_ports.get(self.selected_port).cloned() {
             match self.collector.ram.send_signal(lp.pid, libc::SIGTERM) {
@@ -3199,6 +3516,13 @@ impl TuiApp {
         }
 
         self.history.push(&self.snapshot);
+        if self.modal == ActiveModal::NetDetail
+            && self.net_modal.tab == NetModalTab::IoDevices
+        {
+            if let Some(ref mut mon) = self.net_modal.io_monitor {
+                mon.sample_tick(&self.snapshot, self.lang);
+            }
+        }
         self.dirty = true;
 
         // Continuous lightweight (~1.2s) background network latency & RF signal probe for live waveforms

@@ -48,6 +48,16 @@ extern "C" {
         allocator: CFAllocatorRef,
         options: u32,
     ) -> CFTypeRef;
+    pub fn IORegistryEntryGetParentEntry(
+        entry: io_registry_entry_t,
+        plane: *const c_char,
+        parent: *mut io_registry_entry_t,
+    ) -> kern_return_t;
+    pub fn IORegistryEntryGetChildIterator(
+        entry: io_registry_entry_t,
+        plane: *const c_char,
+        iterator: *mut io_iterator_t,
+    ) -> kern_return_t;
     pub fn IOServiceOpen(
         service: io_service_t,
         owning_task: mach_port_t,
@@ -64,6 +74,99 @@ extern "C" {
         output_struct_cnt: *mut usize,
     ) -> kern_return_t;
     pub fn IOObjectRelease(object: io_object_t) -> kern_return_t;
+}
+
+/// Iterate over all IOKit services matching `class_name`, passing `(handle, props_dict)`.
+pub fn for_each_service_entry<F>(class_name: &str, mut f: F)
+where
+    F: FnMut(io_registry_entry_t, &CFDictionary<CFString, CFType>),
+{
+    let Ok(c_name) = CString::new(class_name) else {
+        return;
+    };
+    unsafe {
+        let matching = IOServiceMatching(c_name.as_ptr());
+        if matching.is_null() {
+            return;
+        }
+        let mut iter: io_iterator_t = 0;
+        let kr = IOServiceGetMatchingServices(
+            kIOMainPortDefault,
+            matching as CFDictionaryRef,
+            &mut iter,
+        );
+        if kr != KERN_SUCCESS {
+            return;
+        }
+        loop {
+            let entry = IOIteratorNext(iter);
+            if entry == 0 {
+                break;
+            }
+            let mut props_ref: CFMutableDictionaryRef = std::ptr::null_mut();
+            let kr_props =
+                IORegistryEntryCreateCFProperties(entry, &mut props_ref, kCFAllocatorDefault, 0);
+            if kr_props == KERN_SUCCESS && !props_ref.is_null() {
+                let dict: CFDictionary<CFString, CFType> =
+                    CFDictionary::wrap_under_create_rule(props_ref as CFDictionaryRef);
+                f(entry, &dict);
+            }
+            IOObjectRelease(entry);
+        }
+        IOObjectRelease(iter);
+    }
+}
+
+/// Read the properties dictionary of an arbitrary IOKit registry entry handle.
+pub fn read_entry_properties(entry: io_registry_entry_t) -> Option<CFDictionary<CFString, CFType>> {
+    unsafe {
+        let mut props_ref: CFMutableDictionaryRef = std::ptr::null_mut();
+        let kr = IORegistryEntryCreateCFProperties(entry, &mut props_ref, kCFAllocatorDefault, 0);
+        if kr == KERN_SUCCESS && !props_ref.is_null() {
+            Some(CFDictionary::wrap_under_create_rule(
+                props_ref as CFDictionaryRef,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Return the parent entry handle in the `IOService` plane (caller must `IOObjectRelease`).
+pub fn get_parent_service(entry: io_registry_entry_t) -> Option<io_registry_entry_t> {
+    let plane = b"IOService\0";
+    unsafe {
+        let mut parent: io_registry_entry_t = 0;
+        if IORegistryEntryGetParentEntry(entry, plane.as_ptr().cast(), &mut parent) == KERN_SUCCESS
+            && parent != 0
+        {
+            Some(parent)
+        } else {
+            None
+        }
+    }
+}
+
+/// Invoke `f` for each direct child entry handle in the `IOService` plane.
+pub fn for_each_child_service<F>(entry: io_registry_entry_t, mut f: F)
+where
+    F: FnMut(io_registry_entry_t),
+{
+    let plane = b"IOService\0";
+    unsafe {
+        let mut iter: io_iterator_t = 0;
+        if IORegistryEntryGetChildIterator(entry, plane.as_ptr().cast(), &mut iter) == KERN_SUCCESS {
+            loop {
+                let child = IOIteratorNext(iter);
+                if child == 0 {
+                    break;
+                }
+                f(child);
+                IOObjectRelease(child);
+            }
+            IOObjectRelease(iter);
+        }
+    }
 }
 
 /// Iterate over all IOKit services matching `class_name` and invoke `f` with each entry's properties.

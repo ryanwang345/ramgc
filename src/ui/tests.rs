@@ -599,6 +599,7 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                 bt_scanning: false,
                 io_devices: None,
                 io_scanning: false,
+                io_monitor: None,
                 lang,
                 toast: None,
             };
@@ -1266,6 +1267,9 @@ fn test_mobile_and_desktop_information_parity() {
                 speed_or_spec: "1920×1080 @ 120Hz".to_string(),
                 detail: String::new(),
                 is_hub: false,
+                bsd_name: None,
+                capacity_bytes: None,
+                is_external: false,
             },
             IoDevice {
                 kind: IoDeviceKind::Usb,
@@ -1276,6 +1280,9 @@ fn test_mobile_and_desktop_information_parity() {
                 speed_or_spec: "5 Gbps".to_string(),
                 detail: "0x0B95:0x1790".to_string(),
                 is_hub: false,
+                bsd_name: None,
+                capacity_bytes: None,
+                is_external: false,
             },
         ],
     };
@@ -1294,6 +1301,7 @@ fn test_mobile_and_desktop_information_parity() {
         bt_scanning: false,
         io_devices: Some(&sample_io),
         io_scanning: false,
+        io_monitor: None,
         lang: Lang::Zh,
         toast: None,
     };
@@ -1425,6 +1433,7 @@ fn test_mobile_and_desktop_information_parity() {
         bt_scanning: false,
         io_devices: Some(&sample_io),
         io_scanning: false,
+        io_monitor: None,
         lang: Lang::Zh,
         toast: None,
     };
@@ -1690,6 +1699,120 @@ fn test_mobile_and_desktop_information_parity() {
             "Mobile 42x40 topology modal missing '{}':\n{}",
             needle,
             mob_topo_txt
+        );
+    }
+
+    // Verify Live I/O Interface Monitor (OWC 1M2 80G style external TB/USB4 NVMe enclosure)
+    let mut hist_arr = [(0.0f64, 0.0f64); crate::state::HISTORY_LEN];
+    for (i, slot) in hist_arr.iter_mut().enumerate().skip(20) {
+        *slot = (
+            (3_800 + (i * 35) % 800) as f64 * 1024.0 * 1024.0,
+            (2_900 + (i * 25) % 600) as f64 * 1024.0 * 1024.0,
+        );
+    }
+    let sample_mon = crate::state::IoMonitorViewData {
+        device_name: "OWC Express 1M2 80G".to_string(),
+        vendor_name: Some("Samsung Electronics".to_string()),
+        firmware_rev: Some("4B2QGXA7".to_string()),
+        serial_number: Some("S73ZNX0W123456".to_string()),
+        kind_label: "硬盘".to_string(),
+        transport: "TB/PCIe".to_string(),
+        link_spec: "80 Gbps".to_string(),
+        bsd_name: Some("disk4".to_string()),
+        is_external: true,
+        capacity_bytes: Some(4_000_000_000_000),
+        is_waiting_for_device: false,
+        is_network_fallback: false,
+        read_bps: 5_200.0 * 1024.0 * 1024.0,
+        write_bps: 4_100.0 * 1024.0 * 1024.0,
+        peak_read_bps: 6_100.0 * 1024.0 * 1024.0,
+        peak_write_bps: 5_300.0 * 1024.0 * 1024.0,
+        total_read_bytes: 120_000_000_000,
+        total_write_bytes: 85_000_000_000,
+        read_iops: 145_000.0,
+        write_iops: 98_000.0,
+        avg_read_us: Some(115.0),
+        avg_write_us: Some(165.0),
+        errors: 0,
+        retries: 0,
+        smart: crate::state::NvmeSmartInfo {
+            temp_c: Some(48.0),
+            sensors_c: [Some(44.0), Some(56.0), None, None, None, None, None, None],
+            health_pct: Some(100),
+            read_tb: Some(1.24),
+            written_tb: Some(0.86),
+            power_on_hours: Some(32),
+        },
+        system_power_w: Some(18.5),
+        internal_ssd_power_w: Some(0.45),
+        history_ordered: hist_arr,
+    };
+    let io_mon_ctx = NetModalContext {
+        tab: NetModalTab::IoDevices,
+        io_monitor: Some(&sample_mon),
+        ..desk_wifi_ctx
+    };
+    desk_term
+        .draw(|f| {
+            render_net_modal(
+                f,
+                f.area(),
+                &snap,
+                &mut net_ts,
+                &mut dev_ts,
+                &mut bt_ts,
+                &mut io_ts,
+                &io_mon_ctx,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let desk_mon_txt = buffer_to_text(desk_term.backend().buffer());
+    for needle in [
+        "OWC Express 1M2 80G",
+        "Samsung Electronics",
+        "4B2QGXA7",
+        "disk4",
+        "48.0°C · 正常",
+        "S1 44°C · S2 56°C",
+        "NVMe SMART",
+        "100%",
+        "18.50W",
+        "0.45W",
+        "[z]清零峰值",
+    ] {
+        assert!(
+            desk_mon_txt.contains(needle),
+            "Desktop I/O monitor missing '{}':\n{}",
+            needle,
+            desk_mon_txt
+        );
+    }
+
+    mob_term
+        .draw(|f| {
+            render_net_modal(
+                f,
+                f.area(),
+                &snap,
+                &mut net_ts,
+                &mut dev_ts,
+                &mut bt_ts,
+                &mut io_ts,
+                &io_mon_ctx,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let mob_mon_txt = buffer_to_text(mob_term.backend().buffer());
+    for needle in ["OWC Express 1M2 80G", "disk4", "48.0°C", "18.50W", "0.45W"] {
+        assert!(
+            mob_mon_txt.contains(needle),
+            "Mobile 42x40 I/O monitor missing '{}':\n{}",
+            needle,
+            mob_mon_txt
         );
     }
 }

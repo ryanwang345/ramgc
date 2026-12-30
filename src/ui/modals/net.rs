@@ -9,8 +9,8 @@ use super::{modal_frame, modal_rect};
 use crate::state::{
     format_bytes_human, format_gib, format_gib_short, format_rate, format_rate_short,
     BluetoothDevice, BluetoothSnapshot, HomeNetworkTopology, IoDeviceKind, IoDevicesSnapshot,
-    LanDevice, LanNodeRole, LanTopologyNode, NetQualitySummary, SystemSnapshot, TelemetryHistory,
-    WifiStatus,
+    IoMonitorViewData, LanDevice, LanNodeRole, LanTopologyNode, NetQualitySummary, SystemSnapshot,
+    TelemetryHistory, WifiStatus,
 };
 use crate::ui::actions::{
     button_bar_rows, display_width, render_button_bar, truncate_to_width, ActionButton, HitMap,
@@ -45,6 +45,7 @@ pub struct NetModalContext<'a> {
     pub bt_scanning: bool,
     pub io_devices: Option<&'a IoDevicesSnapshot>,
     pub io_scanning: bool,
+    pub io_monitor: Option<&'a IoMonitorViewData>,
     pub lang: Lang,
     pub toast: Option<(&'a str, ToastKind)>,
 }
@@ -129,16 +130,32 @@ pub fn render_net_modal(
             format!(" Bluetooth Devices ({} connected / {} total) ", bt_conn, bt_total)
         }
         (NetModalTab::IoDevices, true, true) => {
-            format!(" I/O 设备 ({}/{}) ", io_conn, io_total)
+            if ctx.io_monitor.is_some() {
+                " I/O 实时监测 ".to_string()
+            } else {
+                format!(" I/O 设备 ({}/{}) ", io_conn, io_total)
+            }
         }
         (NetModalTab::IoDevices, true, false) => {
-            format!(" 全部 I/O 外设连接状态（已连 {} / 共 {}） ", io_conn, io_total)
+            if let Some(mon) = ctx.io_monitor {
+                format!(" 接口实时速率 · 功耗 · 温度监测 — {} ", mon.device_name)
+            } else {
+                format!(" 全部 I/O 外设连接状态（已连 {} / 共 {}） ", io_conn, io_total)
+            }
         }
         (NetModalTab::IoDevices, false, true) => {
-            format!(" I/O ({}/{}) ", io_conn, io_total)
+            if ctx.io_monitor.is_some() {
+                " I/O Monitor ".to_string()
+            } else {
+                format!(" I/O ({}/{}) ", io_conn, io_total)
+            }
         }
         (NetModalTab::IoDevices, false, false) => {
-            format!(" Connected I/O Devices ({} active / {} total) ", io_conn, io_total)
+            if let Some(mon) = ctx.io_monitor {
+                format!(" Live I/O Telemetry — {} ", mon.device_name)
+            } else {
+                format!(" Connected I/O Devices ({} active / {} total) ", io_conn, io_total)
+            }
         }
     };
     let inner = modal_frame(f, popup, title, theme, hits);
@@ -160,6 +177,16 @@ pub fn render_net_modal(
     } else {
         "Zoom Charts"
     };
+    let selected_io_dev = io_table_state
+        .selected()
+        .and_then(|i| ctx.io_devices.and_then(|io| io.devices.get(i)));
+    let selected_io_monitorable = selected_io_dev
+        .map(|d| d.supports_throughput_monitor())
+        .unwrap_or(false);
+    let selected_io_is_nic = selected_io_dev
+        .map(|d| d.kind == IoDeviceKind::Usb)
+        .unwrap_or(false);
+
     let btns: Vec<ActionButton<'_>> = match (ctx.tab, zh, narrow) {
         (NetModalTab::WifiDevices, true, n) => vec![
             ActionButton { key: "[m]", label: if n { "拓扑" } else { "全屋拓扑" }, key_color: theme.green, action: UiAction::OpenTopology },
@@ -198,6 +225,56 @@ pub fn render_net_modal(
             ActionButton { key: "[m]", label: if n { "Map" } else { "LAN Map" }, key_color: theme.green, action: UiAction::OpenTopology },
             ActionButton { key: "[g]", label: if n { "WiFi" } else { "Wi-Fi & Graphs" }, key_color: theme.teal, action: UiAction::NetToggleView },
             ActionButton { key: "[k]", label: if n { "Term" } else { "Term Owner" }, key_color: theme.amber, action: UiAction::NetTermPort },
+            ActionButton { key: "[r]", label: "Refresh", key_color: theme.teal, action: UiAction::NetRefresh },
+            ActionButton { key: "[Esc]", label: "Close", key_color: theme.blue, action: UiAction::CloseModal },
+        ],
+        (NetModalTab::IoDevices, true, n) if ctx.io_monitor.is_some() => vec![
+            ActionButton { key: "[z]", label: if n { "清峰" } else { "清零峰值" }, key_color: theme.amber, action: UiAction::IoResetPeak },
+            ActionButton { key: "[r]", label: "刷新", key_color: theme.teal, action: UiAction::NetRefresh },
+            ActionButton { key: "[Esc]", label: if n { "返回" } else { "返回列表" }, key_color: theme.blue, action: UiAction::IoCloseMonitor },
+        ],
+        (NetModalTab::IoDevices, false, n) if ctx.io_monitor.is_some() => vec![
+            ActionButton { key: "[z]", label: if n { "Zero" } else { "Reset Peak" }, key_color: theme.amber, action: UiAction::IoResetPeak },
+            ActionButton { key: "[r]", label: "Refresh", key_color: theme.teal, action: UiAction::NetRefresh },
+            ActionButton { key: "[Esc]", label: "Back", key_color: theme.blue, action: UiAction::IoCloseMonitor },
+        ],
+        (NetModalTab::IoDevices, true, n) if selected_io_monitorable => vec![
+            ActionButton {
+                key: "[Enter]",
+                label: if selected_io_is_nic {
+                    if n { "流量" } else { "监测网卡流量" }
+                } else if n {
+                    "监测"
+                } else {
+                    "监测速率/功耗/温度"
+                },
+                key_color: theme.green,
+                action: UiAction::IoOpenMonitor,
+            },
+            ActionButton { key: "[r]", label: "刷新", key_color: theme.teal, action: UiAction::NetRefresh },
+            ActionButton { key: "[Esc]", label: "返回", key_color: theme.blue, action: UiAction::CloseModal },
+        ],
+        (NetModalTab::IoDevices, false, n) if selected_io_monitorable => vec![
+            ActionButton {
+                key: "[Enter]",
+                label: if selected_io_is_nic {
+                    if n { "NIC" } else { "Monitor NIC" }
+                } else if n {
+                    "Monitor"
+                } else {
+                    "Live Monitor"
+                },
+                key_color: theme.green,
+                action: UiAction::IoOpenMonitor,
+            },
+            ActionButton { key: "[r]", label: "Refresh", key_color: theme.teal, action: UiAction::NetRefresh },
+            ActionButton { key: "[Esc]", label: "Close", key_color: theme.blue, action: UiAction::CloseModal },
+        ],
+        (NetModalTab::IoDevices, true, _) => vec![
+            ActionButton { key: "[r]", label: "刷新", key_color: theme.teal, action: UiAction::NetRefresh },
+            ActionButton { key: "[Esc]", label: "返回", key_color: theme.blue, action: UiAction::CloseModal },
+        ],
+        (NetModalTab::IoDevices, false, _) => vec![
             ActionButton { key: "[r]", label: "Refresh", key_color: theme.teal, action: UiAction::NetRefresh },
             ActionButton { key: "[Esc]", label: "Close", key_color: theme.blue, action: UiAction::CloseModal },
         ],
@@ -2755,15 +2832,23 @@ fn render_io_devices_tab(
 
     let disp_n = io.devices.iter().filter(|d| d.kind == IoDeviceKind::Display).count();
     let audio_n = io.devices.iter().filter(|d| d.kind == IoDeviceKind::Audio).count();
+    let stor_n = io.devices.iter().filter(|d| d.kind == IoDeviceKind::Storage).count();
     let usb_n = io.devices.iter().filter(|d| d.kind == IoDeviceKind::Usb && !d.is_hub).count();
     let hub_n = io.devices.iter().filter(|d| d.kind == IoDeviceKind::Usb && d.is_hub).count();
     let tb_active = io.devices.iter().filter(|d| d.kind == IoDeviceKind::Thunderbolt && d.connected).count();
     let tb_total = io.devices.iter().filter(|d| d.kind == IoDeviceKind::Thunderbolt).count();
     let eth_up = snap.net.interfaces.iter().filter(|i| i.is_up && i.name.starts_with("en")).count();
 
+    if let Some(mon) = ctx.io_monitor {
+        render_io_monitor_view(f, area, mon, narrow, zh, theme);
+        return;
+    }
+
     let sum_line = if zh {
         Line::from(vec![
-            Span::styled("显示 ", Style::default().fg(theme.text_muted)),
+            Span::styled("硬盘 ", Style::default().fg(theme.text_muted)),
+            Span::styled(format!("{}", stor_n), Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
+            Span::styled("  │  显示 ", Style::default().fg(theme.text_muted)),
             Span::styled(format!("{}", disp_n), Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
             Span::styled("  │  音频 ", Style::default().fg(theme.text_muted)),
             Span::styled(format!("{}", audio_n), Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
@@ -2777,7 +2862,9 @@ fn render_io_devices_tab(
         ])
     } else {
         Line::from(vec![
-            Span::styled("Disp ", Style::default().fg(theme.text_muted)),
+            Span::styled("SSD ", Style::default().fg(theme.text_muted)),
+            Span::styled(format!("{}", stor_n), Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
+            Span::styled("  │  Disp ", Style::default().fg(theme.text_muted)),
             Span::styled(format!("{}", disp_n), Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
             Span::styled("  │  Audio ", Style::default().fg(theme.text_muted)),
             Span::styled(format!("{}", audio_n), Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
@@ -2863,6 +2950,7 @@ fn render_io_devices_tab(
                 let kind_c = match d.kind {
                     IoDeviceKind::Display => theme.blue,
                     IoDeviceKind::Audio => theme.teal,
+                    IoDeviceKind::Storage => if d.is_external { theme.amber } else { theme.green },
                     IoDeviceKind::Usb => if d.is_hub { theme.text_muted } else { theme.amber },
                     IoDeviceKind::Thunderbolt => if d.connected { theme.green } else { theme.text_muted },
                 };
@@ -2881,12 +2969,12 @@ fn render_io_devices_tab(
             rows,
             [
                 Constraint::Length(8),
-                Constraint::Length(6),
-                Constraint::Min(20),
-                Constraint::Length(14),
-                Constraint::Length(9),
+                Constraint::Length(5),
+                Constraint::Min(26),
+                Constraint::Length(12),
+                Constraint::Length(11),
                 Constraint::Length(17),
-                Constraint::Min(14),
+                Constraint::Min(18),
             ],
         )
         .header(header)
@@ -2937,15 +3025,609 @@ fn render_io_devices_tab(
                 Span::styled("  │  ", Style::default().fg(theme.text_muted)),
                 Span::styled(d.speed_or_spec.as_str(), Style::default().fg(theme.teal)),
             ])];
+            let can_mon = d.supports_throughput_monitor();
             if !d.detail.is_empty() || d.vendor.is_some() {
-                lines.push(Line::from(vec![
+                let mut spans = vec![
                     Span::styled(if zh { "厂商 " } else { "Vendor " }, Style::default().fg(theme.text_muted)),
                     Span::styled(d.vendor.as_deref().unwrap_or("-"), Style::default().fg(theme.text_primary)),
                     Span::styled("  │  ", Style::default().fg(theme.text_muted)),
                     Span::styled(if d.detail.is_empty() { "-" } else { &d.detail }, Style::default().fg(theme.text_muted)),
-                ]));
+                ];
+                if can_mon {
+                    spans.push(Span::styled("  │  ", Style::default().fg(theme.text_muted)));
+                    spans.push(Span::styled(
+                        if d.kind == IoDeviceKind::Usb {
+                            if zh { "⏎ Enter 监测网卡流量" } else { "⏎ Enter to monitor NIC" }
+                        } else if zh {
+                            "⏎ Enter 监测速率 / 功耗 / 温度"
+                        } else {
+                            "⏎ Enter for rate / power / temp"
+                        },
+                        Style::default().fg(theme.green),
+                    ));
+                }
+                lines.push(Line::from(spans));
+            } else if can_mon {
+                lines.push(Line::from(Span::styled(
+                    if zh {
+                        "⏎ 按 Enter 或再次点击此行，进入实时速率 / 功耗 / 温度监测"
+                    } else {
+                        "⏎ Press Enter or click row again for live rate / power / temp monitor"
+                    },
+                    Style::default().fg(theme.green),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    if zh {
+                        "该外设为常规连接设备，无读写吞吐监测指标（请选择硬盘、雷电总线或 USB 网卡）"
+                    } else {
+                        "Standard peripheral (no throughput counters; select a drive, TB bus, or USB NIC)"
+                    },
+                    Style::default().fg(theme.text_muted),
+                )));
             }
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), di);
+        }
+    }
+}
+
+fn format_io_latency_us(us_opt: Option<f64>) -> String {
+    match us_opt {
+        Some(us) if us >= 1000.0 => format!("{:.2} ms", us / 1000.0),
+        Some(us) if us > 0.0 => format!("{:.0} μs", us),
+        _ => "-".to_string(),
+    }
+}
+
+fn render_io_monitor_view(
+    f: &mut Frame,
+    area: Rect,
+    mon: &IoMonitorViewData,
+    narrow: bool,
+    zh: bool,
+    theme: &Theme,
+) {
+    let hdr_h = if narrow { 5 } else { 4 };
+    let kpi_h = if narrow { 9 } else { 7 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(hdr_h),
+            Constraint::Length(kpi_h),
+            Constraint::Min(6),
+        ])
+        .split(area);
+
+    // 1. Device Identity Header
+    let hdr_block = Block::default()
+        .title(Span::styled(
+            if zh { " 监测目标与总线状态 " } else { " Monitored Interface " },
+            Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let hi = hdr_block.inner(chunks[0]);
+    f.render_widget(hdr_block, chunks[0]);
+
+    let (dot_col, status_s) = if mon.is_waiting_for_device {
+        (theme.amber, if zh { "等待外置硬盘接入..." } else { "Waiting for drive..." })
+    } else if mon.is_network_fallback {
+        (theme.teal, if zh { "网卡实时流量监测" } else { "Live NIC Throughput" })
+    } else if mon.bsd_name.is_some() {
+        (theme.green, if zh { "实时采集 (IOKit)" } else { "Live IOKit" })
+    } else {
+        (theme.text_muted, if zh { "仅规格/整机功耗参考" } else { "Spec / Sys Power Ref" })
+    };
+    let bsd_lbl = mon.bsd_name.as_deref().unwrap_or("-");
+    let cap_lbl = mon
+        .capacity_bytes
+        .map(format_bytes_human)
+        .unwrap_or_else(|| mon.link_spec.clone());
+    let loc_tag = if mon.is_external {
+        if zh { "外置" } else { "External" }
+    } else if mon.bsd_name.is_some() {
+        if zh { "内置" } else { "Internal" }
+    } else {
+        mon.kind_label.as_str()
+    };
+
+    let vendor_lbl = mon.vendor_name.as_deref().unwrap_or("-");
+    let fw_lbl = mon.firmware_rev.as_deref().unwrap_or("-");
+    let sn_lbl = mon.serial_number.as_deref().unwrap_or("-");
+
+    let hdr_lines = if narrow {
+        vec![
+            Line::from(vec![
+                Span::styled("● ", Style::default().fg(dot_col)),
+                Span::styled(
+                    truncate_to_width(&mon.device_name, hi.width.saturating_sub(4)),
+                    Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(format!("{} · {} · {}", mon.transport, cap_lbl, bsd_lbl), Style::default().fg(theme.teal)),
+                Span::styled(format!("  [{}]", loc_tag), Style::default().fg(theme.amber)),
+            ]),
+            Line::from(Span::styled(
+                truncate_to_width(
+                    &format!("{} {} · FW {}", if zh { "厂商" } else { "Mfr" }, vendor_lbl, fw_lbl),
+                    hi.width,
+                ),
+                Style::default().fg(theme.text_muted),
+            )),
+        ]
+    } else {
+        vec![
+            Line::from(vec![
+                Span::styled("● ", Style::default().fg(dot_col)),
+                Span::styled(
+                    &mon.device_name,
+                    Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  │  ", Style::default().fg(theme.border)),
+                Span::styled(&mon.transport, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  │  {}  │  ", cap_lbl), Style::default().fg(theme.teal)),
+                Span::styled(format!("{} ({})", bsd_lbl, loc_tag), Style::default().fg(theme.amber)),
+                Span::styled("  │  ", Style::default().fg(theme.border)),
+                Span::styled(status_s, Style::default().fg(dot_col)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "制造厂商 " } else { "Vendor " }, Style::default().fg(theme.text_muted)),
+                Span::styled(vendor_lbl, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                Span::styled("  │  ", Style::default().fg(theme.border)),
+                Span::styled(if zh { "固件 " } else { "FW " }, Style::default().fg(theme.text_muted)),
+                Span::styled(fw_lbl, Style::default().fg(theme.teal)),
+                Span::styled("  │  ", Style::default().fg(theme.border)),
+                Span::styled(if zh { "序列号 " } else { "S/N " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    truncate_to_width(sn_lbl, hi.width.saturating_sub(42)),
+                    Style::default().fg(theme.text_muted),
+                ),
+            ]),
+        ]
+    };
+    f.render_widget(Paragraph::new(hdr_lines), hi);
+
+    // 2. Three KPI Cards: Speed/IOPS, Temperature/SMART, Power Reference
+    let kpi_rects = if narrow {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Length(3),
+            ])
+            .split(chunks[1])
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Ratio(38, 100),
+                Constraint::Ratio(32, 100),
+                Constraint::Ratio(30, 100),
+            ])
+            .split(chunks[1])
+    };
+
+    // KPI 1: Transfer Rate / IOPS / Latency (or NIC RX/TX)
+    let rate_block = Block::default()
+        .title(Span::styled(
+            if mon.is_network_fallback {
+                if zh { " 网卡实时流量 (RX/TX) " } else { " NIC Traffic (RX/TX) " }
+            } else if zh {
+                " 传输速率 (R/W) "
+            } else {
+                " Throughput (R/W) "
+            },
+            Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.teal))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let ri = rate_block.inner(kpi_rects[0]);
+    f.render_widget(rate_block, kpi_rects[0]);
+
+    let rate_lines = if narrow {
+        vec![Line::from(vec![
+            Span::styled("↓", Style::default().fg(theme.blue)),
+            Span::styled(format_rate_short(mon.read_bps), Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+            Span::styled("  ↑", Style::default().fg(theme.amber)),
+            Span::styled(format_rate_short(mon.write_bps), Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("  峰↓{} ↑{}", format_rate_short(mon.peak_read_bps), format_rate_short(mon.peak_write_bps)),
+                Style::default().fg(theme.text_muted),
+            ),
+        ])]
+    } else if mon.is_network_fallback {
+        vec![
+            Line::from(vec![
+                Span::styled(if zh { "下行 ↓ " } else { "RX ↓  " }, Style::default().fg(theme.blue)),
+                Span::styled(format_rate(mon.read_bps), Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  ({} {})", if zh { "峰" } else { "pk" }, format_rate_short(mon.peak_read_bps)), Style::default().fg(theme.text_muted)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "上行 ↑ " } else { "TX ↑  " }, Style::default().fg(theme.amber)),
+                Span::styled(format_rate(mon.write_bps), Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  ({} {})", if zh { "峰" } else { "pk" }, format_rate_short(mon.peak_write_bps)), Style::default().fg(theme.text_muted)),
+            ]),
+            Line::from(Span::styled(
+                format!(
+                    "{} ↓{} ↑{}",
+                    if zh { "累计" } else { "Total" },
+                    format_bytes_human(mon.total_read_bytes),
+                    format_bytes_human(mon.total_write_bytes),
+                ),
+                Style::default().fg(theme.text_muted),
+            )),
+        ]
+    } else {
+        vec![
+            Line::from(vec![
+                Span::styled(if zh { "读 ↓ " } else { "Read  ↓ " }, Style::default().fg(theme.blue)),
+                Span::styled(format_rate(mon.read_bps), Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  ({} {})", if zh { "峰" } else { "pk" }, format_rate_short(mon.peak_read_bps)), Style::default().fg(theme.text_muted)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "写 ↑ " } else { "Write ↑ " }, Style::default().fg(theme.amber)),
+                Span::styled(format_rate(mon.write_bps), Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  ({} {})", if zh { "峰" } else { "pk" }, format_rate_short(mon.peak_write_bps)), Style::default().fg(theme.text_muted)),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("IOPS  R:{:.0}  W:{:.0}", mon.read_iops, mon.write_iops),
+                    Style::default().fg(theme.text_primary),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!(
+                        "{}  R:{}  W:{}",
+                        if zh { "延迟" } else { "Lat" },
+                        format_io_latency_us(mon.avg_read_us),
+                        format_io_latency_us(mon.avg_write_us),
+                    ),
+                    Style::default().fg(theme.text_muted),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    truncate_to_width(
+                        &format!(
+                            "{} ↓{} ↑{} · E{}/R{}",
+                            if zh { "累计" } else { "Sum" },
+                            format_bytes_human(mon.total_read_bytes).replace(' ', ""),
+                            format_bytes_human(mon.total_write_bytes).replace(' ', ""),
+                            mon.errors,
+                            mon.retries,
+                        ),
+                        ri.width,
+                    ),
+                    Style::default().fg(if mon.errors > 0 { theme.red } else { theme.text_muted }),
+                ),
+            ]),
+        ]
+    };
+    f.render_widget(Paragraph::new(rate_lines), ri);
+
+    // KPI 2: Temperature & NVMe SMART Health
+    let has_native_smart = mon.smart.health_pct.is_some()
+        || mon.smart.written_tb.is_some()
+        || mon.smart.read_tb.is_some()
+        || mon.smart.power_on_hours.is_some();
+    let temp_col = match mon.smart.temp_c {
+        Some(t) if t >= 60.0 => theme.red,
+        Some(t) if t >= 45.0 => theme.amber,
+        Some(_) => theme.green,
+        None => theme.text_muted,
+    };
+    let temp_tag = match (mon.smart.temp_c, zh) {
+        (Some(t), true) if t >= 60.0 => " · 偏高",
+        (Some(t), true) if t >= 45.0 => " · 正常",
+        (Some(_), true) => " · 清凉",
+        (Some(t), false) if t >= 60.0 => " · Hot",
+        (Some(t), false) if t >= 45.0 => " · Warm",
+        (Some(_), false) => " · Cool",
+        (None, _) => "",
+    };
+    let temp_title = if has_native_smart {
+        if zh { " 温度与健康 (NVMe SMART) " } else { " Temp & Health (NVMe SMART) " }
+    } else if mon.smart.temp_c.is_some() {
+        if zh { " 温度与健康 (NAND) " } else { " Temp & Health (NAND) " }
+    } else if zh {
+        " 温度与健康 (无 SMART) "
+    } else {
+        " Temp & Health (No SMART) "
+    };
+    let temp_block = Block::default()
+        .title(Span::styled(
+            temp_title,
+            Style::default().fg(temp_col).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let ti = temp_block.inner(kpi_rects[1]);
+    f.render_widget(temp_block, kpi_rects[1]);
+
+    let active_sensors: Vec<String> = mon
+        .smart
+        .sensors_c
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &v)| v.map(|t| format!("S{} {:.0}°C", idx + 1, t)))
+        .collect();
+
+    let temp_lines = if mon.smart.temp_c.is_none() && mon.smart.health_pct.is_none() {
+        let msg = if mon.is_waiting_for_device {
+            if zh { "插入雷电/USB4 硬盘盒后自动读取" } else { "Plug TB/USB4 drive to read SMART" }
+        } else if mon.bsd_name.is_some() {
+            if zh { "未透传 NVMe SMART（桥接限制）" } else { "NVMe SMART not exposed" }
+        } else {
+            if zh { "该外设无独立温度传感器" } else { "No thermal sensor on device" }
+        };
+        if narrow {
+            vec![Line::from(Span::styled(msg, Style::default().fg(theme.text_muted)))]
+        } else {
+            vec![
+                Line::from(Span::styled(
+                    if zh { "复合温度  -" } else { "Composite  -" },
+                    Style::default().fg(theme.text_muted),
+                )),
+                Line::from(Span::styled(msg, Style::default().fg(theme.text_muted))),
+                Line::from(Span::styled(
+                    truncate_to_width(
+                        if zh { "USB4/雷电直通 PCIe 可直读温度" } else { "TB/USB4 PCIe exposes SMART" },
+                        ti.width,
+                    ),
+                    Style::default().fg(theme.text_muted),
+                )),
+            ]
+        }
+    } else if narrow {
+        vec![Line::from(vec![
+            Span::styled(
+                mon.smart.temp_c.map(|t| format!("{:.1}°C", t)).unwrap_or_else(|| "-".into()),
+                Style::default().fg(temp_col).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "  {} {}%",
+                    if zh { "健康" } else { "HP" },
+                    mon.smart.health_pct.map(|h| h.to_string()).unwrap_or_else(|| "-".into())
+                ),
+                Style::default().fg(theme.green),
+            ),
+        ])]
+    } else {
+        let sensor_line = if active_sensors.is_empty() {
+            Line::from(vec![
+                Span::styled(if zh { "传感器    " } else { "Sensors   " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    truncate_to_width(
+                        if zh { "固件仅上报复合温度" } else { "Single composite sensor" },
+                        ti.width.saturating_sub(10),
+                    ),
+                    Style::default().fg(theme.text_muted),
+                ),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(if zh { "传感器    " } else { "Sensors   " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    truncate_to_width(&active_sensors.join(" · "), ti.width.saturating_sub(10)),
+                    Style::default().fg(theme.text_primary),
+                ),
+            ])
+        };
+
+        let mut ls = vec![
+            Line::from(vec![
+                Span::styled(if zh { "复合温度  " } else { "Composite " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    mon.smart.temp_c.map(|t| format!("{:.1}°C", t)).unwrap_or_else(|| "-".into()),
+                    Style::default().fg(temp_col).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(temp_tag, Style::default().fg(temp_col)),
+            ]),
+            sensor_line,
+            Line::from(vec![
+                Span::styled(if zh { "健康度    " } else { "Health    " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    mon.smart.health_pct.map(|h| format!("{}%", h)).unwrap_or_else(|| "-".into()),
+                    Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!(
+                        "TBW  R:{} / W:{}",
+                        mon.smart.read_tb.map(|v| format!("{:.2}T", v)).unwrap_or_else(|| "-".into()),
+                        mon.smart.written_tb.map(|v| format!("{:.2}T", v)).unwrap_or_else(|| "-".into()),
+                    ),
+                    Style::default().fg(theme.text_muted),
+                ),
+            ]),
+        ];
+        if let Some(poh) = mon.smart.power_on_hours {
+            ls.push(Line::from(Span::styled(
+                format!("{}: {} h", if zh { "通电时间" } else { "Power-On" }, poh),
+                Style::default().fg(theme.text_muted),
+            )));
+        } else if !mon.is_external && mon.smart.health_pct.is_none() {
+            ls.push(Line::from(Span::styled(
+                truncate_to_width(
+                    if zh { "温度取自 NAND 传感器 (IOHID)" } else { "Temp via NAND sensor (IOHID)" },
+                    ti.width,
+                ),
+                Style::default().fg(theme.text_muted),
+            )));
+        }
+        ls
+    };
+    f.render_widget(Paragraph::new(temp_lines), ti);
+
+    // KPI 3: Power Reference (System PSTR + Internal SSD PH*R)
+    let pwr_block = Block::default()
+        .title(Span::styled(
+            if zh { " 功耗参考 (SMC) " } else { " Power Ref (SMC) " },
+            Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let pi = pwr_block.inner(kpi_rects[2]);
+    f.render_widget(pwr_block, kpi_rects[2]);
+
+    let sys_w_s = mon
+        .system_power_w
+        .map(|w| format!("{:.2}W", w))
+        .unwrap_or_else(|| "-".to_string());
+    let int_w_s = mon
+        .internal_ssd_power_w
+        .map(|w| format!("{:.2}W", w))
+        .unwrap_or_else(|| "-".to_string());
+
+    let ssd_share_str = match (mon.internal_ssd_power_w, mon.system_power_w) {
+        (Some(s), Some(sys)) if sys > 0.1 => format!("{:.1}%", (s / sys * 100.0).clamp(0.0, 100.0)),
+        _ => "-".to_string(),
+    };
+    let pwr_lines = if narrow {
+        vec![Line::from(vec![
+            Span::styled(if zh { "整机 " } else { "Sys " }, Style::default().fg(theme.text_muted)),
+            Span::styled(sys_w_s, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+            Span::styled(if zh { "  内置 " } else { "  Int " }, Style::default().fg(theme.text_muted)),
+            Span::styled(int_w_s, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+        ])]
+    } else {
+        vec![
+            Line::from(vec![
+                Span::styled(if zh { "整机功耗  " } else { "System    " }, Style::default().fg(theme.text_muted)),
+                Span::styled(sys_w_s, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "内置SSD   " } else { "Int SSD   " }, Style::default().fg(theme.text_muted)),
+                Span::styled(int_w_s, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  ({})", ssd_share_str), Style::default().fg(theme.text_muted)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "采样源    " } else { "Source    " }, Style::default().fg(theme.text_muted)),
+                Span::styled("AppleSMC PSTR / PH*R", Style::default().fg(theme.teal)),
+            ]),
+            Line::from(Span::styled(
+                truncate_to_width(
+                    if zh { "外置单口瓦数需接 USB-C 功率计" } else { "Port W needs USB-C meter" },
+                    pi.width,
+                ),
+                Style::default().fg(theme.text_muted),
+            )),
+        ]
+    };
+    f.render_widget(Paragraph::new(pwr_lines), pi);
+
+    // 3. Live Dual-Series Braille Throughput Waveform Chart
+    let peak_any = mon
+        .history_ordered
+        .iter()
+        .fold(0.0f64, |m, &(r, w)| m.max(r).max(w))
+        .max(mon.read_bps)
+        .max(mon.write_bps);
+    let chart_scale = (peak_any * 1.15).max(10.0 * 1024.0 * 1024.0);
+
+    let chart_block = Block::default()
+        .title(Span::styled(
+            if zh {
+                format!(
+                    " 实时吞吐波形 (蓝=读↓ · 橙=写↑ · 量程 {}) ",
+                    format_rate_short(chart_scale)
+                )
+            } else {
+                format!(
+                    " Live Throughput (Blue=Read · Amber=Write · Scale {}) ",
+                    format_rate_short(chart_scale)
+                )
+            },
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let ci = chart_block.inner(chunks[2]);
+    f.render_widget(chart_block, chunks[2]);
+
+    if ci.width > 0 && ci.height > 0 {
+        let chart_split = if ci.height >= 4 {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(1)])
+                .split(ci)
+        } else {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(0)])
+                .split(ci)
+        };
+        let plot_area = chart_split[0];
+        f.render_widget(
+            DualSeriesBrailleChart {
+                data: &mon.history_ordered,
+                min_scale: chart_scale,
+                visible_floor: 0.0,
+                primary_color: theme.blue,
+                secondary_color: theme.amber,
+                bg: theme.modal_bg,
+                gridline: theme.border,
+            },
+            plot_area,
+        );
+        if chart_split[1].height == 1 {
+            let legend = if mon.is_network_fallback {
+                Line::from(vec![
+                    Span::styled("■ ", Style::default().fg(theme.blue)),
+                    Span::styled(format!("RX {}  ", format_rate_short(mon.read_bps)), Style::default().fg(theme.text_primary)),
+                    Span::styled("■ ", Style::default().fg(theme.amber)),
+                    Span::styled(format!("TX {}  ", format_rate_short(mon.write_bps)), Style::default().fg(theme.text_primary)),
+                    Span::styled(
+                        if zh { "· 60 点实时窗口" } else { "· 60-sample window" },
+                        Style::default().fg(theme.text_muted),
+                    ),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled("■ ", Style::default().fg(theme.blue)),
+                    Span::styled(
+                        format!(
+                            "{} {} ({} {})   ",
+                            if zh { "读" } else { "Read" },
+                            format_rate_short(mon.read_bps),
+                            if zh { "峰" } else { "pk" },
+                            format_rate_short(mon.peak_read_bps),
+                        ),
+                        Style::default().fg(theme.text_primary),
+                    ),
+                    Span::styled("■ ", Style::default().fg(theme.amber)),
+                    Span::styled(
+                        format!(
+                            "{} {} ({} {})   ",
+                            if zh { "写" } else { "Write" },
+                            format_rate_short(mon.write_bps),
+                            if zh { "峰" } else { "pk" },
+                            format_rate_short(mon.peak_write_bps),
+                        ),
+                        Style::default().fg(theme.text_primary),
+                    ),
+                    Span::styled(
+                        if zh { "· 60 点滑动窗口 · IOKit 实时采样" } else { "· 60-sample window · live IOKit" },
+                        Style::default().fg(theme.text_muted),
+                    ),
+                ])
+            };
+            f.render_widget(Paragraph::new(legend), chart_split[1]);
         }
     }
 }

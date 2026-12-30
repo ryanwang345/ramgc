@@ -5,7 +5,508 @@
 //!   `system_profiler -json SPDisplaysDataType SPAudioDataType SPThunderboltDataType` (~0.2s).
 //! - **Linux**: scans `/sys/bus/usb/devices` and `/sys/class/drm` directly (zero subprocesses).
 
-use crate::state::{IoDevice, IoDeviceKind, IoDevicesSnapshot};
+use crate::state::{
+    format_bytes_human, BlockDeviceRawStats, IoDevice, IoDeviceKind, IoDevicesSnapshot,
+    NvmeSmartInfo,
+};
+
+#[cfg(target_os = "macos")]
+use crate::collectors::iokit::{
+    cf_dict_get_bytes, cf_dict_get_i64, cf_dict_get_string, cf_dict_get_subdict,
+    for_each_child_service, for_each_service_entry, get_parent_service, io_service_t,
+    kern_return_t, read_entry_properties, IOObjectRelease, KERN_SUCCESS,
+};
+
+/// Optional identity metadata returned by NVMe Identify Controller (4KB struct).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NvmeIdentityInfo {
+    pub vendor_name: Option<String>,
+    pub model: Option<String>,
+    pub firmware: Option<String>,
+    pub serial: Option<String>,
+}
+
+/// Map common PCI-SIG Vendor IDs (from NVMe Identify Controller bytes `0..=1`) to manufacturer names.
+pub fn nvme_pci_vendor_name(vid: u16) -> Option<&'static str> {
+    match vid {
+        0x106B => Some("Apple Inc."),
+        0x144D => Some("Samsung Electronics"),
+        0x15B7 => Some("Western Digital / SanDisk"),
+        0x1C5C => Some("SK hynix"),
+        0x1E0F => Some("Kioxia (Toshiba)"),
+        0x1179 => Some("Toshiba / Kioxia"),
+        0xC0A9 | 0x1344 => Some("Crucial / Micron"),
+        0x1987 => Some("Phison"),
+        0x1E4B => Some("MAXIO / YMTC"),
+        0x1CC1 => Some("ADATA"),
+        0x2646 => Some("Kingston"),
+        0x1D97 => Some("Lexar"),
+        0x1B4B => Some("Marvell"),
+        0x10EC => Some("Realtek"),
+        0x1D6A | 0x8086 => Some("Intel"),
+        0x1E95 => Some("SOLIDIGM"),
+        0x14A4 => Some("Lite-On"),
+        0x126F => Some("Silicon Motion"),
+        0x1E49 => Some("ZHITAI / YMTC"),
+        0x174C => Some("ASMedia"),
+        0x1B21 => Some("ASMedia"),
+        0x1C5F => Some("Memblaze"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_nvme_smart_via_plugin(service: io_service_t) -> Option<NvmeSmartInfo> {
+    read_nvme_smart_and_identity(service).0
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_nvme_smart_and_identity(
+    service: io_service_t,
+) -> (Option<NvmeSmartInfo>, Option<NvmeIdentityInfo>) {
+    use core_foundation::base::CFAllocatorRef;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CfUuidBytes {
+        byte0: u8,
+        byte1: u8,
+        byte2: u8,
+        byte3: u8,
+        byte4: u8,
+        byte5: u8,
+        byte6: u8,
+        byte7: u8,
+        byte8: u8,
+        byte9: u8,
+        byte10: u8,
+        byte11: u8,
+        byte12: u8,
+        byte13: u8,
+        byte14: u8,
+        byte15: u8,
+    }
+
+    type CfUuidRef = *const c_void;
+
+    #[repr(C)]
+    struct IoCfPlugInInterface {
+        _reserved: *mut c_void,
+        query_interface: unsafe extern "C" fn(*mut c_void, CfUuidBytes, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "C" fn(*mut c_void) -> u32,
+        release: unsafe extern "C" fn(*mut c_void) -> u32,
+        version: u16,
+        revision: u16,
+        probe: *mut c_void,
+        start: *mut c_void,
+        stop: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct IoNvmeSmartInterface {
+        _reserved: *mut c_void,
+        query_interface: unsafe extern "C" fn(*mut c_void, CfUuidBytes, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "C" fn(*mut c_void) -> u32,
+        release: unsafe extern "C" fn(*mut c_void) -> u32,
+        version: u16,
+        revision: u16,
+        smart_read_data: unsafe extern "C" fn(*mut c_void, *mut u8) -> kern_return_t,
+        get_identify_data: unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> kern_return_t,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFUUIDGetConstantUUIDWithBytes(
+            alloc: CFAllocatorRef,
+            b0: u8, b1: u8, b2: u8, b3: u8,
+            b4: u8, b5: u8, b6: u8, b7: u8,
+            b8: u8, b9: u8, b10: u8, b11: u8,
+            b12: u8, b13: u8, b14: u8, b15: u8,
+        ) -> CfUuidRef;
+        fn CFUUIDGetUUIDBytes(uuid: CfUuidRef) -> CfUuidBytes;
+    }
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOCreatePlugInInterfaceForService(
+            service: io_service_t,
+            plugin_type: CfUuidRef,
+            interface_type: CfUuidRef,
+            the_interface: *mut *mut *mut IoCfPlugInInterface,
+            the_score: *mut i32,
+        ) -> kern_return_t;
+        fn IODestroyPlugInInterface(interface: *mut *mut IoCfPlugInInterface) -> kern_return_t;
+    }
+
+    unsafe {
+        // AA0FA6F9-C2D6-457F-B10B-59A13253292F
+        let user_client_type = CFUUIDGetConstantUUIDWithBytes(
+            std::ptr::null(),
+            0xAA, 0x0F, 0xA6, 0xF9, 0xC2, 0xD6, 0x45, 0x7F,
+            0xB1, 0x0B, 0x59, 0xA1, 0x32, 0x53, 0x29, 0x2F,
+        );
+        // C244E858-109C-11D4-91D4-0050E4C6426F
+        let iocf_plugin_id = CFUUIDGetConstantUUIDWithBytes(
+            std::ptr::null(),
+            0xC2, 0x44, 0xE8, 0x58, 0x10, 0x9C, 0x11, 0xD4,
+            0x91, 0xD4, 0x00, 0x50, 0xE4, 0xC6, 0x42, 0x6F,
+        );
+        // CCD1DB19-FD9A-4DAF-BF95-12454B230AB6
+        let nvme_smart_id = CFUUIDGetConstantUUIDWithBytes(
+            std::ptr::null(),
+            0xCC, 0xD1, 0xDB, 0x19, 0xFD, 0x9A, 0x4D, 0xAF,
+            0xBF, 0x95, 0x12, 0x45, 0x4B, 0x23, 0x0A, 0xB6,
+        );
+
+        let mut plugin_ptr: *mut *mut IoCfPlugInInterface = std::ptr::null_mut();
+        let mut score: i32 = 0;
+        let kr = IOCreatePlugInInterfaceForService(
+            service,
+            user_client_type,
+            iocf_plugin_id,
+            &mut plugin_ptr,
+            &mut score,
+        );
+        if kr != KERN_SUCCESS || plugin_ptr.is_null() || (*plugin_ptr).is_null() {
+            return (None, None);
+        }
+
+        let mut smart_ptr: *mut c_void = std::ptr::null_mut();
+        let iid_bytes = CFUUIDGetUUIDBytes(nvme_smart_id);
+        let qres = ((**plugin_ptr).query_interface)(
+            plugin_ptr.cast(),
+            iid_bytes,
+            &mut smart_ptr,
+        );
+        let mut smart_out = None;
+        let mut ident_out = None;
+        if qres == 0 && !smart_ptr.is_null() {
+            let smart_iface = smart_ptr as *mut *mut IoNvmeSmartInterface;
+            if !(*smart_iface).is_null() {
+                let mut buf = [0u8; 512];
+                let r = ((**smart_iface).smart_read_data)(smart_ptr, buf.as_mut_ptr());
+                if r == KERN_SUCCESS {
+                    let parsed = parse_nvme_smart_log(&buf);
+                    if parsed.temp_c.is_some()
+                        || parsed.health_pct.is_some()
+                        || parsed.written_tb.is_some()
+                    {
+                        smart_out = Some(parsed);
+                    }
+                }
+                let mut id_buf = [0u8; 4096];
+                let r2 = ((**smart_iface).get_identify_data)(smart_ptr, id_buf.as_mut_ptr(), 0);
+                if r2 == KERN_SUCCESS {
+                    let vid = u16::from_le_bytes([id_buf[0], id_buf[1]]);
+                    let clean_ascii = |slice: &[u8]| -> Option<String> {
+                        let s = String::from_utf8_lossy(slice).trim().trim_matches('\0').trim().to_string();
+                        (!s.is_empty()).then_some(s)
+                    };
+                    ident_out = Some(NvmeIdentityInfo {
+                        vendor_name: nvme_pci_vendor_name(vid)
+                            .map(str::to_string)
+                            .or_else(|| (vid != 0).then(|| format!("PCI 0x{:04X}", vid))),
+                        serial: clean_ascii(&id_buf[4..24]),
+                        model: clean_ascii(&id_buf[24..64]),
+                        firmware: clean_ascii(&id_buf[64..72]),
+                    });
+                }
+                let _ = ((**smart_iface).release)(smart_ptr);
+            }
+        }
+        let _ = IODestroyPlugInInterface(plugin_ptr);
+        (smart_out, ident_out)
+    }
+}
+
+/// Parse standard NVMe SMART / Health Information Log (Log Identifier 02h, 512 bytes or >=64 bytes).
+pub fn parse_nvme_smart_log(blob: &[u8]) -> NvmeSmartInfo {
+    let mut info = NvmeSmartInfo::default();
+    if blob.len() < 64 {
+        return info;
+    }
+    let k_to_c = |k: u16| -> Option<f32> {
+        // Valid SSD range roughly 0°C..127°C (273K..400K)
+        (k > 273 && k < 400).then_some((k as f32) - 273.15)
+    };
+
+    // Bytes 1..=2: Composite Temperature (Kelvin, LE u16)
+    info.temp_c = k_to_c(u16::from_le_bytes([blob[1], blob[2]]));
+    // Byte 5: Percentage Used (0..=100+)
+    info.health_pct = Some(100u8.saturating_sub(blob[5]));
+
+    // Bytes 32..48: Data Units Read (128-bit LE, each unit = 1000 * 512 bytes)
+    let mut rd_raw = [0u8; 16];
+    rd_raw.copy_from_slice(&blob[32..48]);
+    let rd_units = u128::from_le_bytes(rd_raw);
+    if rd_units > 0 {
+        info.read_tb = Some((rd_units as f64) * 512_000.0 / 1_000_000_000_000.0);
+    }
+
+    // Bytes 48..64: Data Units Written (128-bit LE, each unit = 1000 * 512 bytes)
+    let mut wr_raw = [0u8; 16];
+    wr_raw.copy_from_slice(&blob[48..64]);
+    let wr_units = u128::from_le_bytes(wr_raw);
+    if wr_units > 0 {
+        info.written_tb = Some((wr_units as f64) * 512_000.0 / 1_000_000_000_000.0);
+    }
+
+    // Bytes 128..144: Power On Hours (128-bit LE)
+    if blob.len() >= 144 {
+        let mut poh_raw = [0u8; 16];
+        poh_raw.copy_from_slice(&blob[128..144]);
+        let poh = u128::from_le_bytes(poh_raw);
+        if poh > 0 {
+            info.power_on_hours = Some(poh.min(u64::MAX as u128) as u64);
+        }
+    }
+
+    // Bytes 200..=215: Optional NVMe Temperature Sensors 1..=8 (2 bytes LE Kelvin each)
+    for idx in 0..8 {
+        let off = 200 + idx * 2;
+        if blob.len() >= off + 2 {
+            info.sensors_c[idx] = k_to_c(u16::from_le_bytes([blob[off], blob[off + 1]]));
+        }
+    }
+
+    info
+}
+
+/// Sample all active physical block storage drives (internal SSD + external USB/TB4/USB4 enclosures)
+/// directly via IOKit in `< 1ms` with zero subprocesses.
+#[cfg(target_os = "macos")]
+pub fn sample_all_block_devices() -> Vec<BlockDeviceRawStats> {
+    let mut out = Vec::new();
+    for_each_service_entry("IOBlockStorageDriver", |driver_entry, driver_dict| {
+        let mut bsd_name: Option<String> = None;
+        let mut capacity_bytes = 0u64;
+        for_each_child_service(driver_entry, |child| {
+            if bsd_name.is_some() {
+                return;
+            }
+            if let Some(cd) = read_entry_properties(child) {
+                if let Some(bn) = cf_dict_get_string(&cd, "BSD Name") {
+                    bsd_name = Some(bn);
+                    capacity_bytes = cf_dict_get_i64(&cd, "Size").unwrap_or(0).max(0) as u64;
+                }
+            }
+        });
+        let Some(bsd) = bsd_name else {
+            return;
+        };
+        if capacity_bytes == 0 {
+            return;
+        }
+
+        let mut stat = BlockDeviceRawStats {
+            bsd_name: bsd,
+            capacity_bytes,
+            ..Default::default()
+        };
+
+        if let Some(stats) = cf_dict_get_subdict(driver_dict, "Statistics") {
+            stat.bytes_read = cf_dict_get_i64(&stats, "Bytes (Read)").unwrap_or(0).max(0) as u64;
+            stat.bytes_write = cf_dict_get_i64(&stats, "Bytes (Write)").unwrap_or(0).max(0) as u64;
+            stat.ops_read = cf_dict_get_i64(&stats, "Operations (Read)").unwrap_or(0).max(0) as u64;
+            stat.ops_write = cf_dict_get_i64(&stats, "Operations (Write)").unwrap_or(0).max(0) as u64;
+            stat.total_time_read_ns = cf_dict_get_i64(&stats, "Total Time (Read)").unwrap_or(0).max(0) as u64;
+            stat.total_time_write_ns = cf_dict_get_i64(&stats, "Total Time (Write)").unwrap_or(0).max(0) as u64;
+            stat.errors_read = cf_dict_get_i64(&stats, "Errors (Read)").unwrap_or(0).max(0) as u64;
+            stat.errors_write = cf_dict_get_i64(&stats, "Errors (Write)").unwrap_or(0).max(0) as u64;
+            stat.retries_read = cf_dict_get_i64(&stats, "Retries (Read)").unwrap_or(0).max(0) as u64;
+            stat.retries_write = cf_dict_get_i64(&stats, "Retries (Write)").unwrap_or(0).max(0) as u64;
+        }
+
+        // Walk up to 5 ancestors to pull Device Characteristics, Protocol Characteristics & NVMeSMARTData
+        let mut cur = get_parent_service(driver_entry);
+        let mut depth = 0usize;
+        while let Some(node) = cur {
+            if let Some(pd) = read_entry_properties(node) {
+                if stat.product_name.is_empty() {
+                    if let Some(dc) = cf_dict_get_subdict(&pd, "Device Characteristics") {
+                        if let Some(pn) = cf_dict_get_string(&dc, "Product Name") {
+                            let t = pn.trim().to_string();
+                            if !t.is_empty() {
+                                stat.product_name = t;
+                            }
+                        }
+                        if stat.vendor_name.is_none() {
+                            stat.vendor_name = cf_dict_get_string(&dc, "Vendor Name")
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        }
+                        if stat.firmware_rev.is_none() {
+                            stat.firmware_rev = cf_dict_get_string(&dc, "Product Revision Level")
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        }
+                        if stat.serial_number.is_none() {
+                            stat.serial_number = cf_dict_get_string(&dc, "Serial Number")
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        }
+                    }
+                }
+                if stat.interconnect.is_empty() {
+                    if let Some(pc) = cf_dict_get_subdict(&pd, "Protocol Characteristics") {
+                        if let Some(ic) = cf_dict_get_string(&pc, "Physical Interconnect") {
+                            stat.interconnect = ic;
+                        }
+                        if let Some(loc) = cf_dict_get_string(&pc, "Physical Interconnect Location") {
+                            if loc.eq_ignore_ascii_case("External") {
+                                stat.is_external = true;
+                            }
+                        }
+                    }
+                }
+                if stat.smart.temp_c.is_none() && stat.smart.health_pct.is_none() {
+                    if let Some(blob) = cf_dict_get_bytes(&pd, "NVMeSMARTData") {
+                        let parsed = parse_nvme_smart_log(&blob);
+                        if parsed.temp_c.is_some() || parsed.health_pct.is_some() {
+                            stat.smart = parsed;
+                        }
+                    } else if cf_dict_get_subdict(&pd, "IOCFPlugInTypes").is_some() {
+                        let (smart_opt, ident_opt) = read_nvme_smart_and_identity(node);
+                        if let Some(parsed) = smart_opt {
+                            stat.smart = parsed;
+                        }
+                        if let Some(ident) = ident_opt {
+                            if stat.vendor_name.is_none() {
+                                stat.vendor_name = ident.vendor_name;
+                            }
+                            if stat.firmware_rev.is_none() {
+                                stat.firmware_rev = ident.firmware;
+                            }
+                            if stat.serial_number.is_none() {
+                                stat.serial_number = ident.serial;
+                            }
+                            if stat.product_name.is_empty() {
+                                if let Some(m) = ident.model {
+                                    stat.product_name = m;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            depth += 1;
+            let next = if depth < 5 {
+                get_parent_service(node)
+            } else {
+                None
+            };
+            unsafe { IOObjectRelease(node) };
+            cur = next;
+        }
+
+        if stat.product_name.is_empty() {
+            stat.product_name = stat.bsd_name.clone();
+        }
+        if stat.vendor_name.is_none() {
+            let upper = stat.product_name.to_ascii_uppercase();
+            stat.vendor_name = if upper.starts_with("APPLE") {
+                Some("Apple Inc.".to_string())
+            } else if upper.contains("SAMSUNG") {
+                Some("Samsung Electronics".to_string())
+            } else if upper.starts_with("WD") || upper.contains("WESTERN") || upper.contains("SANDISK") {
+                Some("Western Digital / SanDisk".to_string())
+            } else if upper.contains("KIOXIA") {
+                Some("Kioxia".to_string())
+            } else if upper.contains("CRUCIAL") || upper.contains("MICRON") {
+                Some("Crucial / Micron".to_string())
+            } else if upper.contains("KINGSTON") {
+                Some("Kingston".to_string())
+            } else if upper.contains("SK HYNIX") || upper.contains("HYNIX") {
+                Some("SK hynix".to_string())
+            } else if upper.contains("LEXAR") {
+                Some("Lexar".to_string())
+            } else if upper.contains("OWC") {
+                Some("OWC".to_string())
+            } else {
+                None
+            };
+        }
+        if stat.interconnect.is_empty() {
+            stat.interconnect = if stat.is_external {
+                "External".to_string()
+            } else {
+                "Internal".to_string()
+            };
+        }
+        out.push(stat);
+    });
+
+    out.sort_by(|a, b| {
+        b.is_external
+            .cmp(&a.is_external)
+            .then_with(|| a.bsd_name.cmp(&b.bsd_name))
+    });
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sample_all_block_devices() -> Vec<BlockDeviceRawStats> {
+    Vec::new()
+}
+
+/// Fast targeted poll for a single disk by BSD name (e.g. `"disk4"`).
+pub fn sample_block_device_stats(bsd_name: &str) -> Option<BlockDeviceRawStats> {
+    sample_all_block_devices()
+        .into_iter()
+        .find(|d| d.bsd_name == bsd_name)
+}
+
+fn storage_device_entries() -> Vec<IoDevice> {
+    sample_all_block_devices()
+        .into_iter()
+        .map(|s| {
+            let transport = if s.interconnect.contains("Apple Fabric") {
+                "Apple NVMe".to_string()
+            } else if s.interconnect.contains("PCI") {
+                if s.is_external {
+                    "TB/PCIe".to_string()
+                } else {
+                    "PCIe NVMe".to_string()
+                }
+            } else if s.interconnect.contains("USB") {
+                "USB Storage".to_string()
+            } else {
+                s.interconnect.clone()
+            };
+            let cap_str = format_bytes_human(s.capacity_bytes);
+            let mut detail_parts = vec![s.bsd_name.clone()];
+            if s.is_external {
+                detail_parts.push("外置".to_string());
+            } else {
+                detail_parts.push("内置".to_string());
+            }
+            if let Some(t) = s.smart.temp_c {
+                detail_parts.push(format!("{:.0}°C", t));
+            }
+            if let Some(h) = s.smart.health_pct {
+                detail_parts.push(format!("{}%", h));
+            }
+            if let Some(ref fw) = s.firmware_rev {
+                detail_parts.push(format!("FW {}", fw));
+            }
+            IoDevice {
+                kind: IoDeviceKind::Storage,
+                name: s.product_name,
+                connected: true,
+                vendor: s.vendor_name,
+                transport,
+                speed_or_spec: cap_str,
+                detail: detail_parts.join(" · "),
+                is_hub: false,
+                bsd_name: Some(s.bsd_name),
+                capacity_bytes: Some(s.capacity_bytes),
+                is_external: s.is_external,
+            }
+        })
+        .collect()
+}
 
 /// Collect connected displays, audio devices, USB peripherals/hubs, and Thunderbolt/USB4 buses.
 pub fn scan_io_devices() -> IoDevicesSnapshot {
@@ -55,6 +556,9 @@ pub fn scan_io_devices() -> IoDevicesSnapshot {
             }
         }
 
+        // 3. Block storage devices (external USB/TB4/USB4 enclosures like OWC 1M2 80G + internal NVMe)
+        devices.extend(storage_device_entries());
+
         sort_io_devices(&mut devices);
         IoDevicesSnapshot { devices }
     }
@@ -63,6 +567,9 @@ pub fn scan_io_devices() -> IoDevicesSnapshot {
     {
         let mut devices = scan_linux_usb();
         devices.extend(scan_linux_drm());
+        // 3. Block storage devices (external USB/TB4/USB4 enclosures like OWC 1M2 80G + internal NVMe)
+        devices.extend(storage_device_entries());
+
         sort_io_devices(&mut devices);
         IoDevicesSnapshot { devices }
     }
@@ -73,17 +580,19 @@ pub fn scan_io_devices() -> IoDevicesSnapshot {
     }
 }
 
-/// Sort order: Connected Display -> Connected Audio -> USB peripherals -> USB Hubs -> TB/USB4 buses.
+/// Sort order: External Storage -> Connected TB/USB4 -> Display -> Audio -> USB peripherals -> Internal Storage -> USB Hubs -> Idle TB.
 pub fn sort_io_devices(devices: &mut [IoDevice]) {
     let rank = |d: &IoDevice| -> u8 {
-        match (d.kind, d.connected, d.is_hub) {
-            (IoDeviceKind::Display, true, _) => 0,
-            (IoDeviceKind::Audio, true, _) => 1,
-            (IoDeviceKind::Usb, true, false) => 2,
-            (IoDeviceKind::Thunderbolt, true, _) => 3,
-            (IoDeviceKind::Usb, true, true) => 4,
-            (IoDeviceKind::Thunderbolt, false, _) => 5,
-            _ => 6,
+        match (d.kind, d.connected, d.is_hub, d.is_external) {
+            (IoDeviceKind::Storage, true, _, true) => 0,
+            (IoDeviceKind::Thunderbolt, true, _, _) => 1,
+            (IoDeviceKind::Storage, true, _, false) => 2,
+            (IoDeviceKind::Display, true, _, _) => 3,
+            (IoDeviceKind::Audio, true, _, _) => 4,
+            (IoDeviceKind::Usb, true, false, _) => 5,
+            (IoDeviceKind::Usb, true, true, _) => 6,
+            (IoDeviceKind::Thunderbolt, false, _, _) => 7,
+            _ => 8,
         }
     };
     devices.sort_by(|a, b| {
@@ -167,6 +676,9 @@ pub fn parse_sp_io_json(json_str: &str) -> Vec<IoDevice> {
                         speed_or_spec: res,
                         detail: String::new(),
                         is_hub: false,
+                        bsd_name: None,
+                        capacity_bytes: None,
+                        is_external: false,
                     });
                 }
             }
@@ -226,6 +738,9 @@ pub fn parse_sp_io_json(json_str: &str) -> Vec<IoDevice> {
                         speed_or_spec: spec,
                         detail: sr,
                         is_hub: false,
+                        bsd_name: None,
+                        capacity_bytes: None,
+                        is_external: false,
                     });
                 }
             }
@@ -259,6 +774,9 @@ pub fn parse_sp_io_json(json_str: &str) -> Vec<IoDevice> {
                     speed_or_spec: "Idle".to_string(),
                     detail: String::new(),
                     is_hub: false,
+                    bsd_name: None,
+                    capacity_bytes: None,
+                    is_external: false,
                 });
             } else {
                 for sub in items {
@@ -284,6 +802,9 @@ pub fn parse_sp_io_json(json_str: &str) -> Vec<IoDevice> {
                         speed_or_spec: speed,
                         detail: label.clone(),
                         is_hub: false,
+                        bsd_name: None,
+                        capacity_bytes: None,
+                        is_external: true,
                     });
                 }
             }
@@ -327,6 +848,9 @@ impl UsbBuilder {
             speed_or_spec: usb_speed_label(speed_code).to_string(),
             detail: detail_parts.join(" · "),
             is_hub,
+            bsd_name: None,
+            capacity_bytes: None,
+            is_external: false,
         })
     }
 }
@@ -464,6 +988,9 @@ fn scan_linux_usb() -> Vec<IoDevice> {
             speed_or_spec: speed,
             detail: String::new(),
             is_hub,
+            bsd_name: None,
+            capacity_bytes: None,
+            is_external: false,
         });
     }
     out
@@ -491,6 +1018,9 @@ fn scan_linux_drm() -> Vec<IoDevice> {
                 speed_or_spec: "Connected".to_string(),
                 detail: String::new(),
                 is_hub: false,
+                bsd_name: None,
+                capacity_bytes: None,
+                is_external: false,
             });
         }
     }
@@ -550,5 +1080,33 @@ mod tests {
         assert_eq!(devs[3].transport, "USB 3.0");
         assert_eq!(devs[4].kind, IoDeviceKind::Thunderbolt);
         assert!(!devs[4].connected);
+    }
+
+    #[test]
+    fn parses_nvme_smart_log_temp_health_and_tbw() {
+        let mut blob = vec![0u8; 256];
+        // Composite temperature: 318 K = 44.85 C
+        blob[1..=2].copy_from_slice(&318u16.to_le_bytes());
+        // Percentage used: 3% -> health 97%
+        blob[5] = 3;
+        // Data Units Read: 2_000_000 -> ~1.024 TB
+        blob[32..40].copy_from_slice(&2_000_000u64.to_le_bytes());
+        // Data Units Written: 4_000_000 -> ~2.048 TB
+        blob[48..56].copy_from_slice(&4_000_000u64.to_le_bytes());
+        // Power On Hours: 120
+        blob[128..136].copy_from_slice(&120u64.to_le_bytes());
+        // Sensor 1: 315 K = 41.85 C, Sensor 2: 328 K = 54.85 C
+        blob[200..=201].copy_from_slice(&315u16.to_le_bytes());
+        blob[202..=203].copy_from_slice(&328u16.to_le_bytes());
+
+        let s = parse_nvme_smart_log(&blob);
+        assert!((s.temp_c.unwrap() - 44.85).abs() < 0.1);
+        assert!((s.sensors_c[0].unwrap() - 41.85).abs() < 0.1);
+        assert!((s.sensors_c[1].unwrap() - 54.85).abs() < 0.1);
+        assert!(s.sensors_c[2].is_none());
+        assert_eq!(s.health_pct, Some(97));
+        assert!((s.read_tb.unwrap() - 1.024).abs() < 0.01);
+        assert!((s.written_tb.unwrap() - 2.048).abs() < 0.01);
+        assert_eq!(s.power_on_hours, Some(120));
     }
 }

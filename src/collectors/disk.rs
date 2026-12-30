@@ -1,7 +1,8 @@
 use crate::collectors::iokit::{
     cf_dict_get_bytes, cf_dict_get_i64, cf_dict_get_string, cf_dict_get_subdict,
-    for_each_service_properties,
+    for_each_service_entry, for_each_service_properties,
 };
+use crate::collectors::io_devices::read_nvme_smart_via_plugin;
 use crate::state::{DevJunkEntry, DiskMetrics, VolumeInfo};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
@@ -95,10 +96,10 @@ impl DiskCollector {
 fn read_ssd_health(iohid_ssd_temp: Option<f32>) -> SsdHealth {
     let mut h = SsdHealth::default();
 
-    // 1. Check NVMe / BlockStorageDevice registry properties for SMART status & log page
+    // 1. Check NVMe / BlockStorageDevice registry properties + official NVMeSMARTLib plugin
     for class_name in ["IOBlockStorageDevice", "IONVMeBlockStorageDevice", "AppleANS3NVMeController"]
     {
-        for_each_service_properties(class_name, |dict| {
+        for_each_service_entry(class_name, |entry, dict| {
             if h.smart_status.is_none() {
                 if let Some(s) = cf_dict_get_string(dict, "SMART Status") {
                     h.smart_status = Some(s);
@@ -106,24 +107,32 @@ fn read_ssd_health(iohid_ssd_temp: Option<f32>) -> SsdHealth {
                     h.smart_status = Some("Verified".to_string());
                 }
             }
-            if let Some(blob) = cf_dict_get_bytes(dict, "NVMeSMARTData") {
-                if blob.len() >= 64 {
-                    // NVMe Spec SMART / Health Information Log (Log Identifier 02h):
-                    // Bytes 1..=2: Composite Temperature (Kelvin, LE u16)
-                    let temp_k = u16::from_le_bytes([blob[1], blob[2]]);
-                    if temp_k > 273 && temp_k < 400 {
-                        h.temp_c = Some((temp_k as f32) - 273.15);
+            if h.health_pct.is_none() {
+                if let Some(blob) = cf_dict_get_bytes(dict, "NVMeSMARTData") {
+                    if blob.len() >= 64 {
+                        let temp_k = u16::from_le_bytes([blob[1], blob[2]]);
+                        if temp_k > 273 && temp_k < 400 {
+                            h.temp_c = Some((temp_k as f32) - 273.15);
+                        }
+                        h.health_pct = Some(100u8.saturating_sub(blob[5]));
+                        let mut raw_16 = [0u8; 16];
+                        raw_16.copy_from_slice(&blob[48..64]);
+                        let units = u128::from_le_bytes(raw_16);
+                        if units > 0 {
+                            h.tbw_tb = Some((units as f64) * 512_000.0 / 1_000_000_000_000.0);
+                        }
                     }
-                    // Byte 5: Percentage Used (0..=100+)
-                    let pct_used = blob[5];
-                    h.health_pct = Some(100u8.saturating_sub(pct_used));
-                    // Bytes 48..64: Data Units Written (128-bit LE, each unit = 1000 * 512 bytes)
-                    let mut raw_16 = [0u8; 16];
-                    raw_16.copy_from_slice(&blob[48..64]);
-                    let units = u128::from_le_bytes(raw_16);
-                    if units > 0 {
-                        let bytes = (units as f64) * 512_000.0;
-                        h.tbw_tb = Some(bytes / 1_000_000_000_000.0);
+                } else if cf_dict_get_subdict(dict, "IOCFPlugInTypes").is_some() {
+                    if let Some(smart) = read_nvme_smart_via_plugin(entry) {
+                        if let Some(t) = smart.temp_c {
+                            h.temp_c = Some(t);
+                        }
+                        if smart.health_pct.is_some() {
+                            h.health_pct = smart.health_pct;
+                        }
+                        if smart.written_tb.is_some() {
+                            h.tbw_tb = smart.written_tb;
+                        }
                     }
                 }
             }

@@ -592,6 +592,7 @@ pub struct BluetoothSnapshot {
 pub enum IoDeviceKind {
     Display,
     Audio,
+    Storage,
     Usb,
     Thunderbolt,
 }
@@ -603,6 +604,8 @@ impl IoDeviceKind {
             (Self::Display, false) => "Disp",
             (Self::Audio, true) => "音频",
             (Self::Audio, false) => "Audio",
+            (Self::Storage, true) => "硬盘",
+            (Self::Storage, false) => "SSD",
             (Self::Usb, true) => "USB",
             (Self::Usb, false) => "USB",
             (Self::Thunderbolt, true) => "雷电",
@@ -621,11 +624,142 @@ pub struct IoDevice {
     pub speed_or_spec: String,
     pub detail: String,
     pub is_hub: bool,
+    /// Optional BSD disk identifier (e.g. `"disk4"`) for per-drive live throughput/SMART monitoring.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bsd_name: Option<String>,
+    /// Optional capacity in bytes for storage devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity_bytes: Option<u64>,
+    /// True when the storage device is attached externally (USB/TB/PCIe enclosure).
+    pub is_external: bool,
+}
+
+impl IoDevice {
+    /// Returns true only for devices that expose real throughput telemetry:
+    /// storage drives (IOBlockStorageDriver), Thunderbolt/USB4 buses (hot-plug enclosures),
+    /// or USB Ethernet adapters (`en*` interface RX/TX).
+    pub fn supports_throughput_monitor(&self) -> bool {
+        match self.kind {
+            IoDeviceKind::Storage | IoDeviceKind::Thunderbolt => true,
+            IoDeviceKind::Usb => {
+                let lower = self.name.to_ascii_lowercase();
+                lower.contains("ax88179")
+                    || lower.contains("ethernet")
+                    || lower.contains("rtl815")
+                    || lower.contains("lan")
+            }
+            IoDeviceKind::Display | IoDeviceKind::Audio => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct IoDevicesSnapshot {
     pub devices: Vec<IoDevice>,
+}
+
+/// Parsed NVMe SMART / Health Information Log (Log Identifier 02h) for internal & TB/USB4 drives.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NvmeSmartInfo {
+    pub temp_c: Option<f32>,
+    /// Optional NVMe Temperature Sensors 1..=8 (bytes 200..=215).
+    pub sensors_c: [Option<f32>; 8],
+    pub health_pct: Option<u8>,
+    pub read_tb: Option<f64>,
+    pub written_tb: Option<f64>,
+    pub power_on_hours: Option<u64>,
+}
+
+/// Raw cumulative counters from a single `IOBlockStorageDriver` instance.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BlockDeviceRawStats {
+    pub bsd_name: String,
+    pub product_name: String,
+    pub vendor_name: Option<String>,
+    pub firmware_rev: Option<String>,
+    pub serial_number: Option<String>,
+    pub interconnect: String,
+    pub is_external: bool,
+    pub capacity_bytes: u64,
+    pub bytes_read: u64,
+    pub bytes_write: u64,
+    pub ops_read: u64,
+    pub ops_write: u64,
+    pub total_time_read_ns: u64,
+    pub total_time_write_ns: u64,
+    pub errors_read: u64,
+    pub errors_write: u64,
+    pub retries_read: u64,
+    pub retries_write: u64,
+    pub smart: NvmeSmartInfo,
+}
+
+/// Live computed telemetry snapshot shown in the per-device I/O monitor view.
+#[derive(Debug, Clone)]
+pub struct IoMonitorViewData {
+    pub device_name: String,
+    pub vendor_name: Option<String>,
+    pub firmware_rev: Option<String>,
+    pub serial_number: Option<String>,
+    pub kind_label: String,
+    pub transport: String,
+    pub link_spec: String,
+    pub bsd_name: Option<String>,
+    pub is_external: bool,
+    pub capacity_bytes: Option<u64>,
+    pub is_waiting_for_device: bool,
+    pub is_network_fallback: bool,
+    pub read_bps: f64,
+    pub write_bps: f64,
+    pub peak_read_bps: f64,
+    pub peak_write_bps: f64,
+    pub total_read_bytes: u64,
+    pub total_write_bytes: u64,
+    pub read_iops: f64,
+    pub write_iops: f64,
+    pub avg_read_us: Option<f64>,
+    pub avg_write_us: Option<f64>,
+    pub errors: u64,
+    pub retries: u64,
+    pub smart: NvmeSmartInfo,
+    pub system_power_w: Option<f32>,
+    pub internal_ssd_power_w: Option<f32>,
+    pub history_ordered: [(f64, f64); HISTORY_LEN],
+}
+
+impl Default for IoMonitorViewData {
+    fn default() -> Self {
+        Self {
+            device_name: String::new(),
+            vendor_name: None,
+            firmware_rev: None,
+            serial_number: None,
+            kind_label: String::new(),
+            transport: String::new(),
+            link_spec: String::new(),
+            bsd_name: None,
+            is_external: false,
+            capacity_bytes: None,
+            is_waiting_for_device: false,
+            is_network_fallback: false,
+            read_bps: 0.0,
+            write_bps: 0.0,
+            peak_read_bps: 0.0,
+            peak_write_bps: 0.0,
+            total_read_bytes: 0,
+            total_write_bytes: 0,
+            read_iops: 0.0,
+            write_iops: 0.0,
+            avg_read_us: None,
+            avg_write_us: None,
+            errors: 0,
+            retries: 0,
+            smart: NvmeSmartInfo::default(),
+            system_power_w: None,
+            internal_ssd_power_w: None,
+            history_ordered: [(0.0, 0.0); HISTORY_LEN],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
