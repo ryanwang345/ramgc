@@ -132,7 +132,7 @@ pub fn scan_home_network_topology(local_ip: &str, primary_iface: &str) -> HomeNe
         }
     }
     if let (Some(gw), Some(ms)) = (&gw_opt, gw_probe_rtt) {
-        rtt_by_ip.entry(gw.clone()).or_insert(ms);
+        rtt_by_ip.insert(gw.clone(), ms);
     }
 
     let mut all_ips: BTreeSet<String> = BTreeSet::new();

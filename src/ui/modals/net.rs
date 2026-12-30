@@ -3000,7 +3000,7 @@ fn render_topology_tab(
     hits: &mut HitMap,
 ) {
     let hdr_h = if narrow { 4 } else { 3 };
-    let insp_h = if narrow { 7 } else { 6 };
+    let insp_h = if narrow { 7 } else { 7 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -3173,8 +3173,9 @@ fn render_topology_hub_desktop(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // Top tier: Internet + Gateway Hub
-            Constraint::Length(1), // Bus connector line
-            Constraint::Min(3),    // Bottom tier: LAN leaf grid
+            Constraint::Length(1), // Vertical trunk from Gateway Hub
+            Constraint::Length(1), // Horizontal distribution bus
+            Constraint::Min(4),    // Bottom tier: LAN leaf grid
         ])
         .split(area);
 
@@ -3249,11 +3250,18 @@ fn render_topology_hub_desktop(
         } else {
             gw.mac.clone()
         };
+        let gw_rtt_col = match gw.rtt_ms {
+            Some(ms) if ms <= 25.0 => theme.green,
+            Some(ms) if ms <= 80.0 => theme.amber,
+            Some(_) => theme.red,
+            None => theme.text_muted,
+        };
         f.render_widget(
             Paragraph::new(Line::from(vec![
+                Span::styled("● ", Style::default().fg(gw_rtt_col)),
                 Span::styled(&gw.ip, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
                 Span::styled(format!("  {}  ", gw_mac), Style::default().fg(theme.text_muted)),
-                Span::styled(format_topo_rtt(gw.rtt_ms), Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
+                Span::styled(format_topo_rtt(gw.rtt_ms), Style::default().fg(gw_rtt_col).add_modifier(Modifier::BOLD)),
             ])),
             gwi,
         );
@@ -3270,32 +3278,67 @@ fn render_topology_hub_desktop(
         f.render_widget(Paragraph::new(gw_ip), gwi);
     }
 
-    // Horizontal Distribution Bus Connector
-    let cols_per_row: usize = if v_chunks[2].width >= 96 && leaf_indices.len() >= 3 {
+    // Vertical trunk directly beneath the Gateway Hub box center
+    let gw_center_rel = (top_cols[2].x + top_cols[2].width / 2).saturating_sub(area.x) as usize;
+    let bus_w = v_chunks[2].width as usize;
+    let trunk_idx = gw_center_rel.min(bus_w.saturating_sub(1));
+    let mut trunk_chars = vec![' '; bus_w.max(1)];
+    if bus_w > 0 {
+        trunk_chars[trunk_idx] = '│';
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            trunk_chars.into_iter().collect::<String>(),
+            Style::default().fg(theme.blue),
+        ))),
+        v_chunks[1],
+    );
+
+    // Horizontal Distribution Bus Connector aligned to column centers
+    let cols_per_row: usize = if v_chunks[3].width >= 96 && leaf_indices.len() >= 3 {
         3
     } else if leaf_indices.len() >= 2 {
         2
     } else {
         1
     };
-    let bus_w = v_chunks[1].width as usize;
-    let mut bus_chars = vec!['─'; bus_w.max(1)];
-    if bus_w >= 6 {
-        bus_chars[0] = '┌';
-        bus_chars[bus_w - 1] = '┐';
-        bus_chars[bus_w / 2] = '┴';
-        if cols_per_row == 3 {
-            bus_chars[bus_w / 6] = '┬';
-            bus_chars[bus_w * 5 / 6] = '┬';
-        } else if cols_per_row == 2 {
-            bus_chars[bus_w / 4] = '┬';
-            bus_chars[bus_w * 3 / 4] = '┬';
+    let col_centers: Vec<usize> = (0..cols_per_row)
+        .map(|c| (bus_w * (2 * c + 1) / (2 * cols_per_row)).min(bus_w.saturating_sub(1)))
+        .collect();
+    let min_x = col_centers.iter().copied().min().unwrap_or(0).min(trunk_idx);
+    let max_x = col_centers.iter().copied().max().unwrap_or(0).max(trunk_idx);
+    let mut bus_chars = vec![' '; bus_w.max(1)];
+    for x in min_x..=max_x {
+        if x < bus_chars.len() {
+            bus_chars[x] = '─';
         }
+    }
+    for &cx in &col_centers {
+        if cx < bus_chars.len() {
+            bus_chars[cx] = if cx == min_x && cx != trunk_idx {
+                '┌'
+            } else if cx == max_x && cx != trunk_idx {
+                '┐'
+            } else {
+                '┬'
+            };
+        }
+    }
+    if trunk_idx < bus_chars.len() {
+        bus_chars[trunk_idx] = if col_centers.contains(&trunk_idx) {
+            '┼'
+        } else if trunk_idx == max_x {
+            '┘'
+        } else if trunk_idx == min_x {
+            '└'
+        } else {
+            '┴'
+        };
     }
     let bus_line: String = bus_chars.into_iter().collect();
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(bus_line, Style::default().fg(theme.border)))),
-        v_chunks[1],
+        Paragraph::new(Line::from(Span::styled(bus_line, Style::default().fg(theme.blue)))),
+        v_chunks[2],
     );
 
     // Leaf Node Cards Grid
@@ -3305,14 +3348,22 @@ fn render_topology_hub_desktop(
                 if zh { "未发现其他局域网终端设备。" } else { "No other LAN devices detected." },
                 Style::default().fg(theme.text_muted),
             ))),
-            v_chunks[2],
+            v_chunks[3],
         );
         return;
     }
 
     let row_count = leaf_indices.len().div_ceil(cols_per_row);
-    let card_h: u16 = if v_chunks[2].height >= (row_count as u16) * 4 { 4 } else { 3 };
-    let visible_rows = (v_chunks[2].height / card_h).max(1) as usize;
+    let card_h: u16 = if v_chunks[3].height >= (row_count as u16) * 6 {
+        6
+    } else if v_chunks[3].height >= (row_count as u16) * 5 {
+        5
+    } else if v_chunks[3].height >= (row_count as u16) * 4 {
+        4
+    } else {
+        3
+    };
+    let visible_rows = (v_chunks[3].height / card_h).max(1) as usize;
     let sel_leaf_pos = leaf_indices.iter().position(|&i| i == selected_idx).unwrap_or(0);
     let sel_row = sel_leaf_pos / cols_per_row;
     let start_row = sel_row.saturating_sub(visible_rows.saturating_sub(1));
@@ -3323,7 +3374,7 @@ fn render_topology_hub_desktop(
     let grid_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints(row_constraints)
-        .split(v_chunks[2]);
+        .split(v_chunks[3]);
 
     for (r_vis, &row_rect) in grid_rows.iter().enumerate() {
         let abs_row = start_row + r_vis;
@@ -3351,6 +3402,12 @@ fn render_topology_hub_desktop(
 
             let name = topo_node_display_name(node, zh);
             let rtt_s = format_topo_rtt(node.rtt_ms);
+            let rtt_col = match node.rtt_ms {
+                Some(ms) if ms <= 15.0 => theme.green,
+                Some(ms) if ms <= 60.0 => theme.amber,
+                Some(_) => theme.red,
+                None => theme.text_muted,
+            };
             let inner_w = card_rect.width.saturating_sub(4) as usize;
             let max_name = inner_w.saturating_sub(rtt_s.len() + 3);
             let card_title = format!(
@@ -3368,48 +3425,68 @@ fn render_topology_hub_desktop(
                 ))
                 .borders(Borders::ALL)
                 .border_type(if is_sel { BorderType::Thick } else { BorderType::Rounded })
-                .border_style(Style::default().fg(border_col));
+                .border_style(Style::default().fg(border_col))
+                .padding(Padding::horizontal(1));
             let inner = block.inner(card_rect);
             f.render_widget(block, card_rect);
 
             let line1 = Line::from(vec![
+                Span::styled("● ", Style::default().fg(rtt_col)),
                 Span::styled(
                     &node.ip,
                     Style::default()
                         .fg(theme.text_primary)
-                        .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" · ", Style::default().fg(theme.text_muted)),
-                Span::styled(node.role.label(zh), Style::default().fg(rc)),
-                Span::styled(format!("  {}", rtt_s), Style::default().fg(theme.green)),
+                Span::styled("  ", Style::default()),
+                Span::styled(rtt_s, Style::default().fg(rtt_col).add_modifier(Modifier::BOLD)),
             ]);
 
-            let svc_summary = if !node.open_ports.is_empty() {
+            let line2 = Line::from(vec![
+                Span::styled(node.role.label(zh), Style::default().fg(rc)),
+                Span::styled(" · ", Style::default().fg(theme.text_muted)),
+                Span::styled(&node.discovery_source, Style::default().fg(theme.text_muted)),
+            ]);
+
+            let mdns_line = if !node.mdns_services.is_empty() {
+                node.mdns_services.iter().take(2).cloned().collect::<Vec<_>>().join(" · ")
+            } else if node.mac != "-" {
+                format!("MAC {}", node.mac)
+            } else {
+                if zh { "静默/隐私设备" } else { "Silent/Private" }.to_string()
+            };
+
+            let port_line = if !node.open_ports.is_empty() {
                 let ports: Vec<String> = node
                     .open_ports
                     .iter()
                     .take(3)
-                    .map(|p| format!(":{}", p.port))
+                    .map(|p| format!(":{} {}", p.port, p.label))
                     .collect();
                 let extra = node.open_ports.len().saturating_sub(3);
                 if extra > 0 {
-                    format!("{} +{}", ports.join(" "), extra)
+                    format!("{} +{}", ports.join("  "), extra)
                 } else {
-                    ports.join(" ")
+                    ports.join("  ")
                 }
-            } else if !node.mdns_services.is_empty() {
-                node.mdns_services.iter().take(2).cloned().collect::<Vec<_>>().join(" · ")
-            } else if node.mac != "-" {
-                node.mac.clone()
             } else {
-                node.discovery_source.clone()
+                if zh { "无开放常见端口" } else { "No open common ports" }.to_string()
             };
 
             let mut lines = vec![line1];
             if inner.height >= 2 {
+                lines.push(line2);
+            }
+            if inner.height >= 3 {
                 lines.push(Line::from(Span::styled(
-                    truncate_to_width(&svc_summary, inner.width),
-                    Style::default().fg(theme.text_muted),
+                    truncate_to_width(&mdns_line, inner.width),
+                    Style::default().fg(theme.blue),
+                )));
+            }
+            if inner.height >= 4 {
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width(&port_line, inner.width),
+                    Style::default().fg(theme.amber),
                 )));
             }
             f.render_widget(Paragraph::new(lines), inner);
@@ -3537,8 +3614,8 @@ fn render_topology_inspector(
         node.mdns_services.join(", ")
     };
 
-    let lines = if narrow {
-        vec![
+    if narrow {
+        let lines = vec![
             Line::from(vec![
                 Span::styled(format!("{} ", node.role.icon()), Style::default().fg(rc)),
                 Span::styled(&node.ip, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
@@ -3546,7 +3623,7 @@ fn render_topology_inspector(
                 Span::styled(format_topo_rtt(node.rtt_ms), Style::default().fg(theme.green)),
             ]),
             Line::from(vec![
-                Span::styled(if zh { "MAC: " } else { "MAC: " }, Style::default().fg(theme.text_muted)),
+                Span::styled("MAC: ", Style::default().fg(theme.text_muted)),
                 Span::styled(
                     truncate_to_width(mac_lbl, inner.width.saturating_sub(6)),
                     Style::default().fg(theme.text_primary),
@@ -3563,30 +3640,67 @@ fn render_topology_inspector(
                 Span::styled(if zh { "端口: " } else { "Ports: " }, Style::default().fg(theme.text_muted)),
                 Span::styled(ports_text, Style::default().fg(theme.amber)),
             ]),
-        ]
+        ];
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
     } else {
-        vec![
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+            .split(inner);
+
+        let left_lines = vec![
             Line::from(vec![
                 Span::styled(format!("{} ", node.role.icon()), Style::default().fg(rc)),
                 Span::styled(node.role.label(zh), Style::default().fg(rc).add_modifier(Modifier::BOLD)),
                 Span::styled("  │  ", Style::default().fg(theme.border)),
                 Span::styled(&node.ip, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
-                Span::styled(format!(" ({})  ", host_lbl), Style::default().fg(theme.teal)),
-                Span::styled(format!("RTT {}  ", format_topo_rtt(node.rtt_ms)), Style::default().fg(theme.green)),
-                Span::styled(format!("[{}]", node.discovery_source), Style::default().fg(theme.text_muted)),
             ]),
             Line::from(vec![
-                Span::styled(if zh { "硬件 MAC: " } else { "MAC: " }, Style::default().fg(theme.text_muted)),
-                Span::styled(mac_lbl, Style::default().fg(theme.text_primary)),
-                Span::styled("  │  mDNS: ", Style::default().fg(theme.text_muted)),
-                Span::styled(mdns_text, Style::default().fg(theme.blue)),
+                Span::styled(if zh { "主机名: " } else { "Host: " }, Style::default().fg(theme.text_muted)),
+                Span::styled(host_lbl, Style::default().fg(theme.teal)),
+                Span::styled(format!("  ·  RTT {}", format_topo_rtt(node.rtt_ms)), Style::default().fg(theme.green)),
             ]),
             Line::from(vec![
-                Span::styled(if zh { "开放端口: " } else { "Ports: " }, Style::default().fg(theme.text_muted)),
-                Span::styled(ports_text, Style::default().fg(theme.amber)),
+                Span::styled("MAC: ", Style::default().fg(theme.text_muted)),
+                Span::styled(truncate_to_width(mac_lbl, cols[0].width.saturating_sub(6)), Style::default().fg(theme.text_primary)),
             ]),
-        ]
-    };
+            Line::from(vec![
+                Span::styled(if zh { "探测源: " } else { "Source: " }, Style::default().fg(theme.text_muted)),
+                Span::styled(&node.discovery_source, Style::default().fg(theme.text_muted)),
+            ]),
+        ];
+        f.render_widget(Paragraph::new(left_lines), cols[0]);
 
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+        let mut right_lines = vec![Line::from(vec![
+            Span::styled("mDNS: ", Style::default().fg(theme.text_muted)),
+            Span::styled(
+                truncate_to_width(&mdns_text, cols[1].width.saturating_sub(7)),
+                Style::default().fg(theme.blue),
+            ),
+        ])];
+        if node.open_ports.is_empty() {
+            right_lines.push(Line::from(Span::styled(
+                if zh { "开放端口: 无常见开放 TCP 服务" } else { "Ports: No common open TCP services" },
+                Style::default().fg(theme.text_muted),
+            )));
+        } else {
+            for p in node.open_ports.iter().take(4) {
+                let desc = match &p.detail {
+                    Some(d) => format!(" {} · {}", p.label, d),
+                    None => format!(" {}", p.label),
+                };
+                right_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(":{}", p.port),
+                        Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        truncate_to_width(&desc, cols[1].width.saturating_sub(7)),
+                        Style::default().fg(theme.text_primary),
+                    ),
+                ]));
+            }
+        }
+        f.render_widget(Paragraph::new(right_lines), cols[1]);
+    }
 }
