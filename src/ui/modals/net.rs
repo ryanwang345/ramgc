@@ -228,16 +228,56 @@ pub fn render_net_modal(
             ActionButton { key: "[r]", label: "Refresh", key_color: theme.teal, action: UiAction::NetRefresh },
             ActionButton { key: "[Esc]", label: "Close", key_color: theme.blue, action: UiAction::CloseModal },
         ],
-        (NetModalTab::IoDevices, true, n) if ctx.io_monitor.is_some() => vec![
-            ActionButton { key: "[z]", label: if n { "清峰" } else { "清零峰值" }, key_color: theme.amber, action: UiAction::IoResetPeak },
-            ActionButton { key: "[r]", label: "刷新", key_color: theme.teal, action: UiAction::NetRefresh },
-            ActionButton { key: "[Esc]", label: if n { "返回" } else { "返回列表" }, key_color: theme.blue, action: UiAction::IoCloseMonitor },
-        ],
-        (NetModalTab::IoDevices, false, n) if ctx.io_monitor.is_some() => vec![
-            ActionButton { key: "[z]", label: if n { "Zero" } else { "Reset Peak" }, key_color: theme.amber, action: UiAction::IoResetPeak },
-            ActionButton { key: "[r]", label: "Refresh", key_color: theme.teal, action: UiAction::NetRefresh },
-            ActionButton { key: "[Esc]", label: "Back", key_color: theme.blue, action: UiAction::IoCloseMonitor },
-        ],
+        (NetModalTab::IoDevices, true, n) if ctx.io_monitor.is_some() => {
+            let show_layout = ctx.io_monitor.map(|m| m.show_layout).unwrap_or(false);
+            let can_layout = ctx.io_monitor.map(|m| m.bsd_name.is_some()).unwrap_or(false);
+            let mut v = Vec::new();
+            if can_layout {
+                v.push(ActionButton {
+                    key: "[p]",
+                    label: if show_layout {
+                        if n { "速率" } else { "实时速率波形" }
+                    } else if n {
+                        "组成"
+                    } else {
+                        "硬盘组成与分区"
+                    },
+                    key_color: theme.green,
+                    action: UiAction::IoToggleLayout,
+                });
+            }
+            if !show_layout {
+                v.push(ActionButton { key: "[z]", label: if n { "清峰" } else { "清零峰值" }, key_color: theme.amber, action: UiAction::IoResetPeak });
+            }
+            v.push(ActionButton { key: "[r]", label: "刷新", key_color: theme.teal, action: UiAction::NetRefresh });
+            v.push(ActionButton { key: "[Esc]", label: if n { "返回" } else { "返回列表" }, key_color: theme.blue, action: UiAction::IoCloseMonitor });
+            v
+        }
+        (NetModalTab::IoDevices, false, n) if ctx.io_monitor.is_some() => {
+            let show_layout = ctx.io_monitor.map(|m| m.show_layout).unwrap_or(false);
+            let can_layout = ctx.io_monitor.map(|m| m.bsd_name.is_some()).unwrap_or(false);
+            let mut v = Vec::new();
+            if can_layout {
+                v.push(ActionButton {
+                    key: "[p]",
+                    label: if show_layout {
+                        if n { "Rate" } else { "Live Rate" }
+                    } else if n {
+                        "Layout"
+                    } else {
+                        "Drive Layout"
+                    },
+                    key_color: theme.green,
+                    action: UiAction::IoToggleLayout,
+                });
+            }
+            if !show_layout {
+                v.push(ActionButton { key: "[z]", label: if n { "Zero" } else { "Reset Peak" }, key_color: theme.amber, action: UiAction::IoResetPeak });
+            }
+            v.push(ActionButton { key: "[r]", label: "Refresh", key_color: theme.teal, action: UiAction::NetRefresh });
+            v.push(ActionButton { key: "[Esc]", label: "Back", key_color: theme.blue, action: UiAction::IoCloseMonitor });
+            v
+        }
         (NetModalTab::IoDevices, true, n) if selected_io_monitorable => vec![
             ActionButton {
                 key: "[Enter]",
@@ -1585,27 +1625,38 @@ fn render_throughput_subchart(
 
     let net_data = history.net_ordered();
     let canvas_area = vrows[1];
-    if !compact && canvas_area.width >= 18 && canvas_area.height >= 2 {
-        let rail_w = 5u16;
-        let lr = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(8), Constraint::Length(rail_w)])
-            .split(canvas_area);
-        f.render_widget(
-            DualSeriesBrailleChart {
-                data: &net_data,
-                min_scale: 16.0 * 1024.0,
-                visible_floor: 128.0,
-                primary_color: theme.blue,
-                secondary_color: theme.teal,
-                bg: theme.chart_bg,
-                gridline: theme.gridline,
+    let mirrored_scale = nice_io_scale(peak);
+    if !compact && canvas_area.width >= 20 && canvas_area.height >= 3 {
+        let y_axis_w: u16 = if canvas_area.width >= 30 { 7 } else { 0 };
+        let plot_rect = Rect {
+            x: canvas_area.x + y_axis_w,
+            y: canvas_area.y,
+            width: canvas_area.width.saturating_sub(y_axis_w),
+            height: canvas_area.height,
+        };
+        let rx_lbl = if zh { "下载 RX" } else { "RX DOWN" };
+        let tx_lbl = if zh { "上传 TX" } else { "TX UP" };
+        render_mirrored_io_area_chart(
+            f,
+            plot_rect,
+            Rect {
+                x: canvas_area.x,
+                y: canvas_area.y,
+                width: y_axis_w,
+                height: canvas_area.height,
             },
-            lr[0],
+            &net_data,
+            mirrored_scale,
+            theme.blue,
+            theme.amber,
+            theme.chart_bg,
+            theme.gridline,
+            theme.text_muted,
+            rx_lbl,
+            tx_lbl,
+            snap.net.down_bytes_per_sec,
+            snap.net.up_bytes_per_sec,
         );
-        let top_t = format_rate_short(peak);
-        let mid_t = format_rate_short(peak * 0.5);
-        render_y_scale_rail(f, lr[1], &top_t, &mid_t, "0", theme);
     } else {
         f.render_widget(
             DualSeriesBrailleChart {
@@ -1613,7 +1664,7 @@ fn render_throughput_subchart(
                 min_scale: 16.0 * 1024.0,
                 visible_floor: 128.0,
                 primary_color: theme.blue,
-                secondary_color: theme.teal,
+                secondary_color: theme.amber,
                 bg: theme.chart_bg,
                 gridline: theme.gridline,
             },
@@ -1628,7 +1679,7 @@ fn render_throughput_subchart(
                 format_rate(snap.net.down_bytes_per_sec),
                 Style::default().fg(theme.text_primary),
             ),
-            Span::styled("  ■↑ ", Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
+            Span::styled("  ■↑ ", Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
             Span::styled(
                 format_rate(snap.net.up_bytes_per_sec),
                 Style::default().fg(theme.text_primary),
@@ -1976,11 +2027,11 @@ fn render_ports_tab(
     };
     let chart_h = if area.height >= 26 {
         if ctx.chart_expanded {
-            (area.height / 2).max(9)
-        } else if area.height >= 34 {
-            10
+            (area.height * 60 / 100).clamp(16, 26)
+        } else if area.height >= 32 {
+            (area.height * 46 / 100).clamp(14, 20)
         } else {
-            8
+            11
         }
     } else {
         0
@@ -2789,6 +2840,11 @@ fn render_io_devices_tab(
     theme: &Theme,
     hits: &mut HitMap,
 ) {
+    if let Some(mon) = ctx.io_monitor {
+        render_io_monitor_view(f, area, snap, mon, narrow, zh, theme);
+        return;
+    }
+
     let summary_h = 3u16;
     let detail_h = if area.height >= 16 { 4 } else { 0 };
     let chunks = Layout::default()
@@ -2838,11 +2894,6 @@ fn render_io_devices_tab(
     let tb_active = io.devices.iter().filter(|d| d.kind == IoDeviceKind::Thunderbolt && d.connected).count();
     let tb_total = io.devices.iter().filter(|d| d.kind == IoDeviceKind::Thunderbolt).count();
     let eth_up = snap.net.interfaces.iter().filter(|i| i.is_up && i.name.starts_with("en")).count();
-
-    if let Some(mon) = ctx.io_monitor {
-        render_io_monitor_view(f, area, mon, narrow, zh, theme);
-        return;
-    }
 
     let sum_line = if zh {
         Line::from(vec![
@@ -3082,6 +3133,7 @@ fn format_io_latency_us(us_opt: Option<f64>) -> String {
 fn render_io_monitor_view(
     f: &mut Frame,
     area: Rect,
+    snap: &SystemSnapshot,
     mon: &IoMonitorViewData,
     narrow: bool,
     zh: bool,
@@ -3118,7 +3170,7 @@ fn render_io_monitor_view(
     } else if mon.bsd_name.is_some() {
         (theme.green, if zh { "实时采集 (IOKit)" } else { "Live IOKit" })
     } else {
-        (theme.text_muted, if zh { "仅规格/整机功耗参考" } else { "Spec / Sys Power Ref" })
+        (theme.text_muted, if zh { "仅规格参考" } else { "Spec Reference" })
     };
     let bsd_lbl = mon.bsd_name.as_deref().unwrap_or("-");
     let cap_lbl = mon
@@ -3190,7 +3242,17 @@ fn render_io_monitor_view(
     };
     f.render_widget(Paragraph::new(hdr_lines), hi);
 
-    // 2. Three KPI Cards: Speed/IOPS, Temperature/SMART, Power Reference
+    // 2. Body: Live Telemetry KPIs + Waveform OR Full Drive Anatomy / Partition Tree
+    if mon.show_layout && mon.bsd_name.is_some() {
+        let lower_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(6)])
+            .split(chunks[1].union(chunks[2]));
+        render_io_drive_layout_view(f, lower_chunks[0], snap, mon, narrow, zh, theme);
+        return;
+    }
+
+    // Three KPI Cards: Speed/IOPS, Temperature/SMART, Power Reference
     let kpi_rects = if narrow {
         Layout::default()
             .direction(Direction::Vertical)
@@ -3470,7 +3532,7 @@ fn render_io_monitor_view(
     };
     f.render_widget(Paragraph::new(temp_lines), ti);
 
-    // KPI 3: Power Reference (System PSTR + Internal SSD PH*R)
+    // KPI 3: Power Reference (Internal SSD PH*R)
     let pwr_block = Block::default()
         .title(Span::styled(
             if zh { " 功耗参考 (SMC) " } else { " Power Ref (SMC) " },
@@ -3483,75 +3545,68 @@ fn render_io_monitor_view(
     let pi = pwr_block.inner(kpi_rects[2]);
     f.render_widget(pwr_block, kpi_rects[2]);
 
-    let sys_w_s = mon
-        .system_power_w
-        .map(|w| format!("{:.2}W", w))
-        .unwrap_or_else(|| "-".to_string());
     let int_w_s = mon
         .internal_ssd_power_w
         .map(|w| format!("{:.2}W", w))
         .unwrap_or_else(|| "-".to_string());
 
-    let ssd_share_str = match (mon.internal_ssd_power_w, mon.system_power_w) {
-        (Some(s), Some(sys)) if sys > 0.1 => format!("{:.1}%", (s / sys * 100.0).clamp(0.0, 100.0)),
-        _ => "-".to_string(),
-    };
     let pwr_lines = if narrow {
         vec![Line::from(vec![
-            Span::styled(if zh { "整机 " } else { "Sys " }, Style::default().fg(theme.text_muted)),
-            Span::styled(sys_w_s, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
-            Span::styled(if zh { "  内置 " } else { "  Int " }, Style::default().fg(theme.text_muted)),
+            Span::styled(if zh { "内置SSD " } else { "Int SSD " }, Style::default().fg(theme.text_muted)),
             Span::styled(int_w_s, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
         ])]
     } else {
         vec![
             Line::from(vec![
-                Span::styled(if zh { "整机功耗  " } else { "System    " }, Style::default().fg(theme.text_muted)),
-                Span::styled(sys_w_s, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
-            ]),
-            Line::from(vec![
                 Span::styled(if zh { "内置SSD   " } else { "Int SSD   " }, Style::default().fg(theme.text_muted)),
                 Span::styled(int_w_s, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("  ({})", ssd_share_str), Style::default().fg(theme.text_muted)),
             ]),
             Line::from(vec![
                 Span::styled(if zh { "采样源    " } else { "Source    " }, Style::default().fg(theme.text_muted)),
-                Span::styled("AppleSMC PSTR / PH*R", Style::default().fg(theme.teal)),
+                Span::styled("SMC PH*R", Style::default().fg(theme.teal)),
             ]),
-            Line::from(Span::styled(
-                truncate_to_width(
-                    if zh { "外置单口瓦数需接 USB-C 功率计" } else { "Port W needs USB-C meter" },
-                    pi.width,
-                ),
-                Style::default().fg(theme.text_muted),
-            )),
         ]
     };
     f.render_widget(Paragraph::new(pwr_lines), pi);
 
-    // 3. Live Dual-Series Braille Throughput Waveform Chart
+    // 3. Mirrored Dual-Channel Solid Braille Area Chart (btop / Activity Monitor style)
+    //    Upper half: Read (upwards, Blue/Teal) | Zero baseline | Lower half: Write (downwards, Amber)
     let peak_any = mon
         .history_ordered
         .iter()
         .fold(0.0f64, |m, &(r, w)| m.max(r).max(w))
         .max(mon.read_bps)
         .max(mon.write_bps);
-    let chart_scale = (peak_any * 1.15).max(10.0 * 1024.0 * 1024.0);
+    let chart_scale = nice_io_scale(peak_any);
+    let r_lbl = if mon.is_network_fallback {
+        "RX"
+    } else if zh {
+        "读取 READ"
+    } else {
+        "READ"
+    };
+    let w_lbl = if mon.is_network_fallback {
+        "TX"
+    } else if zh {
+        "写入 WRITE"
+    } else {
+        "WRITE"
+    };
 
     let chart_block = Block::default()
         .title(Span::styled(
             if zh {
                 format!(
-                    " 实时吞吐波形 (蓝=读↓ · 橙=写↑ · 量程 {}) ",
+                    " 实时吞吐波形  ▲蓝=读(R)  │  ▼橙=写(W)  ·  量程 ±{} ",
                     format_rate_short(chart_scale)
                 )
             } else {
                 format!(
-                    " Live Throughput (Blue=Read · Amber=Write · Scale {}) ",
+                    " Live Throughput  ▲Blue=Read(R)  │  ▼Amber=Write(W)  ·  Scale ±{} ",
                     format_rate_short(chart_scale)
                 )
             },
-            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -3561,74 +3616,1017 @@ fn render_io_monitor_view(
     f.render_widget(chart_block, chunks[2]);
 
     if ci.width > 0 && ci.height > 0 {
-        let chart_split = if ci.height >= 4 {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(3), Constraint::Length(1)])
-                .split(ci)
+        let footer_h: u16 = if ci.height >= 6 {
+            2
+        } else if ci.height >= 4 {
+            1
         } else {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(0)])
-                .split(ci)
+            0
         };
-        let plot_area = chart_split[0];
-        f.render_widget(
-            DualSeriesBrailleChart {
-                data: &mon.history_ordered,
-                min_scale: chart_scale,
-                visible_floor: 0.0,
-                primary_color: theme.blue,
-                secondary_color: theme.amber,
-                bg: theme.modal_bg,
-                gridline: theme.border,
+        let plot_h = ci.height.saturating_sub(footer_h);
+        let y_axis_w: u16 = if narrow || ci.width < 28 { 0 } else { 8 };
+        let plot_rect = Rect {
+            x: ci.x + y_axis_w,
+            y: ci.y,
+            width: ci.width.saturating_sub(y_axis_w),
+            height: plot_h,
+        };
+
+        render_mirrored_io_area_chart(
+            f,
+            plot_rect,
+            Rect {
+                x: ci.x,
+                y: ci.y,
+                width: y_axis_w,
+                height: plot_h,
             },
-            plot_area,
+            &mon.history_ordered,
+            chart_scale,
+            theme.blue,
+            theme.amber,
+            theme.modal_bg,
+            theme.border,
+            theme.text_muted,
+            r_lbl,
+            w_lbl,
+            mon.read_bps,
+            mon.write_bps,
         );
-        if chart_split[1].height == 1 {
-            let legend = if mon.is_network_fallback {
+
+        // Time axis strip
+        if footer_h >= 2 {
+            let axis_y = ci.y + plot_h;
+            let aw = plot_rect.width as usize;
+            let mut axis_chars = vec![' '; aw];
+            let put = |buf: &mut [char], pos: usize, text: &str| {
+                for (i, ch) in text.chars().enumerate() {
+                    if pos + i < buf.len() {
+                        buf[pos + i] = ch;
+                    }
+                }
+            };
+            if aw >= 18 {
+                let now_lbl = if zh { "现在" } else { "now" };
+                put(&mut axis_chars, 0, "-60s");
+                put(&mut axis_chars, aw / 2 - 2, "-30s");
+                put(&mut axis_chars, aw.saturating_sub(now_lbl.len() + 2), now_lbl);
+            }
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    axis_chars.into_iter().collect::<String>(),
+                    Style::default().fg(theme.text_muted),
+                ))),
+                Rect {
+                    x: plot_rect.x,
+                    y: axis_y,
+                    width: plot_rect.width,
+                    height: 1,
+                },
+            );
+        }
+
+        // Bottom live legend & average summary
+        if footer_h >= 1 {
+            let leg_y = ci.y + plot_h + (footer_h - 1);
+            let active_samples: Vec<&(f64, f64)> = mon
+                .history_ordered
+                .iter()
+                .filter(|&&(r, w)| r > 0.0 || w > 0.0)
+                .collect();
+            let (avg_r, avg_w) = if active_samples.is_empty() {
+                (0.0, 0.0)
+            } else {
+                let cnt = active_samples.len() as f64;
+                let sr: f64 = active_samples.iter().map(|p| p.0).sum();
+                let sw: f64 = active_samples.iter().map(|p| p.1).sum();
+                (sr / cnt, sw / cnt)
+            };
+            let legend = if narrow {
                 Line::from(vec![
                     Span::styled("■ ", Style::default().fg(theme.blue)),
-                    Span::styled(format!("RX {}  ", format_rate_short(mon.read_bps)), Style::default().fg(theme.text_primary)),
+                    Span::styled(format!("{} ", format_rate_short(mon.read_bps)), Style::default().fg(theme.text_primary)),
                     Span::styled("■ ", Style::default().fg(theme.amber)),
-                    Span::styled(format!("TX {}  ", format_rate_short(mon.write_bps)), Style::default().fg(theme.text_primary)),
-                    Span::styled(
-                        if zh { "· 60 点实时窗口" } else { "· 60-sample window" },
-                        Style::default().fg(theme.text_muted),
-                    ),
+                    Span::styled(format!("{}", format_rate_short(mon.write_bps)), Style::default().fg(theme.text_primary)),
+                ])
+            } else if mon.is_network_fallback {
+                Line::from(vec![
+                    Span::styled("■ ", Style::default().fg(theme.blue)),
+                    Span::styled(format!("RX {} ({} {})   ", format_rate_short(mon.read_bps), if zh { "峰" } else { "pk" }, format_rate_short(mon.peak_read_bps)), Style::default().fg(theme.text_primary)),
+                    Span::styled("■ ", Style::default().fg(theme.amber)),
+                    Span::styled(format!("TX {} ({} {})   ", format_rate_short(mon.write_bps), if zh { "峰" } else { "pk" }, format_rate_short(mon.peak_write_bps)), Style::default().fg(theme.text_primary)),
+                    Span::styled(if zh { "· 60 点实时窗口" } else { "· 60-sample window" }, Style::default().fg(theme.text_muted)),
                 ])
             } else {
                 Line::from(vec![
                     Span::styled("■ ", Style::default().fg(theme.blue)),
                     Span::styled(
                         format!(
-                            "{} {} ({} {})   ",
-                            if zh { "读" } else { "Read" },
+                            "{} {} ({} {} · {} {})   ",
+                            if zh { "读" } else { "R" },
                             format_rate_short(mon.read_bps),
                             if zh { "峰" } else { "pk" },
                             format_rate_short(mon.peak_read_bps),
+                            if zh { "均" } else { "avg" },
+                            format_rate_short(avg_r),
                         ),
                         Style::default().fg(theme.text_primary),
                     ),
                     Span::styled("■ ", Style::default().fg(theme.amber)),
                     Span::styled(
                         format!(
-                            "{} {} ({} {})   ",
-                            if zh { "写" } else { "Write" },
+                            "{} {} ({} {} · {} {})",
+                            if zh { "写" } else { "W" },
                             format_rate_short(mon.write_bps),
                             if zh { "峰" } else { "pk" },
                             format_rate_short(mon.peak_write_bps),
+                            if zh { "均" } else { "avg" },
+                            format_rate_short(avg_w),
                         ),
                         Style::default().fg(theme.text_primary),
                     ),
-                    Span::styled(
-                        if zh { "· 60 点滑动窗口 · IOKit 实时采样" } else { "· 60-sample window · live IOKit" },
-                        Style::default().fg(theme.text_muted),
-                    ),
                 ])
             };
-            f.render_widget(Paragraph::new(legend), chart_split[1]);
+            f.render_widget(
+                Paragraph::new(legend),
+                Rect {
+                    x: ci.x,
+                    y: leg_y,
+                    width: ci.width,
+                    height: 1,
+                },
+            );
         }
+    }
+}
+
+/// Snap the dynamic throughput ceiling to a clean human-friendly step (e.g. `1M`, `5M`, `10M`, `100M`, `1G`, `5G`).
+fn nice_io_scale(peak_bps: f64) -> f64 {
+    const K: f64 = 1024.0;
+    const M: f64 = 1024.0 * 1024.0;
+    const G: f64 = 1024.0 * 1024.0 * 1024.0;
+    let steps = [
+        16.0 * K,
+        64.0 * K,
+        256.0 * K,
+        1.0 * M,
+        5.0 * M,
+        10.0 * M,
+        25.0 * M,
+        50.0 * M,
+        100.0 * M,
+        250.0 * M,
+        500.0 * M,
+        1.0 * G,
+        2.0 * G,
+        4.0 * G,
+        8.0 * G,
+        16.0 * G,
+    ];
+    let target = peak_bps * 1.15;
+    for &s in &steps {
+        if target <= s {
+            return s;
+        }
+    }
+    target.max(10.0 * M)
+}
+
+/// Render a smooth mirrored dual-channel solid Unicode Braille area chart (btop / Activity Monitor style):
+/// - Upper half grows upward from the zero centerline for Read (`read_color`)
+/// - Lower half grows downward from the zero centerline for Write (`write_color`)
+/// - Includes crisp horizontal gridlines, Y-axis scale ticks, and smooth cubic/cosine interpolation
+#[allow(clippy::too_many_arguments)]
+fn render_mirrored_io_area_chart(
+    f: &mut Frame,
+    plot: Rect,
+    y_axis: Rect,
+    data: &[(f64, f64)],
+    scale_bps: f64,
+    read_color: Color,
+    write_color: Color,
+    bg: Color,
+    grid_col: Color,
+    label_col: Color,
+    read_label: &str,
+    write_label: &str,
+    cur_read_bps: f64,
+    cur_write_bps: f64,
+) {
+    if plot.width == 0 || plot.height < 3 || data.is_empty() {
+        return;
+    }
+    let scale = scale_bps.max(1.0);
+    let mid_row = plot.height / 2;
+    let top_rows = mid_row as usize;
+    let bot_rows = (plot.height - mid_row - 1) as usize;
+    if top_rows == 0 || bot_rows == 0 {
+        return;
+    }
+
+    // Y-axis ticks
+    if y_axis.width >= 6 {
+        let top_lbl = format!("{:>7}", format_rate_short(scale));
+        let zero_lbl = format!("{:>7}", "0");
+        let bot_lbl = format!("{:>7}", format_rate_short(scale));
+        f.render_widget(
+            Paragraph::new(Span::styled(top_lbl, Style::default().fg(read_color))),
+            Rect { x: y_axis.x, y: plot.y, width: y_axis.width, height: 1 },
+        );
+        if top_rows >= 4 {
+            let mid_top_lbl = format!("{:>7}", format_rate_short(scale * 0.5));
+            f.render_widget(
+                Paragraph::new(Span::styled(mid_top_lbl, Style::default().fg(label_col))),
+                Rect { x: y_axis.x, y: plot.y + (top_rows / 2) as u16, width: y_axis.width, height: 1 },
+            );
+        }
+        f.render_widget(
+            Paragraph::new(Span::styled(zero_lbl, Style::default().fg(label_col))),
+            Rect { x: y_axis.x, y: plot.y + mid_row, width: y_axis.width, height: 1 },
+        );
+        if bot_rows >= 4 {
+            let mid_bot_lbl = format!("{:>7}", format_rate_short(scale * 0.5));
+            f.render_widget(
+                Paragraph::new(Span::styled(mid_bot_lbl, Style::default().fg(label_col))),
+                Rect { x: y_axis.x, y: plot.y + mid_row + 1 + (bot_rows / 2) as u16, width: y_axis.width, height: 1 },
+            );
+        }
+        f.render_widget(
+            Paragraph::new(Span::styled(bot_lbl, Style::default().fg(write_color))),
+            Rect { x: y_axis.x, y: plot.y + plot.height - 1, width: y_axis.width, height: 1 },
+        );
+    }
+
+    // Cosine-interpolated smooth sampling across horizontal sub-pixels (2 dots per terminal cell)
+    let px_w = (plot.width as usize) * 2;
+    let n = data.len();
+    let sample_smooth = |px: usize, pick_write: bool| -> f64 {
+        if n == 1 {
+            return if pick_write { data[0].1 } else { data[0].0 };
+        }
+        let pos = (px as f64) * ((n - 1) as f64) / ((px_w.saturating_sub(1)).max(1) as f64);
+        let i0 = (pos.floor() as usize).min(n - 1);
+        let i1 = (i0 + 1).min(n - 1);
+        let frac = pos - i0 as f64;
+        // Smoothstep easing so transitions feel fluid and rounded instead of sharp triangular needles
+        let t = (1.0 - (frac * std::f64::consts::PI).cos()) * 0.5;
+        let v0 = if pick_write { data[i0].1 } else { data[i0].0 };
+        let v1 = if pick_write { data[i1].1 } else { data[i1].0 };
+        v0 * (1.0 - t) + v1 * t
+    };
+
+    const BRAILLE_MAP: [[u8; 4]; 2] = [
+        [0x01, 0x02, 0x04, 0x40],
+        [0x08, 0x10, 0x20, 0x80],
+    ];
+    let top_px_h = (top_rows * 4) as f64;
+    let bot_px_h = (bot_rows * 4) as f64;
+    let buf = f.buffer_mut();
+
+    // Precompute column heights once
+    let mut r_heights = vec![0usize; px_w];
+    let mut w_heights = vec![0usize; px_w];
+    for px in 0..px_w {
+        let rv = (sample_smooth(px, false) / scale).clamp(0.0, 1.0);
+        let wv = (sample_smooth(px, true) / scale).clamp(0.0, 1.0);
+        r_heights[px] = if rv > 0.002 {
+            ((rv * top_px_h).round() as usize).max(1)
+        } else {
+            0
+        };
+        w_heights[px] = if wv > 0.002 {
+            ((wv * bot_px_h).round() as usize).max(1)
+        } else {
+            0
+        };
+    }
+
+    let top_grid_row = if top_rows >= 4 { Some(top_rows / 2) } else { None };
+    let bot_grid_row = if bot_rows >= 4 {
+        Some(mid_row as usize + 1 + bot_rows / 2)
+    } else {
+        None
+    };
+
+    // Draw upper Read half (solid Braille fill growing upward)
+    for cy in 0..top_rows {
+        let is_grid = top_grid_row == Some(cy);
+        for cx in 0..(plot.width as usize) {
+            let mut mask = 0u8;
+            for dx in 0..2 {
+                let h = r_heights[cx * 2 + dx];
+                for dy in 0..4 {
+                    let py_from_base = top_rows * 4 - 1 - (cy * 4 + dy);
+                    if py_from_base < h {
+                        mask |= BRAILLE_MAP[dx][dy];
+                    }
+                }
+            }
+            if let Some(cell) = buf.cell_mut((plot.x + cx as u16, plot.y + cy as u16)) {
+                if mask == 0 {
+                    if is_grid && cx % 2 == 0 {
+                        cell.set_char('┈').set_fg(grid_col).set_bg(bg);
+                    } else {
+                        cell.set_char(' ').set_bg(bg);
+                    }
+                } else {
+                    let ch = char::from_u32(0x2800 + mask as u32).unwrap_or('⣿');
+                    cell.set_char(ch).set_fg(read_color).set_bg(bg);
+                }
+            }
+        }
+    }
+
+    // Draw crisp zero centerline
+    for cx in 0..(plot.width as usize) {
+        if let Some(cell) = buf.cell_mut((plot.x + cx as u16, plot.y + mid_row)) {
+            cell.set_char('─').set_fg(grid_col).set_bg(bg);
+        }
+    }
+
+    // Draw lower Write half (solid Braille fill growing downward)
+    for ry in 0..bot_rows {
+        let cy = mid_row as usize + 1 + ry;
+        let is_grid = bot_grid_row == Some(cy);
+        for cx in 0..(plot.width as usize) {
+            let mut mask = 0u8;
+            for dx in 0..2 {
+                let h = w_heights[cx * 2 + dx];
+                for dy in 0..4 {
+                    let py_from_base = ry * 4 + dy;
+                    if py_from_base < h {
+                        mask |= BRAILLE_MAP[dx][dy];
+                    }
+                }
+            }
+            if let Some(cell) = buf.cell_mut((plot.x + cx as u16, plot.y + cy as u16)) {
+                if mask == 0 {
+                    if is_grid && cx % 2 == 0 {
+                        cell.set_char('┈').set_fg(grid_col).set_bg(bg);
+                    } else {
+                        cell.set_char(' ').set_bg(bg);
+                    }
+                } else {
+                    let ch = char::from_u32(0x2800 + mask as u32).unwrap_or('⣿');
+                    cell.set_char(ch).set_fg(write_color).set_bg(bg);
+                }
+            }
+        }
+    }
+
+    // Draw inline Read/Write channel badges directly inside each half so users tell them apart instantly
+    if plot.width >= 20 && top_rows >= 2 && bot_rows >= 2 {
+        let r_badge = format!(" ▲ {} · {} ", read_label, format_rate_short(cur_read_bps));
+        let w_badge = format!(" ▼ {} · {} ", write_label, format_rate_short(cur_write_bps));
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_to_width(&r_badge, plot.width.saturating_sub(2)),
+                Style::default()
+                    .fg(read_color)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Rect {
+                x: plot.x + 1,
+                y: plot.y,
+                width: plot.width.saturating_sub(2),
+                height: 1,
+            },
+        );
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_to_width(&w_badge, plot.width.saturating_sub(2)),
+                Style::default()
+                    .fg(write_color)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Rect {
+                x: plot.x + 1,
+                y: plot.y + plot.height - 1,
+                width: plot.width.saturating_sub(2),
+                height: 1,
+            },
+        );
+    }
+}
+
+/// Draw a mathematically exact segmented bar (NO artificial 1.5% inflation):
+/// each partition receives exact proportional cells (`size / total`), while tiny slices (<1 cell)
+/// get a single subtle hairline marker only if the total bar width allows, never inflating 13x.
+fn render_exact_partition_bar(
+    f: &mut Frame,
+    area: Rect,
+    fractions: &[(f64, Color)],
+    track: Color,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let w = area.width as usize;
+    let buf = f.buffer_mut();
+    for x in 0..w {
+        if let Some(cell) = buf.cell_mut((area.x + x as u16, area.y)) {
+            cell.set_symbol(" ").set_bg(track);
+        }
+    }
+
+    let mut cur = 0usize;
+    let mut accum = 0.0f64;
+    for &(frac, col) in fractions {
+        if frac <= 0.0 || cur >= w {
+            continue;
+        }
+        accum += frac * w as f64;
+        let end = (accum.round() as usize).clamp(cur, w);
+        // For tiny non-zero slices (e.g. 0.1% = 576 MB on 500 GB), draw a single 1/8-block edge tick
+        // instead of blowing it up to multiple full cells.
+        if end == cur && cur < w {
+            if let Some(cell) = buf.cell_mut((area.x + cur as u16, area.y)) {
+                cell.set_symbol("▎").set_fg(col).set_bg(track);
+            }
+            cur += 1;
+        } else {
+            for x in cur..end {
+                if let Some(cell) = buf.cell_mut((area.x + x as u16, area.y)) {
+                    cell.set_symbol(" ").set_bg(col);
+                }
+            }
+            cur = end;
+        }
+    }
+}
+
+fn mini_ratio_bar(frac: f64, width: usize) -> String {
+    let filled = (frac.clamp(0.0, 1.0) * width as f64).round() as usize;
+    let mut s = String::with_capacity(width * 3);
+    for i in 0..width {
+        if i < filled {
+            s.push('█');
+        } else if i == 0 && frac > 0.0 {
+            s.push('▏');
+        } else {
+            s.push('░');
+        }
+    }
+    s
+}
+
+fn render_io_drive_layout_view(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    mon: &IoMonitorViewData,
+    narrow: bool,
+    zh: bool,
+    theme: &Theme,
+) {
+    let Some(ref layout) = mon.drive_layout else {
+        let b = Block::default()
+            .title(Span::styled(
+                if zh { " 硬盘组成与分区结构 " } else { " Drive Layout " },
+                Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border));
+        let inner = b.inner(area);
+        f.render_widget(b, area);
+        f.render_widget(
+            Paragraph::new(if zh {
+                "暂未读取到该硬盘分区表（按 [r] 刷新或重新插入设备）。"
+            } else {
+                "No partition table found for this drive."
+            }),
+            inner,
+        );
+        return;
+    };
+
+    let total_bytes = layout.total_bytes.max(1);
+    let total_f = total_bytes as f64;
+    let allocated_sum: u64 = layout.partitions.iter().map(|p| p.size_bytes).sum();
+    let unalloc_bytes = layout.total_bytes.saturating_sub(allocated_sum);
+    let dec_gb = layout.total_bytes as f64 / 1_000_000_000.0;
+    let bin_gib = layout.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let is_root_disk = !mon.is_external && mon.bsd_name.as_deref() == Some("disk0");
+
+    let part_colors = [
+        theme.amber,
+        theme.blue,
+        theme.teal,
+        theme.green,
+        Color::Rgb(192, 132, 252),
+        Color::Rgb(244, 143, 177),
+    ];
+
+    let bar_h: u16 = if narrow {
+        6
+    } else if is_root_disk {
+        8
+    } else {
+        5
+    };
+    let sheet_h: u16 = if narrow { 5 } else { 7 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(bar_h),
+            Constraint::Min(6),
+            Constraint::Length(sheet_h.min(area.height / 2).max(4)),
+        ])
+        .split(area);
+
+    // 1. Exact Dual-Layer Capacity Visualization
+    let bar_block = Block::default()
+        .title(Span::styled(
+            if zh {
+                format!(
+                    " 整盘精确容量构成（{:.2} GB 十进制 ≈ {:.2} GiB 二进制 · 严格按字节比例） ",
+                    dec_gb, bin_gib
+                )
+            } else {
+                format!(
+                    " Exact Capacity Map ({:.2} GB dec ≈ {:.2} GiB bin · True Byte Scale) ",
+                    dec_gb, bin_gib
+                )
+            },
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let bi = bar_block.inner(chunks[0]);
+    f.render_widget(bar_block, chunks[0]);
+
+    if bi.height >= 2 {
+        let mut fracs: Vec<(f64, Color)> = layout
+            .partitions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ((p.size_bytes as f64) / total_f, part_colors[i % part_colors.len()]))
+            .collect();
+        if unalloc_bytes > 0 {
+            fracs.push(((unalloc_bytes as f64) / total_f, theme.card_bg));
+        }
+        render_exact_partition_bar(
+            f,
+            Rect { x: bi.x, y: bi.y, width: bi.width, height: 1 },
+            &fracs,
+            theme.card_bg,
+        );
+
+        let mut leg_spans = Vec::new();
+        for (i, p) in layout.partitions.iter().enumerate() {
+            if i > 0 {
+                leg_spans.push(Span::styled("   ", Style::default()));
+            }
+            let pct = (p.size_bytes as f64 / total_f) * 100.0;
+            let sz_s = if p.size_bytes >= 1_000_000_000 {
+                format!("{:.1}GB", p.size_bytes as f64 / 1_000_000_000.0)
+            } else {
+                format!("{:.0}MB", p.size_bytes as f64 / 1_000_000.0)
+            };
+            leg_spans.push(Span::styled("■ ", Style::default().fg(part_colors[i % part_colors.len()])));
+            leg_spans.push(Span::styled(
+                if pct < 1.0 {
+                    format!("{} {:.2}% ({})", p.bsd_name, pct, sz_s)
+                } else {
+                    format!("{} {:.1}% ({})", p.bsd_name, pct, sz_s)
+                },
+                Style::default().fg(theme.text_primary),
+            ));
+        }
+        if unalloc_bytes >= 1_000_000 {
+            leg_spans.push(Span::styled(
+                format!("   ░ {} ({:.2}%)", if zh { "未分配" } else { "Unalloc" }, (unalloc_bytes as f64 / total_f) * 100.0),
+                Style::default().fg(theme.text_muted),
+            ));
+        }
+        f.render_widget(
+            Paragraph::new(Line::from(leg_spans)),
+            Rect { x: bi.x, y: bi.y + 1, width: bi.width, height: 1 },
+        );
+
+        // Second Bar (Root APFS Container Usage): Used vs Free on `disk0s2`
+        if !narrow && is_root_disk && bi.height >= 5 && snap.disk.total_bytes > 0 {
+            let used_f = snap.disk.used_bytes as f64;
+            let cap_f = snap.disk.total_bytes as f64;
+            let used_pct = (used_f / cap_f).clamp(0.0, 1.0);
+            let free_pct = (1.0 - used_pct).max(0.0);
+            let used_col = if used_pct >= 0.85 {
+                theme.red
+            } else if used_pct >= 0.70 {
+                theme.amber
+            } else {
+                theme.teal
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        if zh { "主数据容器 (disk0s2 · APFS)：" } else { "Primary Container (disk0s2 · APFS): " },
+                        Style::default().fg(theme.text_muted),
+                    ),
+                    Span::styled(
+                        format!(
+                            "■ {} {} ({:.1}%)",
+                            if zh { "已用" } else { "Used" },
+                            format_bytes_human(snap.disk.used_bytes),
+                            used_pct * 100.0,
+                        ),
+                        Style::default().fg(used_col).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "   ░ {} {} ({:.1}%)",
+                            if zh { "可用" } else { "Free" },
+                            format_bytes_human(snap.disk.total_bytes.saturating_sub(snap.disk.used_bytes)),
+                            free_pct * 100.0,
+                        ),
+                        Style::default().fg(theme.text_muted),
+                    ),
+                ])),
+                Rect { x: bi.x, y: bi.y + 2, width: bi.width, height: 1 },
+            );
+            render_exact_partition_bar(
+                f,
+                Rect { x: bi.x, y: bi.y + 3, width: bi.width, height: 1 },
+                &[(used_pct, used_col), (free_pct, theme.card_bg)],
+                theme.card_bg,
+            );
+            let extra_stats = format!(
+                "{} {}  ·  {} {}  ·  {} {}",
+                if zh { "累计读" } else { "Read" },
+                mon.smart.read_tb.map(|v| format!("{:.2} TB", v)).unwrap_or_else(|| "-".into()),
+                if zh { "累计写" } else { "Write" },
+                mon.smart.written_tb.map(|v| format!("{:.2} TB", v)).unwrap_or_else(|| "-".into()),
+                if zh { "健康度" } else { "Health" },
+                mon.smart.health_pct.map(|h| format!("{}%", h)).unwrap_or_else(|| "-".into()),
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate_to_width(&extra_stats, bi.width),
+                    Style::default().fg(theme.text_muted),
+                ))),
+                Rect { x: bi.x, y: bi.y + 4, width: bi.width, height: 1 },
+            );
+        }
+    }
+
+    // 2. Enterprise Partition Table (responsive columns so zero labels get clipped!)
+    let trim_badge = match layout.trim_supported {
+        Some(true) => if zh { "TRIM ✓" } else { "TRIM ON" },
+        Some(false) => if zh { "TRIM ✗" } else { "TRIM OFF" },
+        None => "TRIM -",
+    };
+    let table_block = Block::default()
+        .title(Span::styled(
+            if zh {
+                format!(
+                    " ◈ {} ──► ▣ {} ({} · {} · {} · {} B · {} 个分区) ",
+                    layout.controller_name,
+                    mon.device_name,
+                    mon.bsd_name.as_deref().unwrap_or("-"),
+                    layout.partition_scheme.split(' ').next().unwrap_or("GPT"),
+                    trim_badge,
+                    layout.block_size_bytes,
+                    layout.partitions.len(),
+                )
+            } else {
+                format!(
+                    " ◈ {} -> ▣ {} ({} · {} · {} · {} B · {} slices) ",
+                    layout.controller_name,
+                    mon.device_name,
+                    mon.bsd_name.as_deref().unwrap_or("-"),
+                    layout.partition_scheme.split(' ').next().unwrap_or("GPT"),
+                    trim_badge,
+                    layout.block_size_bytes,
+                    layout.partitions.len(),
+                )
+            },
+            Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let ti = table_block.inner(chunks[1]);
+    f.render_widget(table_block, chunks[1]);
+
+    if narrow {
+        let mut lines = vec![Line::from(vec![
+            Span::styled("◈ ", Style::default().fg(theme.amber)),
+            Span::styled(truncate_to_width(&layout.controller_name, ti.width.saturating_sub(3)), Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
+        ])];
+        for (i, p) in layout.partitions.iter().enumerate() {
+            let is_last = i + 1 == layout.partitions.len();
+            let col = part_colors[i % part_colors.len()];
+            let pct = (p.size_bytes as f64 / total_f) * 100.0;
+            let dec_sz = if p.size_bytes >= 1_000_000_000 {
+                format!("{:.2}GB", p.size_bytes as f64 / 1_000_000_000.0)
+            } else {
+                format!("{:.0}MB", p.size_bytes as f64 / 1_000_000.0)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(if is_last { "└─" } else { "├─" }, Style::default().fg(theme.border)),
+                Span::styled(format!("{} ", p.bsd_name), Style::default().fg(col).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{} ({:.1}%)", dec_sz, pct), Style::default().fg(theme.text_primary)),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(if is_last { "  " } else { "│ " }, Style::default().fg(theme.border)),
+                Span::styled(truncate_to_width(&p.label, 14), Style::default().fg(theme.teal)),
+                Span::styled(" · ", Style::default().fg(theme.text_muted)),
+                Span::styled(truncate_to_width(&p.content_type, 16), Style::default().fg(theme.text_muted)),
+            ]));
+        }
+        f.render_widget(Paragraph::new(lines), ti);
+    } else {
+        let wide_table = ti.width >= 108;
+        let tbl_h = (layout.partitions.len() as u16 + 2).min(ti.height);
+        let mid_split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(tbl_h), Constraint::Min(0)])
+            .split(ti);
+
+        fn short_type(t: &str, wide: bool) -> &str {
+            if wide {
+                t
+            } else {
+                match t {
+                    "Apple_APFS_ISC" => "APFS_ISC",
+                    "Apple_APFS_Recovery" => "APFS_Recov",
+                    "Apple_APFS" => "APFS",
+                    other => other,
+                }
+            }
+        }
+
+        fn partition_purpose<'a>(content_type: &str, fallback: &'a str, zh: bool) -> &'a str {
+            match (content_type, zh) {
+                ("Apple_APFS_ISC", true) => "引导与安全固件",
+                ("Apple_APFS_ISC", false) => "Boot & Security",
+                ("Apple_APFS", true) => "系统与用户数据",
+                ("Apple_APFS", false) => "OS & User Data",
+                ("Apple_APFS_Recovery", true) => "恢复与急救模式",
+                ("Apple_APFS_Recovery", false) => "Recovery OS",
+                ("EFI System", true) => "EFI 引导分区",
+                ("EFI System", false) => "EFI Boot",
+                ("Basic Data", true) => "exFAT/NTFS 数据",
+                ("Basic Data", false) => "exFAT/NTFS Data",
+                ("Apple_HFS", true) => "Mac OS 扩展",
+                ("Apple_HFS", false) => "HFS+ Volume",
+                ("Linux FS", true) => "Linux 文件系统",
+                ("Linux FS", false) => "Linux Filesystem",
+                ("Data", true) => "通用分区",
+                ("Data", false) => "Data Partition",
+                _ => fallback,
+            }
+        }
+
+        let header = if wide_table {
+            Row::new(if zh {
+                vec!["设备", "卷标 / 名称", "分区类型", "十进制 (GB)", "二进制 (GiB)", "整盘占比", "功能与用途"]
+            } else {
+                vec!["Slice", "Label", "Type", "Size (GB)", "Size (GiB)", "Share", "Purpose"]
+            })
+        } else {
+            Row::new(if zh {
+                vec!["设备", "卷标 / 名称", "类型", "容量", "整盘占比", "用途"]
+            } else {
+                vec!["Slice", "Label", "Type", "Size", "Share", "Purpose"]
+            })
+        }
+        .style(Style::default().fg(theme.text_muted).add_modifier(Modifier::BOLD));
+
+        let rows: Vec<Row> = layout
+            .partitions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let col = part_colors[i % part_colors.len()];
+                let frac = (p.size_bytes as f64) / total_f;
+                let pct = frac * 100.0;
+                let dec_sz = if p.size_bytes >= 1_000_000_000 {
+                    format!("{:.2} GB", p.size_bytes as f64 / 1_000_000_000.0)
+                } else {
+                    format!("{:.1} MB", p.size_bytes as f64 / 1_000_000.0)
+                };
+                let bin_sz = if p.size_bytes >= 1024 * 1024 * 1024 {
+                    format!("{:.2} GiB", p.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+                } else {
+                    format!("{:.1} MiB", p.size_bytes as f64 / (1024.0 * 1024.0))
+                };
+                let bar = format!("{} {:>5.1}%", mini_ratio_bar(frac, if wide_table { 8 } else { 6 }), pct);
+                if wide_table {
+                    Row::new(vec![
+                        Cell::from(format!("■ {}", p.bsd_name)).style(Style::default().fg(col).add_modifier(Modifier::BOLD)),
+                        Cell::from(p.label.as_str()).style(Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                        Cell::from(p.content_type.as_str()).style(Style::default().fg(theme.blue)),
+                        Cell::from(dec_sz).style(Style::default().fg(theme.teal)),
+                        Cell::from(bin_sz).style(Style::default().fg(theme.text_muted)),
+                        Cell::from(bar).style(Style::default().fg(col)),
+                        Cell::from(partition_purpose(&p.content_type, &p.role_desc, zh)).style(Style::default().fg(theme.text_muted)),
+                    ])
+                } else {
+                    Row::new(vec![
+                        Cell::from(format!("■ {}", p.bsd_name)).style(Style::default().fg(col).add_modifier(Modifier::BOLD)),
+                        Cell::from(p.label.as_str()).style(Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                        Cell::from(short_type(&p.content_type, wide_table)).style(Style::default().fg(theme.blue)),
+                        Cell::from(dec_sz).style(Style::default().fg(theme.teal)),
+                        Cell::from(bar).style(Style::default().fg(col)),
+                        Cell::from(partition_purpose(&p.content_type, &p.role_desc, zh)).style(Style::default().fg(theme.text_muted)),
+                    ])
+                }
+            })
+            .collect();
+
+        let table = if wide_table {
+            Table::new(
+                rows,
+                [
+                    Constraint::Length(10),
+                    Constraint::Length(16),
+                    Constraint::Length(20),
+                    Constraint::Length(11),
+                    Constraint::Length(11),
+                    Constraint::Length(16),
+                    Constraint::Min(18),
+                ],
+            )
+        } else {
+            Table::new(
+                rows,
+                [
+                    Constraint::Length(10),
+                    Constraint::Length(15),
+                    Constraint::Length(11),
+                    Constraint::Length(10),
+                    Constraint::Length(14),
+                    Constraint::Min(16),
+                ],
+            )
+        }
+        .header(header)
+        .column_spacing(1);
+        f.render_widget(table, mid_split[0]);
+
+        // Fill remaining space neatly with mounted volumes (Macintosh HD / external volumes)
+        let vol_area = mid_split[1];
+        if vol_area.height >= 3 && !snap.disk.volumes.is_empty() {
+            let mut v_lines = vec![
+                Line::from(Span::styled(
+                    "─".repeat(vol_area.width as usize),
+                    Style::default().fg(theme.border),
+                )),
+                Line::from(Span::styled(
+                    if zh { "当前已挂载逻辑卷（Mount Points）" } else { "Mounted Logical Volumes" },
+                    Style::default().fg(theme.text_muted).add_modifier(Modifier::BOLD),
+                )),
+            ];
+            for v in snap.disk.volumes.iter().take(vol_area.height.saturating_sub(2) as usize) {
+                let pct = if v.total_bytes > 0 {
+                    (v.used_bytes as f64 / v.total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let loc = if v.is_internal {
+                    if zh { "内置" } else { "Internal" }
+                } else if zh {
+                    "外置"
+                } else {
+                    "External"
+                };
+                let bar = mini_ratio_bar(pct / 100.0, 10);
+                v_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {:<18}", truncate_to_width(&v.name, 17)),
+                        Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{:<6} ", v.fs_type), Style::default().fg(theme.blue)),
+                    Span::styled(format!("[{}]  ", loc), Style::default().fg(if v.is_internal { theme.green } else { theme.amber })),
+                    Span::styled(format!("{} {:>5.1}%  ", bar, pct), Style::default().fg(theme.teal)),
+                    Span::styled(
+                        format!("{} / {}  ", format_bytes_human(v.used_bytes), format_bytes_human(v.total_bytes)),
+                        Style::default().fg(theme.text_muted),
+                    ),
+                    Span::styled(
+                        truncate_to_width(&v.mount_point, vol_area.width.saturating_sub(68)),
+                        Style::default().fg(theme.text_muted),
+                    ),
+                ]));
+            }
+            f.render_widget(Paragraph::new(v_lines), vol_area);
+        }
+    }
+
+    // 3. Bottom Split Hardware & Capacity Audit Sheet
+    let sheet_cols = if narrow {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2)])
+            .split(chunks[2])
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(chunks[2])
+    };
+
+    let hw_block = Block::default()
+        .title(Span::styled(
+            if zh { " 控制器与硬件规格 " } else { " Controller & Hardware Specs " },
+            Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let hwi = hw_block.inner(sheet_cols[0]);
+    f.render_widget(hw_block, sheet_cols[0]);
+
+    let rem_s = if layout.removable { if zh { "可拆卸" } else { "Removable" } } else { if zh { "固定内置" } else { "Fixed" } };
+    let ej_s = if layout.ejectable { if zh { "可弹出" } else { "Ejectable" } } else { if zh { "不可弹出" } else { "Non-ejectable" } };
+    let hw_lines = if narrow {
+        vec![
+            Line::from(format!("{} · {} B · {}", layout.partition_scheme.split(' ').next().unwrap_or("GPT"), layout.block_size_bytes, trim_badge)),
+            Line::from(format!("{} · {}", rem_s, ej_s)),
+        ]
+    } else {
+        vec![
+            Line::from(vec![
+                Span::styled(if zh { "制造厂商  " } else { "Vendor    " }, Style::default().fg(theme.text_muted)),
+                Span::styled(mon.vendor_name.as_deref().unwrap_or("-"), Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "控制芯片  " } else { "Ctrl      " }, Style::default().fg(theme.text_muted)),
+                Span::styled(&layout.controller_name, Style::default().fg(theme.teal)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "分区表    " } else { "Scheme    " }, Style::default().fg(theme.text_muted)),
+                Span::styled(&layout.partition_scheme, Style::default().fg(theme.text_primary)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "介质属性  " } else { "Media     " }, Style::default().fg(theme.text_muted)),
+                Span::styled(format!("{} · {} · {}", rem_s, ej_s, trim_badge), Style::default().fg(theme.text_primary)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "逻辑块    " } else { "Block     " }, Style::default().fg(theme.text_muted)),
+                Span::styled(format!("{} B  ·  FW {}", layout.block_size_bytes, mon.firmware_rev.as_deref().unwrap_or("-")), Style::default().fg(theme.text_muted)),
+            ]),
+        ]
+    };
+    f.render_widget(Paragraph::new(hw_lines), hwi);
+
+    if !narrow && sheet_cols.len() == 2 {
+        let audit_block = Block::default()
+            .title(Span::styled(
+                if zh { " 容量审计与健康摘要 " } else { " Capacity Audit & SMART " },
+                Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border))
+            .padding(Padding::horizontal(1));
+        let ai = audit_block.inner(sheet_cols[1]);
+        f.render_widget(audit_block, sheet_cols[1]);
+
+        let alloc_gb = allocated_sum as f64 / 1_000_000_000.0;
+        let unalloc_mb = unalloc_bytes as f64 / 1_000_000.0;
+        let audit_lines = vec![
+            Line::from(vec![
+                Span::styled(if zh { "整盘字节  " } else { "Raw Bytes " }, Style::default().fg(theme.text_muted)),
+                Span::styled(format!("{} B", layout.total_bytes), Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "容量换算  " } else { "Scale     " }, Style::default().fg(theme.text_muted)),
+                Span::styled(format!("{:.2} GB (1000) ≈ {:.2} GiB (1024)", dec_gb, bin_gib), Style::default().fg(theme.teal)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "已划/对齐 " } else { "Alloc/Pad " }, Style::default().fg(theme.text_muted)),
+                Span::styled(format!("{:.2} GB  ·  {:.1} MB {}", alloc_gb, unalloc_mb, if zh { "未分配/GPT头" } else { "overhead" }), Style::default().fg(theme.text_muted)),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "SMART健康 " } else { "SMART     " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    format!(
+                        "{}  ·  {}  ·  {}",
+                        mon.smart.health_pct.map(|h| format!("{}%", h)).unwrap_or_else(|| "-".into()),
+                        mon.smart.temp_c.map(|t| format!("{:.1}°C", t)).unwrap_or_else(|| "-".into()),
+                        mon.smart.written_tb.map(|w| format!("TBW {:.2}T", w)).unwrap_or_else(|| "TBW -".into()),
+                    ),
+                    Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(if zh { "累计通电  " } else { "Power-On  " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    mon.smart.power_on_hours.map(|h| format!("{} h", h)).unwrap_or_else(|| "-".into()),
+                    Style::default().fg(theme.text_muted),
+                ),
+            ]),
+        ];
+        f.render_widget(Paragraph::new(audit_lines), ai);
     }
 }
 

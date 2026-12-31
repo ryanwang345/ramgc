@@ -58,6 +58,10 @@ extern "C" {
         plane: *const c_char,
         iterator: *mut io_iterator_t,
     ) -> kern_return_t;
+    pub fn IORegistryEntryGetName(
+        entry: io_registry_entry_t,
+        name: *mut c_char,
+    ) -> kern_return_t;
     pub fn IOServiceOpen(
         service: io_service_t,
         owning_task: mach_port_t,
@@ -141,6 +145,22 @@ pub fn get_parent_service(entry: io_registry_entry_t) -> Option<io_registry_entr
             && parent != 0
         {
             Some(parent)
+        } else {
+            None
+        }
+    }
+}
+
+/// Read the registry entry name (e.g. `"iBootSystemContainer"`, `"Container"`).
+pub fn get_entry_name(entry: io_registry_entry_t) -> Option<String> {
+    let mut buf = [0 as c_char; 128];
+    unsafe {
+        if IORegistryEntryGetName(entry, buf.as_mut_ptr()) == KERN_SUCCESS {
+            let s = std::ffi::CStr::from_ptr(buf.as_ptr())
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            (!s.is_empty()).then_some(s)
         } else {
             None
         }

@@ -259,6 +259,7 @@ pub enum UiAction {
     IoOpenMonitor,
     IoCloseMonitor,
     IoResetPeak,
+    IoToggleLayout,
 
     // Smart Fan & Cooling Control Modal
     FanSetAuto,

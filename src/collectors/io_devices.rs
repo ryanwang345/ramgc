@@ -6,15 +6,15 @@
 //! - **Linux**: scans `/sys/bus/usb/devices` and `/sys/class/drm` directly (zero subprocesses).
 
 use crate::state::{
-    format_bytes_human, BlockDeviceRawStats, IoDevice, IoDeviceKind, IoDevicesSnapshot,
-    NvmeSmartInfo,
+    format_bytes_human, BlockDeviceRawStats, DiskPartitionInfo, DriveLayoutInfo, IoDevice,
+    IoDeviceKind, IoDevicesSnapshot, NvmeSmartInfo,
 };
 
 #[cfg(target_os = "macos")]
 use crate::collectors::iokit::{
-    cf_dict_get_bytes, cf_dict_get_i64, cf_dict_get_string, cf_dict_get_subdict,
-    for_each_child_service, for_each_service_entry, get_parent_service, io_service_t,
-    kern_return_t, read_entry_properties, IOObjectRelease, KERN_SUCCESS,
+    cf_dict_get_bool, cf_dict_get_bytes, cf_dict_get_i64, cf_dict_get_string, cf_dict_get_subdict,
+    for_each_child_service, for_each_service_entry, get_entry_name, get_parent_service,
+    io_service_t, kern_return_t, read_entry_properties, IOObjectRelease, KERN_SUCCESS,
 };
 
 /// Optional identity metadata returned by NVMe Identify Controller (4KB struct).
@@ -451,6 +451,188 @@ pub fn sample_all_block_devices() -> Vec<BlockDeviceRawStats> {
     Vec::new()
 }
 
+/// Map GPT Content UUID / scheme names to readable filesystem type and human role description.
+pub fn friendly_partition_meta(content: &str, raw_label: &str) -> (&'static str, &'static str) {
+    let up = content.to_ascii_uppercase();
+    let lbl_low = raw_label.to_ascii_lowercase();
+    if up == "69646961-6700-11AA-AA11-00306543ECAC" || lbl_low.contains("iboot") || lbl_low.contains("isc") {
+        ("Apple_APFS_ISC", "引导与安全固件")
+    } else if up == "7C3457EF-0000-11AA-AA11-00306543ECAC" || up == "APPLE_APFS" {
+        ("Apple_APFS", "系统与用户数据")
+    } else if up == "52637672-7900-11AA-AA11-00306543ECAC" || lbl_low.contains("recovery") {
+        ("Apple_APFS_Recovery", "恢复与急救模式")
+    } else if up == "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" || lbl_low == "efi" {
+        ("EFI System", "EFI 引导分区")
+    } else if up == "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" || up.contains("DOS") || up.contains("WINDOWS") {
+        ("Basic Data", "exFAT/NTFS 数据")
+    } else if up == "48465300-0000-11AA-AA11-00306543ECAC" || up == "APPLE_HFS" {
+        ("Apple_HFS", "Mac OS 扩展")
+    } else if up == "0FC63DAF-8483-4772-8E79-3D69D8477DE4" {
+        ("Linux FS", "Linux 文件系统")
+    } else {
+        ("Data", "通用分区")
+    }
+}
+
+/// Read complete physical-to-logical drive anatomy (`Controller -> Whole Disk -> Partitions`)
+/// directly via IOKit in `< 2ms` with zero subprocesses.
+#[cfg(target_os = "macos")]
+pub fn read_drive_layout(target_bsd: &str) -> Option<DriveLayoutInfo> {
+    let mut found: Option<DriveLayoutInfo> = None;
+
+    for_each_service_entry("IOBlockStorageDriver", |driver_entry, _driver_dict| {
+        if found.is_some() {
+            return;
+        }
+        let mut whole_media_entry = None;
+        let mut whole_props = None;
+        for_each_child_service(driver_entry, |child| {
+            if whole_media_entry.is_some() {
+                return;
+            }
+            if let Some(cd) = read_entry_properties(child) {
+                if cf_dict_get_string(&cd, "BSD Name").as_deref() == Some(target_bsd) {
+                    // Retain the info we need immediately within this callback scope
+                    let total_bytes = cf_dict_get_i64(&cd, "Size").unwrap_or(0).max(0) as u64;
+                    let block_size = cf_dict_get_i64(&cd, "Preferred Block Size").unwrap_or(4096).max(512) as u64;
+                    let removable = cf_dict_get_bool(&cd, "Removable").unwrap_or(false);
+                    let ejectable = cf_dict_get_bool(&cd, "Ejectable").unwrap_or(false);
+                    let content = cf_dict_get_string(&cd, "Content").unwrap_or_default();
+                    let scheme = if content.contains("GUID") {
+                        "GPT (GUID Partition Table)".to_string()
+                    } else if content.contains("FDisk") {
+                        "MBR (Master Boot Record)".to_string()
+                    } else if content.contains("Apple_partition") {
+                        "APM (Apple Partition Map)".to_string()
+                    } else if content.is_empty() {
+                        "Raw / Unpartitioned".to_string()
+                    } else {
+                        content
+                    };
+
+                    // Collect child partition slices under IOGUIDPartitionScheme / FDiskPartitionScheme
+                    let mut partitions = Vec::new();
+                    for_each_child_service(child, |sub| {
+                        let sub_props = read_entry_properties(sub);
+                        let is_scheme = sub_props
+                            .as_ref()
+                            .and_then(|d| cf_dict_get_string(d, "IOClass"))
+                            .map(|c| c.contains("PartitionScheme"))
+                            .unwrap_or(false);
+                        if is_scheme {
+                            for_each_child_service(sub, |part| {
+                                if let Some(pd) = read_entry_properties(part) {
+                                    if let Some(p_bsd) = cf_dict_get_string(&pd, "BSD Name") {
+                                        let p_size = cf_dict_get_i64(&pd, "Size").unwrap_or(0).max(0) as u64;
+                                        let p_content = cf_dict_get_string(&pd, "Content")
+                                            .or_else(|| cf_dict_get_string(&pd, "Content Hint"))
+                                            .unwrap_or_default();
+                                        let raw_lbl = get_entry_name(part).unwrap_or_default();
+                                        let (ctype, role) = friendly_partition_meta(&p_content, &raw_lbl);
+                                        let label = if raw_lbl.is_empty() {
+                                            p_bsd.clone()
+                                        } else if ctype == "Apple_APFS_ISC" {
+                                            "iSCPreboot".to_string()
+                                        } else if ctype == "Apple_APFS_Recovery" {
+                                            "Recovery".to_string()
+                                        } else if ctype == "Apple_APFS" && raw_lbl == "Container" {
+                                            "APFS Container".to_string()
+                                        } else {
+                                            raw_lbl
+                                        };
+                                        partitions.push(DiskPartitionInfo {
+                                            bsd_name: p_bsd,
+                                            label,
+                                            size_bytes: p_size,
+                                            content_type: ctype.to_string(),
+                                            role_desc: role.to_string(),
+                                            is_writable: cf_dict_get_bool(&pd, "Writable").unwrap_or(true),
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    partitions.sort_by(|a, b| a.bsd_name.cmp(&b.bsd_name));
+
+                    whole_props = Some((total_bytes, block_size, removable, ejectable, scheme, partitions));
+                    whole_media_entry = Some(());
+                }
+            }
+        });
+
+        if let Some((total_bytes, block_size_bytes, removable, ejectable, partition_scheme, partitions)) =
+            whole_props
+        {
+            let mut controller_name = String::new();
+            let mut trim_supported = None;
+
+            let mut cur = get_parent_service(driver_entry);
+            let mut depth = 0usize;
+            while let Some(node) = cur {
+                if let Some(pd) = read_entry_properties(node) {
+                    if trim_supported.is_none() {
+                        if let Some(feat) = cf_dict_get_subdict(&pd, "IOStorageFeatures") {
+                            trim_supported = cf_dict_get_bool(&feat, "Unmap");
+                        }
+                    }
+                    if controller_name.is_empty() {
+                        if let Some(cls) = cf_dict_get_string(&pd, "IOClass") {
+                            if cls.contains("NVMeController") {
+                                controller_name = if cls.contains("ANS") {
+                                    "Apple SSD Controller".to_string()
+                                } else {
+                                    cls
+                                };
+                            }
+                        }
+                    }
+                    if controller_name.is_empty() {
+                        if let Some(pc) = cf_dict_get_subdict(&pd, "Protocol Characteristics") {
+                            if let Some(ic) = cf_dict_get_string(&pc, "Physical Interconnect") {
+                                if ic.contains("Apple Fabric") {
+                                    controller_name = "Apple SSD Controller".to_string();
+                                } else {
+                                    controller_name = format!("{} Storage Controller", ic);
+                                }
+                            }
+                        }
+                    }
+                }
+                depth += 1;
+                let next = if depth < 5 {
+                    get_parent_service(node)
+                } else {
+                    None
+                };
+                unsafe { IOObjectRelease(node) };
+                cur = next;
+            }
+            if controller_name.is_empty() {
+                controller_name = "Storage Controller".to_string();
+            }
+
+            found = Some(DriveLayoutInfo {
+                controller_name,
+                partition_scheme,
+                block_size_bytes,
+                total_bytes,
+                removable,
+                ejectable,
+                trim_supported,
+                partitions,
+            });
+        }
+    });
+
+    found
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn read_drive_layout(_target_bsd: &str) -> Option<DriveLayoutInfo> {
+    None
+}
+
 /// Fast targeted poll for a single disk by BSD name (e.g. `"disk4"`).
 pub fn sample_block_device_stats(bsd_name: &str) -> Option<BlockDeviceRawStats> {
     sample_all_block_devices()
@@ -478,9 +660,9 @@ fn storage_device_entries() -> Vec<IoDevice> {
             let cap_str = format_bytes_human(s.capacity_bytes);
             let mut detail_parts = vec![s.bsd_name.clone()];
             if s.is_external {
-                detail_parts.push("外置".to_string());
+                detail_parts.push("EXT".to_string());
             } else {
-                detail_parts.push("内置".to_string());
+                detail_parts.push("INT".to_string());
             }
             if let Some(t) = s.smart.temp_c {
                 detail_parts.push(format!("{:.0}°C", t));

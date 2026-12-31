@@ -423,6 +423,20 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                         lang,
                         rendered
                     );
+                    let expected_ext = if lang.is_zh() {
+                        "外置 Samsung T9 · 1.20 TB / 2.00 TB (60%)"
+                    } else {
+                        "EXT Samsung T9 · 1.20 TB / 2.00 TB (60%)"
+                    };
+                    assert!(
+                        rendered.contains(expected_ext),
+                        "Desktop Disk card missing external volume '{}' at {}x{} ({:?}):\n{}",
+                        expected_ext,
+                        w,
+                        h,
+                        lang,
+                        rendered
+                    );
                 }
                 if w >= 38 && h >= 14 {
                     assert!(
@@ -1109,7 +1123,7 @@ fn test_mobile_and_desktop_information_parity() {
         .draw(|f| render_disk_modal(f, f.area(), &snap, &mut disk_ts, &disk_ctx_storage, &theme, &mut hits))
         .unwrap();
     let stor_txt = buffer_to_text(terminal.backend().buffer());
-    for needle in ["应用程序", "116.12 GB", "系统数据", "45.91 GB", "废纸篓"] {
+    for needle in ["应用程序", "116.12 GB", "系统数据", "45.91 GB", "废纸篓", "Macintosh HD", "Samsung T9"] {
         assert!(stor_txt.contains(needle), "Storage Overview missing '{}':\n{}", needle, stor_txt);
     }
 
@@ -1723,6 +1737,42 @@ fn test_mobile_and_desktop_information_parity() {
         capacity_bytes: Some(4_000_000_000_000),
         is_waiting_for_device: false,
         is_network_fallback: false,
+        show_layout: false,
+        drive_layout: Some(crate::state::DriveLayoutInfo {
+            controller_name: "Apple SSD Controller".to_string(),
+            partition_scheme: "GPT (GUID Partition Table)".to_string(),
+            block_size_bytes: 4096,
+            total_bytes: 500_277_792_768,
+            removable: false,
+            ejectable: false,
+            trim_supported: Some(true),
+            partitions: vec![
+                crate::state::DiskPartitionInfo {
+                    bsd_name: "disk0s1".to_string(),
+                    label: "iSCPreboot".to_string(),
+                    size_bytes: 576_716_800,
+                    content_type: "Apple_APFS_ISC".to_string(),
+                    role_desc: "引导与安全固件".to_string(),
+                    is_writable: true,
+                },
+                crate::state::DiskPartitionInfo {
+                    bsd_name: "disk0s2".to_string(),
+                    label: "Macintosh HD".to_string(),
+                    size_bytes: 494_332_366_848,
+                    content_type: "Apple_APFS".to_string(),
+                    role_desc: "主系统与用户数据容器".to_string(),
+                    is_writable: true,
+                },
+                crate::state::DiskPartitionInfo {
+                    bsd_name: "disk0s3".to_string(),
+                    label: "Recovery".to_string(),
+                    size_bytes: 5_368_664_064,
+                    content_type: "Apple_APFS_Recovery".to_string(),
+                    role_desc: "恢复模式".to_string(),
+                    is_writable: true,
+                },
+            ],
+        }),
         read_bps: 5_200.0 * 1024.0 * 1024.0,
         write_bps: 4_100.0 * 1024.0 * 1024.0,
         peak_read_bps: 6_100.0 * 1024.0 * 1024.0,
@@ -1743,7 +1793,6 @@ fn test_mobile_and_desktop_information_parity() {
             written_tb: Some(0.86),
             power_on_hours: Some(32),
         },
-        system_power_w: Some(18.5),
         internal_ssd_power_w: Some(0.45),
         history_ordered: hist_arr,
     };
@@ -1778,7 +1827,6 @@ fn test_mobile_and_desktop_information_parity() {
         "S1 44°C · S2 56°C",
         "NVMe SMART",
         "100%",
-        "18.50W",
         "0.45W",
         "[z]清零峰值",
     ] {
@@ -1786,6 +1834,14 @@ fn test_mobile_and_desktop_information_parity() {
             desk_mon_txt.contains(needle),
             "Desktop I/O monitor missing '{}':\n{}",
             needle,
+            desk_mon_txt
+        );
+    }
+    for removed in ["整机功耗", "单口瓦数", "18.50W"] {
+        assert!(
+            !desk_mon_txt.contains(removed),
+            "Desktop I/O monitor should not contain '{}':\n{}",
+            removed,
             desk_mon_txt
         );
     }
@@ -1807,12 +1863,130 @@ fn test_mobile_and_desktop_information_parity() {
         })
         .unwrap();
     let mob_mon_txt = buffer_to_text(mob_term.backend().buffer());
-    for needle in ["OWC Express 1M2 80G", "disk4", "48.0°C", "18.50W", "0.45W"] {
+    for needle in ["OWC Express 1M2 80G", "disk4", "48.0°C", "0.45W"] {
         assert!(
             mob_mon_txt.contains(needle),
             "Mobile 42x40 I/O monitor missing '{}':\n{}",
             needle,
             mob_mon_txt
+        );
+    }
+
+    // Verify `[p]硬盘组成与分区` view renders cleanly on both 140x44 and 42x40
+    let mut layout_mon = sample_mon.clone();
+    layout_mon.show_layout = true;
+    let layout_ctx = NetModalContext {
+        tab: NetModalTab::IoDevices,
+        io_monitor: Some(&layout_mon),
+        ..desk_wifi_ctx
+    };
+    desk_term
+        .draw(|f| {
+            render_net_modal(
+                f,
+                f.area(),
+                &snap,
+                &mut net_ts,
+                &mut dev_ts,
+                &mut bt_ts,
+                &mut io_ts,
+                &layout_ctx,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let desk_layout_txt = buffer_to_text(desk_term.backend().buffer());
+    assert!(
+        !desk_layout_txt.contains("─制造厂商"),
+        "I/O summary border must not bleed behind monitor header:\n{}",
+        desk_layout_txt
+    );
+    for needle in [
+        "Apple SSD Controller",
+        "GPT",
+        "disk0s1",
+        "iSCPreboot",
+        "disk0s2",
+        "Macintosh HD",
+        "disk0s3",
+        "Recovery",
+        "500.28 GB",
+        "465.92 GiB",
+        "[p]实时速率波形",
+    ] {
+        assert!(
+            desk_layout_txt.contains(needle),
+            "Desktop drive layout view missing '{}':\n{}",
+            needle,
+            desk_layout_txt
+        );
+    }
+
+    mob_term
+        .draw(|f| {
+            render_net_modal(
+                f,
+                f.area(),
+                &snap,
+                &mut net_ts,
+                &mut dev_ts,
+                &mut bt_ts,
+                &mut io_ts,
+                &layout_ctx,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let mob_layout_txt = buffer_to_text(mob_term.backend().buffer());
+    for needle in ["Apple SSD Controller", "disk0s1", "disk0s2", "disk0s3"] {
+        assert!(
+            mob_layout_txt.contains(needle),
+            "Mobile 42x40 drive layout view missing '{}':\n{}",
+            needle,
+            mob_layout_txt
+        );
+    }
+
+    // Verify English mode has zero leaked Chinese partition descriptions
+    let en_layout_ctx = NetModalContext {
+        tab: NetModalTab::IoDevices,
+        io_monitor: Some(&layout_mon),
+        lang: Lang::En,
+        ..desk_wifi_ctx
+    };
+    desk_term
+        .draw(|f| {
+            render_net_modal(
+                f,
+                f.area(),
+                &snap,
+                &mut net_ts,
+                &mut dev_ts,
+                &mut bt_ts,
+                &mut io_ts,
+                &en_layout_ctx,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let en_layout_txt = buffer_to_text(desk_term.backend().buffer());
+    for needle in ["Boot & Security", "OS & User Data", "Recovery OS"] {
+        assert!(
+            en_layout_txt.contains(needle),
+            "English drive layout missing '{}':\n{}",
+            needle,
+            en_layout_txt
+        );
+    }
+    for leaked in ["引导", "系统与用户", "恢复模式", "恢复与急救"] {
+        assert!(
+            !en_layout_txt.contains(leaked),
+            "English drive layout leaked Chinese '{}':\n{}",
+            leaked,
+            en_layout_txt
         );
     }
 }

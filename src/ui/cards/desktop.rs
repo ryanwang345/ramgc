@@ -6,8 +6,9 @@ use super::{
 };
 use crate::state::{
     calc_other_watts_precise, format_fan_watts, format_gb_decimal, format_gib, format_gib_short,
-    format_rate, format_ssd_watts, format_watts, BluetoothSnapshot, IoDeviceKind,
-    IoDevicesSnapshot, LanDevice, SystemSnapshot, TelemetryHistory, WifiStatus,
+    format_rate, format_ssd_watts, format_storage_size, format_watts, BluetoothSnapshot,
+    IoDeviceKind, IoDevicesSnapshot, LanDevice, SystemSnapshot, TelemetryHistory, VolumeInfo,
+    WifiStatus,
 };
 use crate::ui::actions::{display_width, truncate_to_width, HitMap, UiAction};
 use crate::ui::i18n::{pressure_label, Lang};
@@ -344,18 +345,12 @@ pub(super) fn render_disk_card(
     );
 
     if chunks[2].height >= 2 {
-        let mut info_lines = Vec::with_capacity(2);
+        let mut info_lines = Vec::with_capacity(chunks[2].height as usize);
         let avail_bytes = snap.disk.total_bytes.saturating_sub(snap.disk.used_bytes);
         let ssd_pwr_tag = snap
             .disk
             .ssd_power_watts
-            .map(|sw| {
-                if lang.is_zh() {
-                    format!(" · SSD {}", format_ssd_watts(sw))
-                } else {
-                    format!(" · SSD {}", format_ssd_watts(sw))
-                }
-            })
+            .map(|sw| format!(" · SSD {}", format_ssd_watts(sw)))
             .unwrap_or_default();
         let avail_line = if lang.is_zh() {
             format!(
@@ -376,14 +371,54 @@ pub(super) fn render_disk_card(
             truncate_to_width(&avail_line, chunks[2].width),
             Style::default().fg(theme.text_muted),
         )));
-        info_lines.push(Line::from(Span::styled(
-            if lang.is_zh() {
-                "缓存 · 大文件 · 系统文件 · 全盘浏览 [d]"
-            } else {
-                "Cache · Large · System · File Browser [d]"
-            },
-            Style::default().fg(theme.teal),
-        )));
+
+        let ext_vols: Vec<&VolumeInfo> =
+            snap.disk.volumes.iter().filter(|v| !v.is_internal).collect();
+        if chunks[2].height >= 3 && !ext_vols.is_empty() {
+            let max_ext = (chunks[2].height as usize).saturating_sub(2);
+            let shown = ext_vols.len().min(max_ext);
+            for (idx, vol) in ext_vols.iter().take(shown).enumerate() {
+                let extra = if idx + 1 == shown {
+                    ext_vols.len().saturating_sub(shown)
+                } else {
+                    0
+                };
+                info_lines.push(build_external_volume_line(
+                    vol,
+                    extra,
+                    "",
+                    chunks[2].width,
+                    theme,
+                    lang,
+                ));
+            }
+            info_lines.push(Line::from(Span::styled(
+                if lang.is_zh() {
+                    "缓存 · 大文件 · 系统文件 · 全盘浏览 [d]"
+                } else {
+                    "Cache · Large · System · File Browser [d]"
+                },
+                Style::default().fg(theme.teal),
+            )));
+        } else if !ext_vols.is_empty() {
+            info_lines.push(build_external_volume_line(
+                ext_vols[0],
+                ext_vols.len().saturating_sub(1),
+                " · [d]",
+                chunks[2].width,
+                theme,
+                lang,
+            ));
+        } else {
+            info_lines.push(Line::from(Span::styled(
+                if lang.is_zh() {
+                    "缓存 · 大文件 · 系统文件 · 全盘浏览 [d]"
+                } else {
+                    "Cache · Large · System · File Browser [d]"
+                },
+                Style::default().fg(theme.teal),
+            )));
+        }
         f.render_widget(Paragraph::new(info_lines), chunks[2]);
     }
 
@@ -408,6 +443,73 @@ pub(super) fn render_disk_card(
         if lang.is_zh() { "管文件>" } else { "Files>" },
         Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
     );
+}
+
+fn build_external_volume_line(
+    vol: &VolumeInfo,
+    extra_count: usize,
+    suffix: &str,
+    max_width: u16,
+    theme: &Theme,
+    lang: Lang,
+) -> Line<'static> {
+    let ext_pct = if vol.total_bytes > 0 {
+        (vol.used_bytes as f64 / vol.total_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let tag = if lang.is_zh() { "外置 " } else { "EXT " };
+    let more_tag = if extra_count > 0 {
+        format!(" +{}", extra_count)
+    } else {
+        String::new()
+    };
+    let size_part = format!(
+        " · {} / {} ",
+        format_storage_size(vol.used_bytes),
+        format_storage_size(vol.total_bytes)
+    );
+    let pct_part = format!("({:.0}%)", ext_pct);
+    let fixed_w = display_width(tag)
+        + display_width(&size_part)
+        + display_width(&pct_part)
+        + display_width(&more_tag)
+        + display_width(suffix);
+    let name_budget = max_width.saturating_sub(fixed_w);
+
+    if name_budget >= 4 {
+        let name = truncate_to_width(&vol.name, name_budget);
+        let mut spans = vec![
+            Span::styled(
+                tag,
+                Style::default()
+                    .fg(theme.amber)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(name, Style::default().fg(theme.text_primary)),
+            Span::styled(size_part, Style::default().fg(theme.text_muted)),
+            Span::styled(
+                pct_part,
+                Style::default().fg(theme.load_color(ext_pct as f32)),
+            ),
+        ];
+        if !more_tag.is_empty() {
+            spans.push(Span::styled(more_tag, Style::default().fg(theme.text_muted)));
+        }
+        if !suffix.is_empty() {
+            spans.push(Span::styled(
+                suffix.to_string(),
+                Style::default().fg(theme.teal),
+            ));
+        }
+        Line::from(spans)
+    } else {
+        let full = format!("{}{}{}{}{}{}", tag, vol.name, size_part, pct_part, more_tag, suffix);
+        Line::from(Span::styled(
+            truncate_to_width(&full, max_width),
+            Style::default().fg(theme.amber),
+        ))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

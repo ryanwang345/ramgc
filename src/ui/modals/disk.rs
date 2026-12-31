@@ -203,6 +203,21 @@ pub fn render_disk_modal(
         };
         let ssd_h = if inner.height >= 24 && !narrow { 1 } else { 0 };
         let banner_h = if ctx.banner.is_some() { 1 } else { 0 };
+        let vol_count = snap.disk.volumes.len();
+        let max_vol_h = if narrow {
+            (vol_count.min(2) as u16) + 1
+        } else {
+            (vol_count.min(3) as u16) + 1
+        };
+        let min_cat_h = 13u16;
+        let used_without_vol = tab_h + storage_hdr_h + banner_h + ssd_h + bar_h;
+        let vol_h = if vol_count == 0
+            || inner.height < used_without_vol + min_cat_h + max_vol_h
+        {
+            0
+        } else {
+            max_vol_h
+        };
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -210,6 +225,7 @@ pub fn render_disk_modal(
                 Constraint::Length(storage_hdr_h),
                 Constraint::Length(banner_h),
                 Constraint::Min(6),
+                Constraint::Length(vol_h),
                 Constraint::Length(ssd_h),
                 Constraint::Length(bar_h),
             ])
@@ -223,10 +239,13 @@ pub fn render_disk_modal(
             }
         }
         render_apple_category_list(f, chunks[3], snap, ctx, narrow, zh, theme, hits);
-        if ssd_h > 0 {
-            render_ssd_row(f, chunks[4], snap, narrow, zh, theme);
+        if vol_h > 0 {
+            render_volumes_row(f, chunks[4], snap, narrow, zh, theme, hits);
         }
-        render_button_bar(f, chunks[5], &btns, theme.text_muted, hits);
+        if ssd_h > 0 {
+            render_ssd_row(f, chunks[5], snap, narrow, zh, theme);
+        }
+        render_button_bar(f, chunks[6], &btns, theme.text_muted, hits);
     } else {
         let ssd_h = if narrow { 2 } else { 1 };
         let vol_count = snap.disk.volumes.len();

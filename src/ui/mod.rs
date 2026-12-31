@@ -26,7 +26,9 @@ use crate::collectors::files::{
     delete_permanently, empty_trash, inspect_file, is_protected_delete_target, list_directory,
     move_to_trash, quick_roots, rename_entry, reveal_in_file_manager,
 };
-use crate::collectors::io_devices::{sample_all_block_devices, sample_block_device_stats};
+use crate::collectors::io_devices::{
+    read_drive_layout, sample_all_block_devices, sample_block_device_stats,
+};
 use crate::collectors::ram::inspect_process;
 use crate::collectors::SystemCollector;
 use crate::config::AppConfig;
@@ -477,6 +479,7 @@ impl IoMonitorTracker {
                 .map(|i| (i.rx_bytes, i.tx_bytes))
         });
 
+        let drive_layout = target_bsd.as_deref().and_then(read_drive_layout);
         let mut view = IoMonitorViewData {
             device_name: dev.name.clone(),
             vendor_name: dev.vendor.clone(),
@@ -490,7 +493,8 @@ impl IoMonitorTracker {
             capacity_bytes: dev.capacity_bytes,
             is_waiting_for_device: watch_external_tb && prev_raw.is_none(),
             is_network_fallback: watch_net_iface.is_some() && prev_raw.is_none(),
-            system_power_w: snap.system_power_watts,
+            show_layout: false,
+            drive_layout,
             internal_ssd_power_w: snap.disk.ssd_power_watts,
             history_ordered: [(0.0, 0.0); HISTORY_LEN],
             ..Default::default()
@@ -547,13 +551,21 @@ impl IoMonitorTracker {
         self.view.history_ordered = [(0.0, 0.0); HISTORY_LEN];
     }
 
+    fn toggle_layout(&mut self) {
+        self.view.show_layout = !self.view.show_layout;
+        if self.view.show_layout {
+            if let Some(ref bsd) = self.target_bsd {
+                self.view.drive_layout = read_drive_layout(bsd);
+            }
+        }
+    }
+
     fn sample_tick(&mut self, snap: &SystemSnapshot, lang: crate::ui::i18n::Lang) {
         let now = Instant::now();
         let dt = now.duration_since(self.prev_time).as_secs_f64().max(0.05);
         self.prev_time = now;
 
         self.view.kind_label = self.source_kind.label(lang.is_zh()).to_string();
-        self.view.system_power_w = snap.system_power_watts;
         self.view.internal_ssd_power_w = snap.disk.ssd_power_watts;
 
         // Auto-attach newly plugged external enclosure when watching a Thunderbolt/USB4 bus
@@ -573,6 +585,7 @@ impl IoMonitorTracker {
                 self.view.transport = ext.interconnect.clone();
                 self.view.is_waiting_for_device = false;
                 self.view.smart = ext.smart.clone();
+                self.view.drive_layout = read_drive_layout(&ext.bsd_name);
                 self.prev_raw = Some(ext);
                 return;
             }
@@ -1909,6 +1922,12 @@ impl TuiApp {
             {
                 Some(UiAction::IoResetPeak)
             }
+            KeyCode::Char('p')
+                if self.net_modal.tab == NetModalTab::IoDevices
+                    && self.net_modal.io_monitor.is_some() =>
+            {
+                Some(UiAction::IoToggleLayout)
+            }
             KeyCode::Up | KeyCode::Left | KeyCode::Char('w') => {
                 match self.net_modal.tab {
                     NetModalTab::WifiDevices => {
@@ -2849,6 +2868,11 @@ impl TuiApp {
             UiAction::IoResetPeak => {
                 if let Some(ref mut mon) = self.net_modal.io_monitor {
                     mon.reset_peaks();
+                }
+            }
+            UiAction::IoToggleLayout => {
+                if let Some(ref mut mon) = self.net_modal.io_monitor {
+                    mon.toggle_layout();
                 }
             }
             UiAction::NetTermPort => self.terminate_selected_port(),

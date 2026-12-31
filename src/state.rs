@@ -694,6 +694,30 @@ pub struct BlockDeviceRawStats {
     pub smart: NvmeSmartInfo,
 }
 
+/// Single partition or container slice reported under a physical drive (`disk0s1`, `disk4s2`, ...).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DiskPartitionInfo {
+    pub bsd_name: String,
+    pub label: String,
+    pub size_bytes: u64,
+    pub content_type: String,
+    pub role_desc: String,
+    pub is_writable: bool,
+}
+
+/// Complete physical-to-logical anatomy of a drive (`Controller -> Whole Disk -> Partitions`).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DriveLayoutInfo {
+    pub controller_name: String,
+    pub partition_scheme: String,
+    pub block_size_bytes: u64,
+    pub total_bytes: u64,
+    pub removable: bool,
+    pub ejectable: bool,
+    pub trim_supported: Option<bool>,
+    pub partitions: Vec<DiskPartitionInfo>,
+}
+
 /// Live computed telemetry snapshot shown in the per-device I/O monitor view.
 #[derive(Debug, Clone)]
 pub struct IoMonitorViewData {
@@ -709,6 +733,8 @@ pub struct IoMonitorViewData {
     pub capacity_bytes: Option<u64>,
     pub is_waiting_for_device: bool,
     pub is_network_fallback: bool,
+    pub show_layout: bool,
+    pub drive_layout: Option<DriveLayoutInfo>,
     pub read_bps: f64,
     pub write_bps: f64,
     pub peak_read_bps: f64,
@@ -722,7 +748,6 @@ pub struct IoMonitorViewData {
     pub errors: u64,
     pub retries: u64,
     pub smart: NvmeSmartInfo,
-    pub system_power_w: Option<f32>,
     pub internal_ssd_power_w: Option<f32>,
     pub history_ordered: [(f64, f64); HISTORY_LEN],
 }
@@ -742,6 +767,8 @@ impl Default for IoMonitorViewData {
             capacity_bytes: None,
             is_waiting_for_device: false,
             is_network_fallback: false,
+            show_layout: false,
+            drive_layout: None,
             read_bps: 0.0,
             write_bps: 0.0,
             peak_read_bps: 0.0,
@@ -755,7 +782,6 @@ impl Default for IoMonitorViewData {
             errors: 0,
             retries: 0,
             smart: NvmeSmartInfo::default(),
-            system_power_w: None,
             internal_ssd_power_w: None,
             history_ordered: [(0.0, 0.0); HISTORY_LEN],
         }
