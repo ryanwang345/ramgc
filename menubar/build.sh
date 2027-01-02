@@ -17,6 +17,9 @@ echo "[2/4] Assembling app bundle structure..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp "$SCRIPT_DIR/Info.plist" "$APP_DIR/Contents/Info.plist"
+if [[ -f "$SCRIPT_DIR/AppIcon.icns" ]]; then
+  cp "$SCRIPT_DIR/AppIcon.icns" "$RES_DIR/AppIcon.icns"
+fi
 cp "$REPO_ROOT/target/release/vitals" "$MACOS_DIR/vitals"
 chmod +x "$MACOS_DIR/vitals"
 

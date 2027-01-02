@@ -90,6 +90,10 @@ struct Cli {
     #[arg(long)]
     json: bool,
 
+    /// Continuously stream compact newline-delimited JSON snapshots (for menu bar / daemons)
+    #[arg(long)]
+    stream: bool,
+
     /// Output ultra-compact single-line summary for tmux / SketchyBar / Starship
     #[arg(long)]
     status_bar: bool,
@@ -336,6 +340,12 @@ pub fn run() {
     let eff_alert_ram = cli.alert_ram.or(cfg.alert_ram_gb);
     let eff_alert_temp = cli.alert_temp.or(cfg.alert_temp_c);
 
+    if cli.stream {
+        let interval_ms = cli.interval.unwrap_or(cfg.interval_ms).clamp(250, 60_000);
+        run_json_stream(interval_ms, cfg.protected_names.clone());
+        return;
+    }
+
     if cli.json || cli.once || cli.status_bar {
         let mut collector = SystemCollector::with_protected(cfg.protected_names.clone());
         // Wait 250ms so CPU / Disk IO / Network / VM paging deltas are real
@@ -366,6 +376,37 @@ pub fn run() {
     }
 
     run_tui_from_cli(&cli, &cfg);
+}
+
+fn run_json_stream(interval_ms: u64, protected_names: Vec<String>) {
+    use std::io::Write;
+    use std::time::Instant;
+
+    let mut collector = SystemCollector::with_protected(protected_names);
+    let interval = Duration::from_millis(interval_ms);
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut buf: Vec<u8> = Vec::with_capacity(32 * 1024);
+
+    // One-time warm-up delta so the very first streamed snapshot has real CPU/IO/IOReport readings
+    std::thread::sleep(Duration::from_millis(interval_ms.min(500)));
+
+    loop {
+        let cycle_start = Instant::now();
+        let snap = collector.sample(true);
+        buf.clear();
+        if serde_json::to_writer(&mut buf, &snap).is_ok() {
+            buf.push(b'\n');
+            if out.write_all(&buf).is_err() || out.flush().is_err() {
+                // Reader closed the pipe (e.g. menu bar quit or restarted interval)
+                break;
+            }
+        }
+        let elapsed = cycle_start.elapsed();
+        if let Some(remain) = interval.checked_sub(elapsed) {
+            std::thread::sleep(remain);
+        }
+    }
 }
 
 fn run_tui_from_cli(cli: &Cli, cfg: &AppConfig) {

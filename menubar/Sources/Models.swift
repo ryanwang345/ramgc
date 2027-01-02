@@ -37,6 +37,7 @@ struct CpuInfo: Codable, Sendable {
     let e_core_count: Int
     let load_avg: [Double]
     let uptime_secs: UInt64
+    let per_core_pct: [Double]?
 
     var totalPct: Double {
         max(0, min(100, user_pct + system_pct))
@@ -46,6 +47,12 @@ struct CpuInfo: Codable, Sendable {
 struct GpuInfo: Codable, Sendable {
     let chip_name: String
     let core_count: Int
+    let die_core_slots: Int?
+    let mgpu_count: Int?
+    let gp_count: Int?
+    let gpu_gen: Int?
+    let metal_plugin: String?
+    let core_masks: [UInt32]?
     let device_pct: Double
     let render_pct: Double
     let tiler_pct: Double
@@ -53,6 +60,11 @@ struct GpuInfo: Codable, Sendable {
     let power_watts: Double?
     let in_use_mem_bytes: UInt64
     let alloc_mem_bytes: UInt64
+    let pb_size_bytes: UInt64?
+    let tiled_scene_bytes: UInt64?
+    let split_scene_count: Int?
+    let recovery_count: Int?
+    let last_submit_pid: Int?
 }
 
 struct DiskInfo: Codable, Sendable {
@@ -92,6 +104,9 @@ struct RamInfo: Codable, Sendable {
     let compressed_bytes: UInt64
     let swap_used_bytes: UInt64
     let swap_total_bytes: UInt64
+    let pageins_per_sec: Double?
+    let pageouts_per_sec: Double?
+    let decompressions_per_sec: Double?
     let pressure: String
 
     var usedFraction: Double {
@@ -123,11 +138,22 @@ struct FanItem: Codable, Sendable, Identifiable {
     var id: Int { index }
 }
 
+struct NetInterfaceItem: Codable, Sendable, Identifiable {
+    let name: String
+    let ipv4: String?
+    let rx_bytes: UInt64
+    let tx_bytes: UInt64
+    let is_up: Bool
+
+    var id: String { name }
+}
+
 struct NetInfo: Codable, Sendable {
     let down_bytes_per_sec: Double
     let up_bytes_per_sec: Double
     let local_ip: String
     let primary_iface: String
+    let interfaces: [NetInterfaceItem]?
 }
 
 struct ProcessItem: Codable, Sendable, Identifiable {
@@ -190,6 +216,12 @@ enum Fmt {
     static func temp(_ c: Double?) -> String {
         guard let c else { return "--°C" }
         return String(format: "%.0f°C", c)
+    }
+
+    static func memMB(_ bytes: UInt64) -> String {
+        let mb = Double(bytes) / 1_048_576.0
+        if mb >= 1024 { return String(format: "%.2f GB", mb / 1024.0) }
+        return String(format: "%.1f MB", mb)
     }
 
     static func watts(_ w: Double?) -> String {
