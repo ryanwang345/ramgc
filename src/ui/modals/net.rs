@@ -3130,6 +3130,47 @@ fn format_io_latency_us(us_opt: Option<f64>) -> String {
     }
 }
 
+fn format_nvme_watts(w: f32) -> String {
+    if w >= 0.1 {
+        format!("{:.2}W", w)
+    } else {
+        format!("{:.4}W", w)
+    }
+}
+
+fn format_compact_count(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.1}B", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_tb_or_gb(tb_opt: Option<f64>) -> String {
+    match tb_opt {
+        Some(tb) if tb >= 1.0 => format!("{:.2}T", tb),
+        Some(tb) => format!("{:.0}G", tb * 1000.0),
+        None => "-".to_string(),
+    }
+}
+
+fn format_with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
 fn render_io_monitor_view(
     f: &mut Frame,
     area: Rect,
@@ -3188,6 +3229,40 @@ fn render_io_monitor_view(
     let vendor_lbl = mon.vendor_name.as_deref().unwrap_or("-");
     let fw_lbl = mon.firmware_rev.as_deref().unwrap_or("-");
     let sn_lbl = mon.serial_number.as_deref().unwrap_or("-");
+    let (pwr_badge, pwr_col) = match (mon.power_state_cur, mon.power_state_max) {
+        (Some(cur), Some(max)) if cur >= max => (
+            if zh {
+                format!("● 正常供电 (PS {}/{})", cur, max)
+            } else {
+                format!("● Powered (PS {}/{})", cur, max)
+            },
+            theme.green,
+        ),
+        (Some(cur), Some(max)) if cur > 0 => (
+            if zh {
+                format!("◐ 节能待机 (PS {}/{})", cur, max)
+            } else {
+                format!("◐ Low Power (PS {}/{})", cur, max)
+            },
+            theme.amber,
+        ),
+        (Some(cur), Some(max)) => (
+            if zh {
+                format!("○ 休眠省电 (PS {}/{})", cur, max)
+            } else {
+                format!("○ Sleeping (PS {}/{})", cur, max)
+            },
+            theme.text_muted,
+        ),
+        _ if mon.is_waiting_for_device => (
+            if zh { "○ 未接入供电".to_string() } else { "○ Unplugged".to_string() },
+            theme.text_muted,
+        ),
+        _ => (
+            if zh { "● 已通电".to_string() } else { "● Active".to_string() },
+            theme.green,
+        ),
+    };
 
     let hdr_lines = if narrow {
         vec![
@@ -3202,13 +3277,17 @@ fn render_io_monitor_view(
                 Span::styled(format!("{} · {} · {}", mon.transport, cap_lbl, bsd_lbl), Style::default().fg(theme.teal)),
                 Span::styled(format!("  [{}]", loc_tag), Style::default().fg(theme.amber)),
             ]),
-            Line::from(Span::styled(
-                truncate_to_width(
-                    &format!("{} {} · FW {}", if zh { "厂商" } else { "Mfr" }, vendor_lbl, fw_lbl),
-                    hi.width,
+            Line::from(vec![
+                Span::styled(
+                    truncate_to_width(
+                        &format!("{} {} · FW {}", if zh { "厂商" } else { "Mfr" }, vendor_lbl, fw_lbl),
+                        hi.width.saturating_sub(display_width(&pwr_badge) + 3),
+                    ),
+                    Style::default().fg(theme.text_muted),
                 ),
-                Style::default().fg(theme.text_muted),
-            )),
+                Span::styled(" · ", Style::default().fg(theme.border)),
+                Span::styled(pwr_badge, Style::default().fg(pwr_col).add_modifier(Modifier::BOLD)),
+            ]),
         ]
     } else {
         vec![
@@ -3234,9 +3313,12 @@ fn render_io_monitor_view(
                 Span::styled("  │  ", Style::default().fg(theme.border)),
                 Span::styled(if zh { "序列号 " } else { "S/N " }, Style::default().fg(theme.text_muted)),
                 Span::styled(
-                    truncate_to_width(sn_lbl, hi.width.saturating_sub(42)),
+                    truncate_to_width(sn_lbl, hi.width.saturating_sub(display_width(&pwr_badge) + 52)),
                     Style::default().fg(theme.text_muted),
                 ),
+                Span::styled("  │  ", Style::default().fg(theme.border)),
+                Span::styled(if zh { "供电 " } else { "Power " }, Style::default().fg(theme.text_muted)),
+                Span::styled(pwr_badge, Style::default().fg(pwr_col).add_modifier(Modifier::BOLD)),
             ]),
         ]
     };
@@ -3266,9 +3348,9 @@ fn render_io_monitor_view(
         Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Ratio(38, 100),
                 Constraint::Ratio(32, 100),
-                Constraint::Ratio(30, 100),
+                Constraint::Ratio(32, 100),
+                Constraint::Ratio(36, 100),
             ])
             .split(chunks[1])
     };
@@ -3486,6 +3568,29 @@ fn render_io_monitor_view(
             ])
         };
 
+        let health_spare = match (mon.smart.available_spare_pct, mon.smart.spare_threshold_pct) {
+            (Some(sp), Some(th)) => {
+                if zh {
+                    format!(" · 备用 {}% (≥{}%)", sp, th)
+                } else {
+                    format!(" · Spare {}% (≥{}%)", sp, th)
+                }
+            }
+            (Some(sp), None) => {
+                if zh {
+                    format!(" · 备用 {}%", sp)
+                } else {
+                    format!(" · Spare {}%", sp)
+                }
+            }
+            _ => String::new(),
+        };
+        let warn_flag = mon.smart.critical_warning.unwrap_or(0);
+        let warn_tag = if warn_flag != 0 {
+            format!(" · CW:0x{:02x}", warn_flag)
+        } else {
+            String::new()
+        };
         let mut ls = vec![
             Line::from(vec![
                 Span::styled(if zh { "复合温度  " } else { "Composite " }, Style::default().fg(theme.text_muted)),
@@ -3494,6 +3599,7 @@ fn render_io_monitor_view(
                     Style::default().fg(temp_col).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(temp_tag, Style::default().fg(temp_col)),
+                Span::styled(warn_tag, Style::default().fg(theme.red).add_modifier(Modifier::BOLD)),
             ]),
             sensor_line,
             Line::from(vec![
@@ -3502,19 +3608,47 @@ fn render_io_monitor_view(
                     mon.smart.health_pct.map(|h| format!("{}%", h)).unwrap_or_else(|| "-".into()),
                     Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
                 ),
+                Span::styled(health_spare, Style::default().fg(theme.text_muted)),
             ]),
             Line::from(vec![
                 Span::styled(
-                    format!(
-                        "TBW  R:{} / W:{}",
-                        mon.smart.read_tb.map(|v| format!("{:.2}T", v)).unwrap_or_else(|| "-".into()),
-                        mon.smart.written_tb.map(|v| format!("{:.2}T", v)).unwrap_or_else(|| "-".into()),
+                    truncate_to_width(
+                        &format!(
+                            "TBW  R:{} / W:{}",
+                            format_tb_or_gb(mon.smart.read_tb),
+                            format_tb_or_gb(mon.smart.written_tb),
+                        ),
+                        ti.width,
                     ),
                     Style::default().fg(theme.text_muted),
                 ),
             ]),
         ];
-        if let Some(poh) = mon.smart.power_on_hours {
+        if mon.smart.power_cycles.is_some()
+            || mon.smart.unsafe_shutdowns.is_some()
+            || mon.smart.media_errors.is_some()
+        {
+            let poh_s = mon.smart.power_on_hours.map(|h| format!("{}h", h)).unwrap_or_else(|| "-".into());
+            let cyc_s = mon.smart.power_cycles.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
+            let unsf_s = mon.smart.unsafe_shutdowns.map(|u| u.to_string()).unwrap_or_else(|| "-".into());
+            let err_s = mon.smart.media_errors.unwrap_or(0).saturating_add(mon.smart.error_log_entries.unwrap_or(0));
+            let err_col = if err_s > 0 { theme.red } else { theme.text_muted };
+            let summary = if zh {
+                format!("通电 {} · {}次 · 异常{} · ", poh_s, cyc_s, unsf_s)
+            } else {
+                format!("POH {} · Cyc {} · Unsf {} · ", poh_s, cyc_s, unsf_s)
+            };
+            ls.push(Line::from(vec![
+                Span::styled(
+                    truncate_to_width(&summary, ti.width.saturating_sub(6)),
+                    Style::default().fg(theme.text_muted),
+                ),
+                Span::styled(
+                    format!("{}{}", if zh { "错" } else { "E" }, err_s),
+                    Style::default().fg(err_col),
+                ),
+            ]));
+        } else if let Some(poh) = mon.smart.power_on_hours {
             ls.push(Line::from(Span::styled(
                 format!("{}: {} h", if zh { "通电时间" } else { "Power-On" }, poh),
                 Style::default().fg(theme.text_muted),
@@ -3532,10 +3666,17 @@ fn render_io_monitor_view(
     };
     f.render_widget(Paragraph::new(temp_lines), ti);
 
-    // KPI 3: Power Reference (Internal SSD PH*R)
+    // KPI 3: NVMe Identify Controller Specs & Power States (native IOKit, zero smartctl)
+    let has_specs = mon.nvme_specs.is_some();
     let pwr_block = Block::default()
         .title(Span::styled(
-            if zh { " 功耗参考 (SMC) " } else { " Power Ref (SMC) " },
+            if has_specs {
+                if zh { " NVMe 规格与功耗 " } else { " NVMe Specs & Power " }
+            } else if zh {
+                " 功耗参考 (SMC) "
+            } else {
+                " Power Ref (SMC) "
+            },
             Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -3551,10 +3692,180 @@ fn render_io_monitor_view(
         .unwrap_or_else(|| "-".to_string());
 
     let pwr_lines = if narrow {
-        vec![Line::from(vec![
-            Span::styled(if zh { "内置SSD " } else { "Int SSD " }, Style::default().fg(theme.text_muted)),
-            Span::styled(int_w_s, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
-        ])]
+        let mut spans = Vec::new();
+        if let Some(ref specs) = mon.nvme_specs {
+            if let Some(ref ver) = specs.nvme_version {
+                spans.push(Span::styled(format!("NVMe {} ", ver), Style::default().fg(theme.teal)));
+            }
+            if let Some(ps0) = specs.power_states.first() {
+                spans.push(Span::styled(
+                    format!("PS0 {} ", format_nvme_watts(ps0.max_watts)),
+                    Style::default().fg(theme.amber),
+                ));
+            }
+        }
+        spans.push(Span::styled(
+            if zh { "内置SSD " } else { "Int SSD " },
+            Style::default().fg(theme.text_muted),
+        ));
+        spans.push(Span::styled(
+            int_w_s,
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        ));
+        vec![Line::from(spans)]
+    } else if let Some(ref specs) = mon.nvme_specs {
+        let mut id_parts = Vec::new();
+        if let Some(ref ver) = specs.nvme_version {
+            id_parts.push(format!("NVMe {}", ver));
+        }
+        if let Some(vid) = specs.pci_vendor_id {
+            id_parts.push(format!("VID 0x{:04x}", vid));
+        }
+        if let Some(oui) = specs.ieee_oui {
+            id_parts.push(format!("OUI {:06x}", oui));
+        }
+        let mut cap_parts = Vec::new();
+        if let Some(pages) = specs.max_transfer_pages {
+            cap_parts.push(format!("{} Pages", pages));
+        }
+        if let Some(ns) = specs.num_namespaces {
+            cap_parts.push(format!("NS {}", ns));
+        }
+        if let Some(cid) = specs.controller_id {
+            cap_parts.push(format!("ID {}", cid));
+        }
+        let temp_thr = match (specs.warn_temp_c, specs.crit_temp_c) {
+            (Some(w), Some(c)) => {
+                if zh {
+                    format!("警告 {}°C · 临界 {}°C", w, c)
+                } else {
+                    format!("Warn {}°C · Crit {}°C", w, c)
+                }
+            }
+            (Some(w), None) => format!("{} {}°C", if zh { "警告" } else { "Warn" }, w),
+            _ => "-".to_string(),
+        };
+        let ps_summary = if let Some(ps0) = specs.power_states.first() {
+            let act_s = ps0
+                .active_watts
+                .map(|a| {
+                    if zh {
+                        format!("(活{})", format_nvme_watts(a))
+                    } else {
+                        format!("(act {})", format_nvme_watts(a))
+                    }
+                })
+                .unwrap_or_default();
+            if zh {
+                format!("PS0 {}{} · {}档", format_nvme_watts(ps0.max_watts), act_s, specs.power_states.len())
+            } else {
+                format!("PS0 {}{} · {} PS", format_nvme_watts(ps0.max_watts), act_s, specs.power_states.len())
+            }
+        } else {
+            "-".to_string()
+        };
+        let bottom_line = if !mon.is_external && mon.internal_ssd_power_w.is_some() {
+            Line::from(vec![
+                Span::styled(if zh { "内置SSD   " } else { "Int SSD   " }, Style::default().fg(theme.text_muted)),
+                Span::styled(int_w_s, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)),
+                Span::styled("  (SMC PH*R)", Style::default().fg(theme.teal)),
+            ])
+        } else if mon.smart.host_read_cmds.is_some() || mon.smart.host_write_cmds.is_some() {
+            let rc = mon.smart.host_read_cmds.map(format_compact_count).unwrap_or_else(|| "-".into());
+            let wc = mon.smart.host_write_cmds.map(format_compact_count).unwrap_or_else(|| "-".into());
+            let busy = mon.smart.controller_busy_mins.map(|m| format!(" · {}{}", if zh { "忙" } else { "B:" }, format!("{}m", m))).unwrap_or_default();
+            Line::from(Span::styled(
+                truncate_to_width(
+                    &format!("{} R:{} W:{}{}", if zh { "命令" } else { "Cmd" }, rc, wc, busy),
+                    pi.width,
+                ),
+                Style::default().fg(theme.text_muted),
+            ))
+        } else if let Some(slots) = specs.fw_slots {
+            Line::from(Span::styled(
+                truncate_to_width(
+                    &if zh {
+                        format!(
+                            "固件槽位  {} 槽{}",
+                            slots,
+                            if specs.fw_no_reset { " · 免重启" } else { "" }
+                        )
+                    } else {
+                        format!(
+                            "FW Slots  {}{}",
+                            slots,
+                            if specs.fw_no_reset { " · No Reset" } else { "" }
+                        )
+                    },
+                    pi.width,
+                ),
+                Style::default().fg(theme.text_muted),
+            ))
+        } else {
+            Line::from(Span::styled(
+                if zh { "按 [p] 查看完整档位表" } else { "Press [p] for full PS table" },
+                Style::default().fg(theme.text_muted),
+            ))
+        };
+
+        let mut lines = vec![Line::from(Span::styled(
+            truncate_to_width(&id_parts.join(" · "), pi.width),
+            Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
+        ))];
+        if !cap_parts.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled(if zh { "传输上限  " } else { "Transfer  " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    truncate_to_width(&cap_parts.join(" · "), pi.width.saturating_sub(10)),
+                    Style::default().fg(theme.text_primary),
+                ),
+            ]));
+        }
+        if specs.warn_temp_c.is_some() || specs.crit_temp_c.is_some() {
+            lines.push(Line::from(vec![
+                Span::styled(if zh { "温度阈值  " } else { "Temp Thr  " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    truncate_to_width(&temp_thr, pi.width.saturating_sub(10)),
+                    Style::default().fg(theme.amber),
+                ),
+            ]));
+        }
+        if !specs.power_states.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled(if zh { "功耗档位  " } else { "Power St  " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    truncate_to_width(&ps_summary, pi.width.saturating_sub(10)),
+                    Style::default().fg(theme.text_primary),
+                ),
+            ]));
+        }
+        if let Some(slots) = specs.fw_slots {
+            if lines.len() < 4 {
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width(
+                        &if zh {
+                            format!(
+                                "固件槽位  {} 槽{}",
+                                slots,
+                                if specs.fw_no_reset { " · 免重启" } else { "" }
+                            )
+                        } else {
+                            format!(
+                                "FW Slots  {}{}",
+                                slots,
+                                if specs.fw_no_reset { " · No Reset" } else { "" }
+                            )
+                        },
+                        pi.width,
+                    ),
+                    Style::default().fg(theme.text_muted),
+                )));
+            }
+        }
+        if lines.len() < 5 {
+            lines.push(bottom_line);
+        }
+        lines
     } else {
         vec![
             Line::from(vec![
@@ -4072,6 +4383,914 @@ fn mini_ratio_bar(frac: f64, width: usize) -> String {
     s
 }
 
+fn pad_display_right(s: &str, target_w: u16) -> String {
+    let w = display_width(s);
+    if w >= target_w {
+        truncate_to_width(s, target_w)
+    } else {
+        let mut out = String::with_capacity(s.len() + (target_w - w) as usize);
+        out.push_str(s);
+        for _ in 0..(target_w - w) {
+            out.push(' ');
+        }
+        out
+    }
+}
+
+fn wrap_span_groups<'a>(
+    groups: Vec<Vec<Span<'a>>>,
+    max_w: u16,
+    sep: &'static str,
+    theme: &Theme,
+) -> Vec<Line<'a>> {
+    if groups.is_empty() || max_w == 0 {
+        return Vec::new();
+    }
+    let sep_w = display_width(sep);
+    let mut lines: Vec<Line<'a>> = Vec::new();
+    let mut cur_spans: Vec<Span<'a>> = Vec::new();
+    let mut cur_w: u16 = 0;
+
+    for group in groups {
+        let gw: u16 = group.iter().map(|s| display_width(s.content.as_ref())).sum();
+        if !cur_spans.is_empty() && cur_w + sep_w + gw > max_w {
+            lines.push(Line::from(std::mem::take(&mut cur_spans)));
+            cur_w = 0;
+        }
+        if !cur_spans.is_empty() {
+            cur_spans.push(Span::styled(sep, Style::default().fg(theme.border)));
+            cur_w += sep_w;
+        }
+        cur_w = cur_w.saturating_add(gw);
+        cur_spans.extend(group);
+    }
+    if !cur_spans.is_empty() {
+        lines.push(Line::from(cur_spans));
+    }
+    lines
+}
+
+fn localize_apfs_label(label: &str, zh: bool) -> String {
+    if zh && label.starts_with("APFS Container") {
+        label.replacen("APFS Container", "APFS 容器", 1)
+    } else {
+        label.to_string()
+    }
+}
+
+fn drive_short_type(t: &str, wide: bool) -> &str {
+    if wide {
+        t
+    } else {
+        match t {
+            "Apple_APFS_ISC" => "APFS_ISC",
+            "Apple_APFS_Recovery" => "APFS_Recov",
+            "Apple_APFS" => "APFS",
+            other => other,
+        }
+    }
+}
+
+fn drive_partition_purpose<'a>(content_type: &str, fallback: &'a str, zh: bool) -> &'a str {
+    match (content_type, zh) {
+        ("Apple_APFS_ISC", true) => "引导与安全固件",
+        ("Apple_APFS_ISC", false) => "Boot & Security",
+        ("Apple_APFS", true) => "系统与用户数据",
+        ("Apple_APFS", false) => "OS & User Data",
+        ("Apple_APFS_Recovery", true) => "恢复与急救模式",
+        ("Apple_APFS_Recovery", false) => "Recovery OS",
+        ("EFI System", true) => "EFI 引导分区",
+        ("EFI System", false) => "EFI Boot",
+        ("Basic Data", true) => "exFAT/NTFS 数据",
+        ("Basic Data", false) => "exFAT/NTFS Data",
+        ("Apple_HFS", true) => "Mac OS 扩展",
+        ("Apple_HFS", false) => "HFS+ Volume",
+        ("Linux FS", true) => "Linux 文件系统",
+        ("Linux FS", false) => "Linux Filesystem",
+        ("Data", true) => "通用分区",
+        ("Data", false) => "Data Partition",
+        _ => fallback,
+    }
+}
+
+fn format_bytes_pair(bytes: u64) -> (String, String) {
+    let dec = if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1_000_000_000.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    };
+    let bin = if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    };
+    (dec, bin)
+}
+
+fn kv_row<'a>(
+    label: &'static str,
+    label_w: u16,
+    value: String,
+    val_style: Style,
+    max_w: u16,
+    theme: &Theme,
+) -> Line<'a> {
+    let lbl = pad_display_right(label, label_w);
+    let avail = max_w.saturating_sub(label_w + 1);
+    Line::from(vec![
+        Span::styled(format!("{} ", lbl), Style::default().fg(theme.text_muted)),
+        Span::styled(truncate_to_width(&value, avail), val_style),
+    ])
+}
+
+fn render_nvme_health_card(
+    f: &mut Frame,
+    area: Rect,
+    mon: &IoMonitorViewData,
+    specs: &crate::state::NvmeIdentifySpecs,
+    narrow: bool,
+    zh: bool,
+    theme: &Theme,
+) {
+    if area.height < 4 || area.width < 20 {
+        return;
+    }
+    let block = Block::default()
+        .title(Span::styled(
+            if zh {
+                if narrow { " 规格与健康 " } else { " 硬盘规格与健康详情 " }
+            } else if narrow {
+                " Specs & Health "
+            } else {
+                " NVMe Specs & Health "
+            },
+            Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let cw_val = mon.smart.critical_warning.unwrap_or(0);
+    let sp = mon.smart.available_spare_pct.map(|v| format!("{}%", v)).unwrap_or_else(|| "-".into());
+    let st = mon.smart.spare_threshold_pct.map(|v| format!("{}%", v)).unwrap_or_else(|| "-".into());
+    let used = mon.smart.percentage_used.map(|v| format!("{}%", v)).unwrap_or_else(|| "-".into());
+    let wt = mon.smart.warning_temp_mins.unwrap_or(0);
+    let ct = mon.smart.critical_temp_mins.unwrap_or(0);
+    let busy = mon.smart.controller_busy_mins.map(|m| m.to_string()).unwrap_or_else(|| "-".into());
+    let cyc = mon.smart.power_cycles.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
+    let poh = mon.smart.power_on_hours.map(|h| h.to_string()).unwrap_or_else(|| "-".into());
+    let unsf = mon.smart.unsafe_shutdowns.map(|u| u.to_string()).unwrap_or_else(|| "-".into());
+    let merr = mon.smart.media_errors.unwrap_or(0);
+    let el = mon.smart.error_log_entries.unwrap_or(0);
+
+    let cw_str = if zh {
+        if cw_val == 0 { "正常".to_string() } else { format!("告警0x{:02x}", cw_val) }
+    } else {
+        mon.smart.critical_warning.map(|v| format!("0x{:02x}", v)).unwrap_or_else(|| "-".into())
+    };
+    let ver_str = specs.nvme_version.as_deref().unwrap_or("-");
+    let vid_str = specs.pci_vendor_id.map(|v| format!("0x{:04x}", v)).unwrap_or_else(|| "-".into());
+    let fw_slots_str = specs
+        .fw_slots
+        .map(|s| {
+            if zh {
+                format!("{} 槽{}", s, if specs.fw_no_reset { "(免重启)" } else { "" })
+            } else {
+                format!("{} Slots{}", s, if specs.fw_no_reset { " (No Reset)" } else { "" })
+            }
+        })
+        .unwrap_or_else(|| "-".into());
+    let xfer_str = specs
+        .max_transfer_pages
+        .map(|p| if zh { format!("{} 页", p) } else { format!("{} Pages", p) })
+        .unwrap_or_else(|| "-".into());
+    let thr_str = if specs.warn_temp_c.is_some() || specs.crit_temp_c.is_some() {
+        format!(
+            "{}/{}°C",
+            specs.warn_temp_c.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
+            specs.crit_temp_c.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
+        )
+    } else {
+        "-".to_string()
+    };
+
+    let mut lines: Vec<Line> = Vec::new();
+    let max_h = inner.height as usize;
+    let lw: u16 = if narrow { 5 } else { 7 };
+
+    if narrow {
+        lines.push(Line::from(vec![
+            Span::styled(if zh { "状态 " } else { "Stat " }, Style::default().fg(theme.text_muted)),
+            Span::styled(
+                cw_str,
+                Style::default()
+                    .fg(if cw_val != 0 { theme.red } else { theme.green })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · ", Style::default().fg(theme.border)),
+            Span::styled(format!("NVMe {}", ver_str), Style::default().fg(theme.teal)),
+        ]));
+        if lines.len() < max_h {
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(
+                    &if zh {
+                        format!("备用 {} · 损耗 {} · 线 {}", sp, used, thr_str)
+                    } else {
+                        format!("Spare {} · Used {} · Thr {}", sp, used, thr_str)
+                    },
+                    inner.width,
+                ),
+                Style::default().fg(theme.text_primary),
+            )));
+        }
+        if lines.len() < max_h {
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(
+                    &if zh {
+                        format!("通电 {}h · 开关 {} · 异常断电 {}", poh, cyc, unsf)
+                    } else {
+                        format!("POH {}h · Cyc {} · Unsafe {}", poh, cyc, unsf)
+                    },
+                    inner.width,
+                ),
+                Style::default().fg(theme.text_muted),
+            )));
+        }
+        if lines.len() < max_h {
+            lines.push(Line::from(vec![
+                Span::styled(if zh { "数据错 " } else { "MediaErr " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    merr.to_string(),
+                    Style::default().fg(if merr > 0 { theme.red } else { theme.green }),
+                ),
+                Span::styled(if zh { " · 日志错 " } else { " · ErrLog " }, Style::default().fg(theme.text_muted)),
+                Span::styled(
+                    el.to_string(),
+                    Style::default().fg(if el > 0 { theme.red } else { theme.green }),
+                ),
+            ]));
+        }
+    } else {
+        // Clean aligned key-value rows (zero crowding or truncation on wide & medium screens)
+        let status_color = if cw_val != 0 { theme.red } else { theme.green };
+        let err_color = if merr > 0 || el > 0 { theme.red } else { theme.green };
+        let spacious_nv = inner.height >= 14;
+
+        lines.push(Line::from(vec![
+            Span::styled(if zh { "状态 " } else { "Status " }, Style::default().fg(theme.text_muted)),
+            Span::styled(cw_str, Style::default().fg(status_color).add_modifier(Modifier::BOLD)),
+            Span::styled("  ·  ", Style::default().fg(theme.border)),
+            Span::styled(
+                if zh { format!("NVMe {} · 厂商码 {}", ver_str, vid_str) } else { format!("NVMe {} · VID {}", ver_str, vid_str) },
+                Style::default().fg(theme.teal),
+            ),
+        ]));
+        if spacious_nv && lines.len() < max_h {
+            lines.push(kv_row(
+                if zh { "固件规格" } else { "Firmware" },
+                lw + 2,
+                if zh {
+                    format!("{} · 单次传输 {}", fw_slots_str, xfer_str)
+                } else {
+                    format!("{} · MaxXfer {}", fw_slots_str, xfer_str)
+                },
+                Style::default().fg(theme.text_muted),
+                inner.width,
+                theme,
+            ));
+        }
+        if lines.len() < max_h {
+            lines.push(kv_row(
+                if zh { "备用损耗" } else { "Endurance" },
+                lw + 2,
+                if zh {
+                    format!("备用 {} (底线 {}) · 已损耗 {}", sp, st, used)
+                } else {
+                    format!("Spare {} (Min {}) · Used {}", sp, st, used)
+                },
+                Style::default().fg(theme.text_primary),
+                inner.width,
+                theme,
+            ));
+        }
+        if lines.len() < max_h {
+            lines.push(kv_row(
+                if zh { "温控阈值" } else { "Temp Thr" },
+                lw + 2,
+                if zh {
+                    format!("警戒/临界 {} · 过热 {}/{} 分", thr_str, wt, ct)
+                } else {
+                    format!("Warn/Crit {} · OverTemp {}/{}m", thr_str, wt, ct)
+                },
+                Style::default().fg(theme.text_primary),
+                inner.width,
+                theme,
+            ));
+        }
+        let mut extra_ps_h: u16 = 0;
+        let has_ps_compact = !specs.power_states.is_empty() && inner.height >= 5;
+        if inner.height >= 6 {
+            lines.push(kv_row(
+                if zh { "使用统计" } else { "Activity" },
+                lw + 2,
+                if zh {
+                    format!("通电 {}h · 开关 {}次 · 异常断电 {} · 忙碌 {}分", poh, cyc, unsf, busy)
+                } else {
+                    format!("POH {}h · Cyc {} · Unsafe {} · Busy {}m", poh, cyc, unsf, busy)
+                },
+                Style::default().fg(theme.text_muted),
+                inner.width,
+                theme,
+            ));
+        }
+        if lines.len() < max_h {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{} ", pad_display_right(if zh { "错误计数" } else { "Errors" }, lw + 2)),
+                    Style::default().fg(theme.text_muted),
+                ),
+                Span::styled(if zh { "数据错 " } else { "MediaErr " }, Style::default().fg(theme.text_muted)),
+                Span::styled(merr.to_string(), Style::default().fg(err_color).add_modifier(Modifier::BOLD)),
+                Span::styled(if zh { "  ·  日志错 " } else { "  ·  ErrLog " }, Style::default().fg(theme.text_muted)),
+                Span::styled(el.to_string(), Style::default().fg(err_color).add_modifier(Modifier::BOLD)),
+            ]));
+        }
+        if !zh && lines.len() < max_h && inner.height >= 10 {
+            let hr = mon.smart.host_read_cmds.map(format_with_commas).unwrap_or_else(|| "-".into());
+            let hw = mon.smart.host_write_cmds.map(format_with_commas).unwrap_or_else(|| "-".into());
+            let mut extra = vec![format!("HostCmd R:{} / W:{}", hr, hw)];
+            if let Some(oui) = specs.ieee_oui {
+                extra.push(format!("OUI 0x{:06x}", oui));
+            }
+            if let Some(cid) = specs.controller_id {
+                extra.push(format!("CtrlID {}", cid));
+            }
+            if let Some(ns) = specs.num_namespaces {
+                extra.push(format!("NS {}", ns));
+            }
+            lines.push(kv_row("Identify", lw + 2, extra.join(" · "), Style::default().fg(theme.text_muted), inner.width, theme));
+        }
+        if spacious_nv && lines.len() < max_h && !specs.power_states.is_empty() {
+            lines.push(Line::from(""));
+        } else if has_ps_compact && !spacious_nv {
+            extra_ps_h = 2;
+        }
+        if extra_ps_h > 0 && lines.len() > max_h.saturating_sub(extra_ps_h as usize) {
+            lines.truncate(max_h.saturating_sub(extra_ps_h as usize));
+        }
+    }
+
+    let used_h = lines.len() as u16;
+    f.render_widget(Paragraph::new(lines), Rect { x: inner.x, y: inner.y, width: inner.width, height: used_h.min(inner.height) });
+
+    // Supported Power States sub-table
+    let rem_h = inner.height.saturating_sub(used_h);
+    if specs.power_states.is_empty() || rem_h < 2 {
+        return;
+    }
+
+    let ps_area = Rect {
+        x: inner.x,
+        y: inner.y + used_h,
+        width: inner.width,
+        height: rem_h,
+    };
+
+    if narrow || rem_h < 4 {
+        // Ultra-compact inline power-state lines so watts stay visible even in short/narrow panes
+        let mut plines = vec![Line::from(Span::styled(
+            if zh { "功耗档位" } else { "Power States" },
+            Style::default().fg(theme.text_muted).add_modifier(Modifier::BOLD),
+        ))];
+        let groups: Vec<Vec<Span>> = specs
+            .power_states
+            .iter()
+            .map(|ps| {
+                vec![
+                    Span::styled(
+                        format!("PS{} ", ps.state),
+                        Style::default()
+                            .fg(if ps.operational { theme.green } else { theme.text_muted })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format_nvme_watts(ps.max_watts), Style::default().fg(theme.text_primary)),
+                ]
+            })
+            .collect();
+        for l in wrap_span_groups(groups, ps_area.width, " · ", theme) {
+            if plines.len() >= ps_area.height as usize {
+                break;
+            }
+            plines.push(l);
+        }
+        f.render_widget(Paragraph::new(plines), ps_area);
+    } else {
+        // Crisp aligned Power States mini-table with optional divider
+        let has_sep = ps_area.height >= specs.power_states.len() as u16 + 3;
+        let tbl_top = if has_sep {
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "─".repeat(ps_area.width as usize),
+                    Style::default().fg(theme.border),
+                ))),
+                Rect { x: ps_area.x, y: ps_area.y, width: ps_area.width, height: 1 },
+            );
+            ps_area.y + 1
+        } else {
+            ps_area.y
+        };
+        let hdr_y = tbl_top;
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                if zh {
+                    "功耗档位（工作=可读写 · 休眠=省电待机）"
+                } else {
+                    "Power States (+ Active · - Sleep)"
+                },
+                Style::default().fg(theme.text_muted).add_modifier(Modifier::BOLD),
+            ))),
+            Rect { x: ps_area.x, y: hdr_y, width: ps_area.width, height: 1 },
+        );
+        let tbl_y = hdr_y + 1;
+        let tbl_h = ps_area.y + ps_area.height - tbl_y;
+        if tbl_h >= 2 {
+            let show_lat = ps_area.width >= 48;
+            let header = if show_lat {
+                Row::new(if zh {
+                    vec!["档位", "状态", "峰值", "活跃", "待机", "进入", "唤醒"]
+                } else {
+                    vec!["St", "Op", "Max", "Active", "Idle", "Entry", "Exit"]
+                })
+            } else {
+                Row::new(if zh {
+                    vec!["档位", "状态", "峰值", "活跃", "待机"]
+                } else {
+                    vec!["St", "Op", "Max", "Active", "Idle"]
+                })
+            }
+            .style(Style::default().fg(theme.text_muted));
+            let rows: Vec<Row> = specs
+                .power_states
+                .iter()
+                .map(|ps| {
+                    let op_s = if zh {
+                        if ps.operational { "工作" } else { "休眠" }
+                    } else if ps.operational {
+                        "+"
+                    } else {
+                        "-"
+                    };
+                    let op_c = if ps.operational { theme.green } else { theme.text_muted };
+                    let act_s = ps.active_watts.map(format_nvme_watts).unwrap_or_else(|| "-".into());
+                    let idle_s = ps.idle_watts.map(format_nvme_watts).unwrap_or_else(|| "-".into());
+                    if show_lat {
+                        Row::new(vec![
+                            Cell::from(format!("PS{}", ps.state)).style(Style::default().fg(op_c).add_modifier(Modifier::BOLD)),
+                            Cell::from(op_s).style(Style::default().fg(op_c)),
+                            Cell::from(format_nvme_watts(ps.max_watts)).style(Style::default().fg(theme.text_primary)),
+                            Cell::from(act_s).style(Style::default().fg(theme.teal)),
+                            Cell::from(idle_s).style(Style::default().fg(theme.text_muted)),
+                            Cell::from(format!("{}μs", ps.entry_lat_us)).style(Style::default().fg(theme.text_muted)),
+                            Cell::from(format!("{}μs", ps.exit_lat_us)).style(Style::default().fg(theme.text_muted)),
+                        ])
+                    } else {
+                        Row::new(vec![
+                            Cell::from(format!("PS{}", ps.state)).style(Style::default().fg(op_c).add_modifier(Modifier::BOLD)),
+                            Cell::from(op_s).style(Style::default().fg(op_c)),
+                            Cell::from(format_nvme_watts(ps.max_watts)).style(Style::default().fg(theme.text_primary)),
+                            Cell::from(act_s).style(Style::default().fg(theme.teal)),
+                            Cell::from(idle_s).style(Style::default().fg(theme.text_muted)),
+                        ])
+                    }
+                })
+                .collect();
+            let tbl = if show_lat {
+                Table::new(
+                    rows,
+                    [
+                        Constraint::Length(4),
+                        Constraint::Length(4),
+                        Constraint::Length(8),
+                        Constraint::Length(8),
+                        Constraint::Length(8),
+                        Constraint::Length(7),
+                        Constraint::Min(7),
+                    ],
+                )
+            } else {
+                Table::new(
+                    rows,
+                    [
+                        Constraint::Length(4),
+                        Constraint::Length(4),
+                        Constraint::Length(8),
+                        Constraint::Length(8),
+                        Constraint::Min(7),
+                    ],
+                )
+            }
+            .header(header)
+            .column_spacing(1);
+            f.render_widget(tbl, Rect { x: ps_area.x, y: tbl_y, width: ps_area.width, height: tbl_h });
+        }
+    }
+}
+
+fn render_volumes_card(
+    f: &mut Frame,
+    area: Rect,
+    snap: &SystemSnapshot,
+    narrow: bool,
+    zh: bool,
+    theme: &Theme,
+) {
+    if area.height < 3 || area.width < 20 || snap.disk.volumes.is_empty() {
+        return;
+    }
+    let block = Block::default()
+        .title(Span::styled(
+            if zh {
+                format!(" 已挂载逻辑卷 ({}) ", snap.disk.volumes.len())
+            } else {
+                format!(" Mounted Volumes ({}) ", snap.disk.volumes.len())
+            },
+            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    if narrow || inner.width < 46 {
+        let mut lines = Vec::new();
+        for v in &snap.disk.volumes {
+            if lines.len() >= inner.height as usize {
+                break;
+            }
+            let pct = if v.total_bytes > 0 {
+                (v.used_bytes as f64 / v.total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let loc = if v.is_internal {
+                if zh { "内置" } else { "Int" }
+            } else if zh {
+                "外置"
+            } else {
+                "Ext"
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    truncate_to_width(&v.name, inner.width.saturating_sub(18)),
+                    Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" · ", Style::default().fg(theme.border)),
+                Span::styled(loc, Style::default().fg(if v.is_internal { theme.green } else { theme.amber })),
+                Span::styled(format!(" · {:.2}%", pct), Style::default().fg(theme.teal)),
+            ]));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    } else {
+        let show_mount = inner.width >= 76;
+        let show_bar = inner.width >= 56;
+        let header = if show_mount {
+            Row::new(if zh {
+                vec!["卷名", "格式", "位置", "占比", "用量", "挂载点"]
+            } else {
+                vec!["Volume", "FS", "Loc", "Used", "Size", "Mount"]
+            })
+        } else if show_bar {
+            Row::new(if zh {
+                vec!["卷名", "格式", "位置", "占比", "用量"]
+            } else {
+                vec!["Volume", "FS", "Loc", "Used", "Size"]
+            })
+        } else {
+            Row::new(if zh {
+                vec!["卷名", "格式", "位置", "用量"]
+            } else {
+                vec!["Volume", "FS", "Loc", "Used"]
+            })
+        }
+        .style(Style::default().fg(theme.text_muted));
+
+        let rows: Vec<Row> = snap
+            .disk
+            .volumes
+            .iter()
+            .map(|v| {
+                let pct = if v.total_bytes > 0 {
+                    (v.used_bytes as f64 / v.total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let loc = if v.is_internal {
+                    if zh { "内置" } else { "Int" }
+                } else if zh {
+                    "外置"
+                } else {
+                    "Ext"
+                };
+                let loc_c = if v.is_internal { theme.green } else { theme.amber };
+                let usage = format!(
+                    "{}/{}",
+                    format_bytes_human(v.used_bytes),
+                    format_bytes_human(v.total_bytes)
+                );
+                let pct_s = format!("{:>5.2}%", pct);
+                let bar_s = format!("{} {}", mini_ratio_bar(pct / 100.0, 6), pct_s);
+                if show_mount {
+                    Row::new(vec![
+                        Cell::from(truncate_to_width(&v.name, 16)).style(Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                        Cell::from(v.fs_type.as_str()).style(Style::default().fg(theme.blue)),
+                        Cell::from(loc).style(Style::default().fg(loc_c)),
+                        Cell::from(bar_s).style(Style::default().fg(theme.teal)),
+                        Cell::from(usage).style(Style::default().fg(theme.text_muted)),
+                        Cell::from(v.mount_point.as_str()).style(Style::default().fg(theme.text_muted)),
+                    ])
+                } else if show_bar {
+                    Row::new(vec![
+                        Cell::from(truncate_to_width(&v.name, 14)).style(Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                        Cell::from(v.fs_type.as_str()).style(Style::default().fg(theme.blue)),
+                        Cell::from(loc).style(Style::default().fg(loc_c)),
+                        Cell::from(bar_s).style(Style::default().fg(theme.teal)),
+                        Cell::from(usage).style(Style::default().fg(theme.text_muted)),
+                    ])
+                } else {
+                    Row::new(vec![
+                        Cell::from(truncate_to_width(&v.name, 13)).style(Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                        Cell::from(v.fs_type.as_str()).style(Style::default().fg(theme.blue)),
+                        Cell::from(loc).style(Style::default().fg(loc_c)),
+                        Cell::from(format!("{} {}", pct_s, usage)).style(Style::default().fg(theme.teal)),
+                    ])
+                }
+            })
+            .collect();
+
+        let tbl = if show_mount {
+            Table::new(
+                rows,
+                [
+                    Constraint::Length(16),
+                    Constraint::Length(5),
+                    Constraint::Length(5),
+                    Constraint::Length(14),
+                    Constraint::Length(15),
+                    Constraint::Min(12),
+                ],
+            )
+        } else if show_bar {
+            Table::new(
+                rows,
+                [
+                    Constraint::Length(14),
+                    Constraint::Length(5),
+                    Constraint::Length(5),
+                    Constraint::Length(14),
+                    Constraint::Min(13),
+                ],
+            )
+        } else {
+            Table::new(
+                rows,
+                [
+                    Constraint::Length(13),
+                    Constraint::Length(5),
+                    Constraint::Length(5),
+                    Constraint::Min(16),
+                ],
+            )
+        }
+        .header(header)
+        .column_spacing(1);
+        f.render_widget(tbl, inner);
+    }
+}
+
+fn render_controller_audit_card(
+    f: &mut Frame,
+    area: Rect,
+    mon: &IoMonitorViewData,
+    layout: &crate::state::DriveLayoutInfo,
+    allocated_sum: u64,
+    unalloc_bytes: u64,
+    dec_gb: f64,
+    bin_gib: f64,
+    trim_badge: &str,
+    narrow: bool,
+    zh: bool,
+    theme: &Theme,
+) {
+    if area.height < 4 || area.width < 20 {
+        return;
+    }
+    let rem_s = if layout.removable {
+        if zh { "可插拔介质" } else { "Removable" }
+    } else if mon.is_external {
+        if zh { "外置固定盘" } else { "Fixed (Ext)" }
+    } else if zh {
+        "内置固定盘"
+    } else {
+        "Fixed (Int)"
+    };
+    let ej_s = if layout.ejectable {
+        if zh { "可物理退盘" } else { "Ejectable" }
+    } else if mon.is_external {
+        if zh { "软件推出" } else { "SW Eject Only" }
+    } else if zh {
+        "不可退盘"
+    } else {
+        "Non-ejectable"
+    };
+    let alloc_gb = allocated_sum as f64 / 1_000_000_000.0;
+    let unalloc_mb = unalloc_bytes as f64 / 1_000_000.0;
+    let smart_summary = format!(
+        "{} · {} · {}",
+        mon.smart.health_pct.map(|h| format!("{}%", h)).unwrap_or_else(|| "-".into()),
+        mon.smart.temp_c.map(|t| format!("{:.1}°C", t)).unwrap_or_else(|| "-".into()),
+        mon.smart.written_tb.map(|w| format!("TBW {:.2}T", w)).unwrap_or_else(|| "TBW -".into()),
+    );
+    let poh_s = mon
+        .smart
+        .power_on_hours
+        .map(|h| if zh { format!("{} 小时", h) } else { format!("{} h", h) })
+        .unwrap_or_else(|| "-".into());
+
+    // When plenty of horizontal space and no NVMe card sharing the row, show two side-by-side cards
+    if !narrow && area.width >= 82 && area.height <= 9 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(area);
+
+        let hw_block = Block::default()
+            .title(Span::styled(
+                if zh { " 控制器与硬件规格 " } else { " Controller & Hardware Specs " },
+                Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border))
+            .padding(Padding::horizontal(1));
+        let hwi = hw_block.inner(cols[0]);
+        f.render_widget(hw_block, cols[0]);
+        let hw_lines = vec![
+            kv_row(if zh { "制造厂商" } else { "Vendor" }, 9, mon.vendor_name.as_deref().unwrap_or("-").to_string(), Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD), hwi.width, theme),
+            kv_row(if zh { "控制芯片" } else { "Ctrl" }, 9, layout.controller_name.clone(), Style::default().fg(theme.teal), hwi.width, theme),
+            kv_row(if zh { "分区表" } else { "Scheme" }, 9, layout.partition_scheme.clone(), Style::default().fg(theme.text_primary), hwi.width, theme),
+            kv_row(if zh { "介质属性" } else { "Media" }, 9, format!("{} · {} · {}", rem_s, ej_s, trim_badge), Style::default().fg(theme.text_primary), hwi.width, theme),
+            kv_row(if zh { "逻辑块" } else { "Block" }, 9, format!("{} B · FW {}", layout.block_size_bytes, mon.firmware_rev.as_deref().unwrap_or("-")), Style::default().fg(theme.text_muted), hwi.width, theme),
+        ];
+        f.render_widget(Paragraph::new(hw_lines), hwi);
+
+        let audit_block = Block::default()
+            .title(Span::styled(
+                if zh { " 容量审计与健康摘要 " } else { " Capacity Audit & SMART " },
+                Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border))
+            .padding(Padding::horizontal(1));
+        let ai = audit_block.inner(cols[1]);
+        f.render_widget(audit_block, cols[1]);
+        let audit_lines = vec![
+            kv_row(if zh { "整盘字节" } else { "Raw Bytes" }, 10, format!("{} B", format_with_commas(layout.total_bytes)), Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD), ai.width, theme),
+            kv_row(if zh { "容量换算" } else { "Scale" }, 10, format!("{:.2} GB ≈ {:.2} GiB", dec_gb, bin_gib), Style::default().fg(theme.teal), ai.width, theme),
+            kv_row(if zh { "已划/对齐" } else { "Alloc/Pad" }, 10, format!("{:.2} GB · {:.1} MB {}", alloc_gb, unalloc_mb, if zh { "未分配" } else { "overhead" }), Style::default().fg(theme.text_muted), ai.width, theme),
+            kv_row(if zh { "SMART健康" } else { "SMART" }, 10, smart_summary, Style::default().fg(theme.green).add_modifier(Modifier::BOLD), ai.width, theme),
+            kv_row(if zh { "累计通电" } else { "Power-On" }, 10, poh_s, Style::default().fg(theme.text_muted), ai.width, theme),
+        ];
+        f.render_widget(Paragraph::new(audit_lines), ai);
+        return;
+    }
+
+    // Single unified card (used on narrow, medium, and right column of wide dashboard)
+    let block = Block::default()
+        .title(Span::styled(
+            if zh {
+                if narrow { " 规格与容量审计 " } else { " 控制器与容量审计 " }
+            } else if narrow {
+                " Specs & Audit "
+            } else {
+                " Controller & Capacity Audit "
+            },
+            Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let trim_med = if inner.width < 50 && zh {
+        match layout.trim_supported {
+            Some(true) => "TRIM ✓",
+            Some(false) => "TRIM ✗",
+            None => "TRIM -",
+        }
+    } else {
+        trim_badge
+    };
+
+    if narrow {
+        let lines = vec![
+            Line::from(Span::styled(
+                truncate_to_width(
+                    &format!(
+                        "{} · {} B · {}",
+                        layout.partition_scheme.split(' ').next().unwrap_or("GPT"),
+                        layout.block_size_bytes,
+                        trim_badge
+                    ),
+                    inner.width,
+                ),
+                Style::default().fg(theme.text_primary),
+            )),
+            Line::from(Span::styled(
+                truncate_to_width(
+                    &format!("{} · {} · FW {}", mon.vendor_name.as_deref().unwrap_or("-"), rem_s, mon.firmware_rev.as_deref().unwrap_or("-")),
+                    inner.width,
+                ),
+                Style::default().fg(theme.text_muted),
+            )),
+            Line::from(Span::styled(
+                truncate_to_width(&format!("{:.2} GB ≈ {:.2} GiB", dec_gb, bin_gib), inner.width),
+                Style::default().fg(theme.teal),
+            )),
+            Line::from(Span::styled(
+                truncate_to_width(&format!("{} · {}", smart_summary, poh_s), inner.width),
+                Style::default().fg(theme.green),
+            )),
+        ];
+        f.render_widget(Paragraph::new(lines), inner);
+    } else if inner.width >= 68 && inner.height <= 6 {
+        // Medium landscape: compact 2-column grid inside one card
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(inner);
+        let left_lines = vec![
+            kv_row(if zh { "厂商" } else { "Vendor" }, 6, format!("{} · FW {}", mon.vendor_name.as_deref().unwrap_or("-"), mon.firmware_rev.as_deref().unwrap_or("-")), Style::default().fg(theme.text_primary), cols[0].width.saturating_sub(1), theme),
+            kv_row(if zh { "控制" } else { "Ctrl" }, 6, layout.controller_name.clone(), Style::default().fg(theme.teal), cols[0].width.saturating_sub(1), theme),
+            kv_row(if zh { "属性" } else { "Media" }, 6, format!("{} · {} · {}", rem_s, ej_s, trim_med), Style::default().fg(theme.text_muted), cols[0].width.saturating_sub(1), theme),
+            kv_row(if zh { "分区" } else { "Scheme" }, 6, format!("{} · {} B", layout.partition_scheme.split(' ').next().unwrap_or("GPT"), layout.block_size_bytes), Style::default().fg(theme.text_muted), cols[0].width.saturating_sub(1), theme),
+        ];
+        let right_lines = vec![
+            kv_row(if zh { "字节" } else { "Bytes" }, 6, format!("{} B", format_with_commas(layout.total_bytes)), Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD), cols[1].width, theme),
+            kv_row(if zh { "换算" } else { "Scale" }, 6, format!("{:.2} GB ≈ {:.2} GiB", dec_gb, bin_gib), Style::default().fg(theme.teal), cols[1].width, theme),
+            kv_row(if zh { "对齐" } else { "Alloc" }, 6, format!("{:.2} GB · {:.1} MB {}", alloc_gb, unalloc_mb, if zh { "未分" } else { "pad" }), Style::default().fg(theme.text_muted), cols[1].width, theme),
+            kv_row(if zh { "健康" } else { "SMART" }, 6, format!("{} · {}", smart_summary, poh_s), Style::default().fg(theme.green).add_modifier(Modifier::BOLD), cols[1].width, theme),
+        ];
+        f.render_widget(Paragraph::new(left_lines), cols[0]);
+        f.render_widget(Paragraph::new(right_lines), cols[1]);
+    } else {
+        // Right column of wide dashboard (clean stacked key-value pairs)
+        let lw = if zh { 10 } else { 10 };
+        let all_lines = vec![
+            kv_row(if zh { "制造厂商" } else { "Vendor" }, lw, mon.vendor_name.as_deref().unwrap_or("-").to_string(), Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD), inner.width, theme),
+            kv_row(if zh { "控制芯片" } else { "Ctrl" }, lw, layout.controller_name.clone(), Style::default().fg(theme.teal), inner.width, theme),
+            kv_row(if zh { "分区方案" } else { "Scheme" }, lw, layout.partition_scheme.clone(), Style::default().fg(theme.text_primary), inner.width, theme),
+            kv_row(if zh { "介质属性" } else { "Media" }, lw, format!("{} · {} · {}", rem_s, ej_s, trim_med), Style::default().fg(theme.text_primary), inner.width, theme),
+            kv_row(if zh { "逻辑块" } else { "Block" }, lw, format!("{} B · FW {}", layout.block_size_bytes, mon.firmware_rev.as_deref().unwrap_or("-")), Style::default().fg(theme.text_muted), inner.width, theme),
+            kv_row(if zh { "整盘字节" } else { "Raw Bytes" }, lw, format!("{} B", format_with_commas(layout.total_bytes)), Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD), inner.width, theme),
+            kv_row(if zh { "容量换算" } else { "Scale" }, lw, format!("{:.2} GB ≈ {:.2} GiB", dec_gb, bin_gib), Style::default().fg(theme.teal), inner.width, theme),
+            kv_row(if zh { "已划/对齐" } else { "Alloc/Pad" }, lw, format!("{:.2} GB · {:.1} MB {}", alloc_gb, unalloc_mb, if zh { "未分配" } else { "overhead" }), Style::default().fg(theme.text_muted), inner.width, theme),
+            kv_row(if zh { "SMART健康" } else { "SMART" }, lw, smart_summary, Style::default().fg(theme.green).add_modifier(Modifier::BOLD), inner.width, theme),
+            kv_row(if zh { "累计通电" } else { "Power-On" }, lw, poh_s, Style::default().fg(theme.text_muted), inner.width, theme),
+        ];
+        // Show the most essential rows when vertically constrained
+        let vis: Vec<Line> = if inner.height as usize >= all_lines.len() {
+            all_lines
+        } else {
+            let mut compact = Vec::new();
+            for idx in [0, 1, 3, 5, 6, 8, 9] {
+                if compact.len() >= inner.height as usize {
+                    break;
+                }
+                compact.push(all_lines[idx].clone());
+            }
+            compact
+        };
+        f.render_widget(Paragraph::new(vis), inner);
+    }
+}
+
 fn render_io_drive_layout_view(
     f: &mut Frame,
     area: Rect,
@@ -4110,6 +5329,14 @@ fn render_io_drive_layout_view(
     let dec_gb = layout.total_bytes as f64 / 1_000_000_000.0;
     let bin_gib = layout.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let is_root_disk = !mon.is_external && mon.bsd_name.as_deref() == Some("disk0");
+    let scheme_short = layout.partition_scheme.split(' ').next().unwrap_or("GPT");
+    let trim_badge = match layout.trim_supported {
+        Some(true) => if zh { "自动清理(TRIM) ✓" } else { "TRIM ON" },
+        Some(false) => if zh { "无自动清理(TRIM) ✗" } else { "TRIM OFF" },
+        None => if zh { "TRIM 未知" } else { "TRIM -" },
+    };
+    let is_narrow = narrow || area.width < 66;
+    let is_wide = !is_narrow && area.width >= 104;
 
     let part_colors = [
         theme.amber,
@@ -4120,43 +5347,75 @@ fn render_io_drive_layout_view(
         Color::Rgb(244, 143, 177),
     ];
 
-    let bar_h: u16 = if narrow {
-        6
-    } else if is_root_disk {
-        8
+    // Pre-build capacity legend groups so we know exact wrapped row count for height allocation
+    let mut leg_groups: Vec<Vec<Span>> = Vec::with_capacity(layout.partitions.len() + 1);
+    for (i, p) in layout.partitions.iter().enumerate() {
+        let pct = (p.size_bytes as f64 / total_f) * 100.0;
+        let sz_s = if p.size_bytes >= 1_000_000_000 {
+            format!("{:.1}GB", p.size_bytes as f64 / 1_000_000_000.0)
+        } else {
+            format!("{:.0}MB", p.size_bytes as f64 / 1_000_000.0)
+        };
+        leg_groups.push(vec![
+            Span::styled("■ ", Style::default().fg(part_colors[i % part_colors.len()])),
+            Span::styled(
+                format!("{} {:.2}% ({})", p.bsd_name, pct, sz_s),
+                Style::default().fg(theme.text_primary),
+            ),
+        ]);
+    }
+    if unalloc_bytes >= 1_000_000 {
+        leg_groups.push(vec![Span::styled(
+            format!("░ {} ({:.2}%)", if zh { "未分配" } else { "Unalloc" }, (unalloc_bytes as f64 / total_f) * 100.0),
+            Style::default().fg(theme.text_muted),
+        )]);
+    }
+    let bar_inner_w = area.width.saturating_sub(if is_narrow { 2 } else { 4 });
+    let leg_lines = wrap_span_groups(leg_groups, bar_inner_w, "  ", theme);
+    let show_root_usage = !is_narrow && is_root_disk && snap.disk.total_bytes > 0 && area.height >= 24;
+    let root_extra_h: u16 = if show_root_usage { 3 } else { 0 };
+    let bar_h: u16 = (2 + 1 + leg_lines.len().min(3) as u16 + root_extra_h).min(area.height.saturating_sub(8)).max(4);
+
+    // Compute clean partition card height (no empty slack!)
+    let part_tbl_h: u16 = if is_narrow {
+        (layout.partitions.len() as u16 * 2 + 3).min(area.height / 2).max(5)
     } else {
-        5
+        (layout.partitions.len() as u16 + 3).min(area.height / 2).max(5)
     };
-    let sheet_h: u16 = if narrow { 5 } else { 7 };
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(bar_h),
-            Constraint::Min(6),
-            Constraint::Length(sheet_h.min(area.height / 2).max(4)),
+            Constraint::Length(part_tbl_h),
+            Constraint::Min(4),
         ])
         .split(area);
 
-    // 1. Exact Dual-Layer Capacity Visualization
+    // 1. Clean Proportional Capacity Map Card
+    let bar_title = if is_narrow {
+        if zh {
+            format!(" 容量构成 · {:.2} GB ", dec_gb)
+        } else {
+            format!(" Capacity · {:.2} GB ", dec_gb)
+        }
+    } else if zh {
+        format!(
+            " 容量构成 · {:.2} GB ≈ {:.2} GiB · 严格按字节比例 ",
+            dec_gb, bin_gib
+        )
+    } else {
+        format!(
+            " Capacity Map · {:.2} GB ≈ {:.2} GiB · True Byte Scale ",
+            dec_gb, bin_gib
+        )
+    };
     let bar_block = Block::default()
-        .title(Span::styled(
-            if zh {
-                format!(
-                    " 整盘精确容量构成（{:.2} GB 十进制 ≈ {:.2} GiB 二进制 · 严格按字节比例） ",
-                    dec_gb, bin_gib
-                )
-            } else {
-                format!(
-                    " Exact Capacity Map ({:.2} GB dec ≈ {:.2} GiB bin · True Byte Scale) ",
-                    dec_gb, bin_gib
-                )
-            },
-            Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
-        ))
+        .title(Span::styled(bar_title, Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border))
-        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+        .padding(Padding::horizontal(if is_narrow { 0 } else { 1 }));
     let bi = bar_block.inner(chunks[0]);
     f.render_widget(bar_block, chunks[0]);
 
@@ -4177,40 +5436,15 @@ fn render_io_drive_layout_view(
             theme.card_bg,
         );
 
-        let mut leg_spans = Vec::new();
-        for (i, p) in layout.partitions.iter().enumerate() {
-            if i > 0 {
-                leg_spans.push(Span::styled("   ", Style::default()));
-            }
-            let pct = (p.size_bytes as f64 / total_f) * 100.0;
-            let sz_s = if p.size_bytes >= 1_000_000_000 {
-                format!("{:.1}GB", p.size_bytes as f64 / 1_000_000_000.0)
-            } else {
-                format!("{:.0}MB", p.size_bytes as f64 / 1_000_000.0)
-            };
-            leg_spans.push(Span::styled("■ ", Style::default().fg(part_colors[i % part_colors.len()])));
-            leg_spans.push(Span::styled(
-                if pct < 1.0 {
-                    format!("{} {:.2}% ({})", p.bsd_name, pct, sz_s)
-                } else {
-                    format!("{} {:.1}% ({})", p.bsd_name, pct, sz_s)
-                },
-                Style::default().fg(theme.text_primary),
-            ));
-        }
-        if unalloc_bytes >= 1_000_000 {
-            leg_spans.push(Span::styled(
-                format!("   ░ {} ({:.2}%)", if zh { "未分配" } else { "Unalloc" }, (unalloc_bytes as f64 / total_f) * 100.0),
-                Style::default().fg(theme.text_muted),
-            ));
-        }
+        let leg_h = (leg_lines.len() as u16).min(bi.height.saturating_sub(1 + root_extra_h)).max(1);
         f.render_widget(
-            Paragraph::new(Line::from(leg_spans)),
-            Rect { x: bi.x, y: bi.y + 1, width: bi.width, height: 1 },
+            Paragraph::new(leg_lines.into_iter().take(leg_h as usize).collect::<Vec<_>>()),
+            Rect { x: bi.x, y: bi.y + 1, width: bi.width, height: leg_h },
         );
 
-        // Second Bar (Root APFS Container Usage): Used vs Free on `disk0s2`
-        if !narrow && is_root_disk && bi.height >= 5 && snap.disk.total_bytes > 0 {
+        // Optional Root APFS Container Usage bar (disk0 only, tall screens)
+        let root_y = bi.y + 1 + leg_h;
+        if show_root_usage && bi.y + bi.height >= root_y + 3 {
             let used_f = snap.disk.used_bytes as f64;
             let cap_f = snap.disk.total_bytes as f64;
             let used_pct = (used_f / cap_f).clamp(0.0, 1.0);
@@ -4225,33 +5459,23 @@ fn render_io_drive_layout_view(
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(
-                        if zh { "主数据容器 (disk0s2 · APFS)：" } else { "Primary Container (disk0s2 · APFS): " },
+                        if zh { "主容器已用/可用：" } else { "Root Container: " },
                         Style::default().fg(theme.text_muted),
                     ),
                     Span::styled(
-                        format!(
-                            "■ {} {} ({:.1}%)",
-                            if zh { "已用" } else { "Used" },
-                            format_bytes_human(snap.disk.used_bytes),
-                            used_pct * 100.0,
-                        ),
+                        format!("■ {} {} ({:.2}%)", if zh { "已用" } else { "Used" }, format_bytes_human(snap.disk.used_bytes), used_pct * 100.0),
                         Style::default().fg(used_col).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!(
-                            "   ░ {} {} ({:.1}%)",
-                            if zh { "可用" } else { "Free" },
-                            format_bytes_human(snap.disk.total_bytes.saturating_sub(snap.disk.used_bytes)),
-                            free_pct * 100.0,
-                        ),
+                        format!("   ░ {} {} ({:.2}%)", if zh { "可用" } else { "Free" }, format_bytes_human(snap.disk.total_bytes.saturating_sub(snap.disk.used_bytes)), free_pct * 100.0),
                         Style::default().fg(theme.text_muted),
                     ),
                 ])),
-                Rect { x: bi.x, y: bi.y + 2, width: bi.width, height: 1 },
+                Rect { x: bi.x, y: root_y, width: bi.width, height: 1 },
             );
             render_exact_partition_bar(
                 f,
-                Rect { x: bi.x, y: bi.y + 3, width: bi.width, height: 1 },
+                Rect { x: bi.x, y: root_y + 1, width: bi.width, height: 1 },
                 &[(used_pct, used_col), (free_pct, theme.card_bg)],
                 theme.card_bg,
             );
@@ -4269,122 +5493,68 @@ fn render_io_drive_layout_view(
                     truncate_to_width(&extra_stats, bi.width),
                     Style::default().fg(theme.text_muted),
                 ))),
-                Rect { x: bi.x, y: bi.y + 4, width: bi.width, height: 1 },
+                Rect { x: bi.x, y: root_y + 2, width: bi.width, height: 1 },
             );
         }
     }
 
-    // 2. Enterprise Partition Table (responsive columns so zero labels get clipped!)
-    let trim_badge = match layout.trim_supported {
-        Some(true) => if zh { "TRIM ✓" } else { "TRIM ON" },
-        Some(false) => if zh { "TRIM ✗" } else { "TRIM OFF" },
-        None => "TRIM -",
+    // 2. Clean Responsive Partition Table Card (replaces cluttered arrow banner!)
+    let part_title = if is_narrow {
+        format!(" {} ", truncate_to_width(&layout.controller_name, area.width.saturating_sub(6)))
+    } else if zh {
+        format!(
+            " {} · {} · {} · {} B · {} 个分区 ",
+            layout.controller_name,
+            scheme_short,
+            trim_badge,
+            layout.block_size_bytes,
+            layout.partitions.len(),
+        )
+    } else {
+        format!(
+            " {} · {} · {} · {} B · {} slices ",
+            layout.controller_name,
+            scheme_short,
+            trim_badge,
+            layout.block_size_bytes,
+            layout.partitions.len(),
+        )
     };
     let table_block = Block::default()
-        .title(Span::styled(
-            if zh {
-                format!(
-                    " ◈ {} ──► ▣ {} ({} · {} · {} · {} B · {} 个分区) ",
-                    layout.controller_name,
-                    mon.device_name,
-                    mon.bsd_name.as_deref().unwrap_or("-"),
-                    layout.partition_scheme.split(' ').next().unwrap_or("GPT"),
-                    trim_badge,
-                    layout.block_size_bytes,
-                    layout.partitions.len(),
-                )
-            } else {
-                format!(
-                    " ◈ {} -> ▣ {} ({} · {} · {} · {} B · {} slices) ",
-                    layout.controller_name,
-                    mon.device_name,
-                    mon.bsd_name.as_deref().unwrap_or("-"),
-                    layout.partition_scheme.split(' ').next().unwrap_or("GPT"),
-                    trim_badge,
-                    layout.block_size_bytes,
-                    layout.partitions.len(),
-                )
-            },
-            Style::default().fg(theme.teal).add_modifier(Modifier::BOLD),
-        ))
+        .title(Span::styled(part_title, Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.border))
-        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
+        .padding(Padding::horizontal(if is_narrow { 0 } else { 1 }));
     let ti = table_block.inner(chunks[1]);
     f.render_widget(table_block, chunks[1]);
 
-    if narrow {
-        let mut lines = vec![Line::from(vec![
-            Span::styled("◈ ", Style::default().fg(theme.amber)),
-            Span::styled(truncate_to_width(&layout.controller_name, ti.width.saturating_sub(3)), Style::default().fg(theme.amber).add_modifier(Modifier::BOLD)),
-        ])];
+    if is_narrow {
+        let mut lines = Vec::new();
         for (i, p) in layout.partitions.iter().enumerate() {
-            let is_last = i + 1 == layout.partitions.len();
             let col = part_colors[i % part_colors.len()];
-            let pct = (p.size_bytes as f64 / total_f) * 100.0;
-            let dec_sz = if p.size_bytes >= 1_000_000_000 {
-                format!("{:.2}GB", p.size_bytes as f64 / 1_000_000_000.0)
-            } else {
-                format!("{:.0}MB", p.size_bytes as f64 / 1_000_000.0)
-            };
+            let frac = p.size_bytes as f64 / total_f;
+            let pct = frac * 100.0;
+            let (dec_sz, _) = format_bytes_pair(p.size_bytes);
+            let bar = mini_ratio_bar(frac, 6);
             lines.push(Line::from(vec![
-                Span::styled(if is_last { "└─" } else { "├─" }, Style::default().fg(theme.border)),
+                Span::styled("■ ", Style::default().fg(col)),
                 Span::styled(format!("{} ", p.bsd_name), Style::default().fg(col).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("{} ({:.1}%)", dec_sz, pct), Style::default().fg(theme.text_primary)),
+                Span::styled(format!("{} ", bar), Style::default().fg(col)),
+                Span::styled(format!("{} ({:.2}%)", dec_sz, pct), Style::default().fg(theme.text_primary)),
             ]));
+            let lbl = localize_apfs_label(&p.label, zh);
+            let purp = drive_partition_purpose(&p.content_type, &p.role_desc, zh);
             lines.push(Line::from(vec![
-                Span::styled(if is_last { "  " } else { "│ " }, Style::default().fg(theme.border)),
-                Span::styled(truncate_to_width(&p.label, 14), Style::default().fg(theme.teal)),
-                Span::styled(" · ", Style::default().fg(theme.text_muted)),
-                Span::styled(truncate_to_width(&p.content_type, 16), Style::default().fg(theme.text_muted)),
+                Span::styled("  ", Style::default()),
+                Span::styled(truncate_to_width(&lbl, 16), Style::default().fg(theme.teal)),
+                Span::styled(" · ", Style::default().fg(theme.border)),
+                Span::styled(truncate_to_width(purp, ti.width.saturating_sub(21)), Style::default().fg(theme.text_muted)),
             ]));
         }
         f.render_widget(Paragraph::new(lines), ti);
     } else {
-        let wide_table = ti.width >= 108;
-        let tbl_h = (layout.partitions.len() as u16 + 2).min(ti.height);
-        let mid_split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(tbl_h), Constraint::Min(0)])
-            .split(ti);
-
-        fn short_type(t: &str, wide: bool) -> &str {
-            if wide {
-                t
-            } else {
-                match t {
-                    "Apple_APFS_ISC" => "APFS_ISC",
-                    "Apple_APFS_Recovery" => "APFS_Recov",
-                    "Apple_APFS" => "APFS",
-                    other => other,
-                }
-            }
-        }
-
-        fn partition_purpose<'a>(content_type: &str, fallback: &'a str, zh: bool) -> &'a str {
-            match (content_type, zh) {
-                ("Apple_APFS_ISC", true) => "引导与安全固件",
-                ("Apple_APFS_ISC", false) => "Boot & Security",
-                ("Apple_APFS", true) => "系统与用户数据",
-                ("Apple_APFS", false) => "OS & User Data",
-                ("Apple_APFS_Recovery", true) => "恢复与急救模式",
-                ("Apple_APFS_Recovery", false) => "Recovery OS",
-                ("EFI System", true) => "EFI 引导分区",
-                ("EFI System", false) => "EFI Boot",
-                ("Basic Data", true) => "exFAT/NTFS 数据",
-                ("Basic Data", false) => "exFAT/NTFS Data",
-                ("Apple_HFS", true) => "Mac OS 扩展",
-                ("Apple_HFS", false) => "HFS+ Volume",
-                ("Linux FS", true) => "Linux 文件系统",
-                ("Linux FS", false) => "Linux Filesystem",
-                ("Data", true) => "通用分区",
-                ("Data", false) => "Data Partition",
-                _ => fallback,
-            }
-        }
-
-        let header = if wide_table {
+        let header = if is_wide {
             Row::new(if zh {
                 vec!["设备", "卷标 / 名称", "分区类型", "十进制 (GB)", "二进制 (GiB)", "整盘占比", "功能与用途"]
             } else {
@@ -4407,51 +5577,44 @@ fn render_io_drive_layout_view(
                 let col = part_colors[i % part_colors.len()];
                 let frac = (p.size_bytes as f64) / total_f;
                 let pct = frac * 100.0;
-                let dec_sz = if p.size_bytes >= 1_000_000_000 {
-                    format!("{:.2} GB", p.size_bytes as f64 / 1_000_000_000.0)
-                } else {
-                    format!("{:.1} MB", p.size_bytes as f64 / 1_000_000.0)
-                };
-                let bin_sz = if p.size_bytes >= 1024 * 1024 * 1024 {
-                    format!("{:.2} GiB", p.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-                } else {
-                    format!("{:.1} MiB", p.size_bytes as f64 / (1024.0 * 1024.0))
-                };
-                let bar = format!("{} {:>5.1}%", mini_ratio_bar(frac, if wide_table { 8 } else { 6 }), pct);
-                if wide_table {
+                let (dec_sz, bin_sz) = format_bytes_pair(p.size_bytes);
+                let bar = format!("{} {:>6.2}%", mini_ratio_bar(frac, if is_wide { 8 } else { 5 }), pct);
+                let disp_label = localize_apfs_label(&p.label, zh);
+                let purp = drive_partition_purpose(&p.content_type, &p.role_desc, zh);
+                if is_wide {
                     Row::new(vec![
                         Cell::from(format!("■ {}", p.bsd_name)).style(Style::default().fg(col).add_modifier(Modifier::BOLD)),
-                        Cell::from(p.label.as_str()).style(Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                        Cell::from(disp_label).style(Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
                         Cell::from(p.content_type.as_str()).style(Style::default().fg(theme.blue)),
                         Cell::from(dec_sz).style(Style::default().fg(theme.teal)),
                         Cell::from(bin_sz).style(Style::default().fg(theme.text_muted)),
                         Cell::from(bar).style(Style::default().fg(col)),
-                        Cell::from(partition_purpose(&p.content_type, &p.role_desc, zh)).style(Style::default().fg(theme.text_muted)),
+                        Cell::from(purp).style(Style::default().fg(theme.text_muted)),
                     ])
                 } else {
                     Row::new(vec![
                         Cell::from(format!("■ {}", p.bsd_name)).style(Style::default().fg(col).add_modifier(Modifier::BOLD)),
-                        Cell::from(p.label.as_str()).style(Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
-                        Cell::from(short_type(&p.content_type, wide_table)).style(Style::default().fg(theme.blue)),
+                        Cell::from(disp_label).style(Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+                        Cell::from(drive_short_type(&p.content_type, false)).style(Style::default().fg(theme.blue)),
                         Cell::from(dec_sz).style(Style::default().fg(theme.teal)),
                         Cell::from(bar).style(Style::default().fg(col)),
-                        Cell::from(partition_purpose(&p.content_type, &p.role_desc, zh)).style(Style::default().fg(theme.text_muted)),
+                        Cell::from(purp).style(Style::default().fg(theme.text_muted)),
                     ])
                 }
             })
             .collect();
 
-        let table = if wide_table {
+        let table = if is_wide {
             Table::new(
                 rows,
                 [
                     Constraint::Length(10),
-                    Constraint::Length(16),
+                    Constraint::Length(18),
                     Constraint::Length(20),
-                    Constraint::Length(11),
-                    Constraint::Length(11),
-                    Constraint::Length(16),
-                    Constraint::Min(18),
+                    Constraint::Length(12),
+                    Constraint::Length(13),
+                    Constraint::Length(17),
+                    Constraint::Min(15),
                 ],
             )
         } else {
@@ -4463,170 +5626,116 @@ fn render_io_drive_layout_view(
                     Constraint::Length(11),
                     Constraint::Length(10),
                     Constraint::Length(14),
-                    Constraint::Min(16),
+                    Constraint::Min(10),
                 ],
             )
         }
         .header(header)
         .column_spacing(1);
-        f.render_widget(table, mid_split[0]);
-
-        // Fill remaining space neatly with mounted volumes (Macintosh HD / external volumes)
-        let vol_area = mid_split[1];
-        if vol_area.height >= 3 && !snap.disk.volumes.is_empty() {
-            let mut v_lines = vec![
-                Line::from(Span::styled(
-                    "─".repeat(vol_area.width as usize),
-                    Style::default().fg(theme.border),
-                )),
-                Line::from(Span::styled(
-                    if zh { "当前已挂载逻辑卷（Mount Points）" } else { "Mounted Logical Volumes" },
-                    Style::default().fg(theme.text_muted).add_modifier(Modifier::BOLD),
-                )),
-            ];
-            for v in snap.disk.volumes.iter().take(vol_area.height.saturating_sub(2) as usize) {
-                let pct = if v.total_bytes > 0 {
-                    (v.used_bytes as f64 / v.total_bytes as f64 * 100.0).clamp(0.0, 100.0)
-                } else {
-                    0.0
-                };
-                let loc = if v.is_internal {
-                    if zh { "内置" } else { "Internal" }
-                } else if zh {
-                    "外置"
-                } else {
-                    "External"
-                };
-                let bar = mini_ratio_bar(pct / 100.0, 10);
-                v_lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("  {:<18}", truncate_to_width(&v.name, 17)),
-                        Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("{:<6} ", v.fs_type), Style::default().fg(theme.blue)),
-                    Span::styled(format!("[{}]  ", loc), Style::default().fg(if v.is_internal { theme.green } else { theme.amber })),
-                    Span::styled(format!("{} {:>5.1}%  ", bar, pct), Style::default().fg(theme.teal)),
-                    Span::styled(
-                        format!("{} / {}  ", format_bytes_human(v.used_bytes), format_bytes_human(v.total_bytes)),
-                        Style::default().fg(theme.text_muted),
-                    ),
-                    Span::styled(
-                        truncate_to_width(&v.mount_point, vol_area.width.saturating_sub(68)),
-                        Style::default().fg(theme.text_muted),
-                    ),
-                ]));
-            }
-            f.render_widget(Paragraph::new(v_lines), vol_area);
-        }
+        f.render_widget(table, ti);
     }
 
-    // 3. Bottom Split Hardware & Capacity Audit Sheet
-    let sheet_cols = if narrow {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(2)])
-            .split(chunks[2])
-    } else {
-        Layout::default()
+    // 3. Responsive Structured Detail Cards (Wide 2-col dashboard / Medium & Narrow clean stack)
+    let lower = chunks[2];
+    if lower.height < 4 {
+        return;
+    }
+
+    let has_nvme = mon.nvme_specs.is_some();
+    let has_vols = !snap.disk.volumes.is_empty();
+
+    if is_wide && has_nvme {
+        // Side-by-side 2-column enterprise dashboard
+        let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(chunks[2])
-    };
-
-    let hw_block = Block::default()
-        .title(Span::styled(
-            if zh { " 控制器与硬件规格 " } else { " Controller & Hardware Specs " },
-            Style::default().fg(theme.amber).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border))
-        .padding(Padding::horizontal(if narrow { 0 } else { 1 }));
-    let hwi = hw_block.inner(sheet_cols[0]);
-    f.render_widget(hw_block, sheet_cols[0]);
-
-    let rem_s = if layout.removable { if zh { "可拆卸" } else { "Removable" } } else { if zh { "固定内置" } else { "Fixed" } };
-    let ej_s = if layout.ejectable { if zh { "可弹出" } else { "Ejectable" } } else { if zh { "不可弹出" } else { "Non-ejectable" } };
-    let hw_lines = if narrow {
-        vec![
-            Line::from(format!("{} · {} B · {}", layout.partition_scheme.split(' ').next().unwrap_or("GPT"), layout.block_size_bytes, trim_badge)),
-            Line::from(format!("{} · {}", rem_s, ej_s)),
-        ]
+            .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+            .split(lower);
+        if let Some(ref specs) = mon.nvme_specs {
+            render_nvme_health_card(f, cols[0], mon, specs, false, zh, theme);
+        }
+        if has_vols && cols[1].height >= 13 {
+            let vol_h = (snap.disk.volumes.len() as u16 + 3).clamp(4, (cols[1].height / 3).max(4));
+            let rchunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(vol_h), Constraint::Min(6)])
+                .split(cols[1]);
+            render_volumes_card(f, rchunks[0], snap, false, zh, theme);
+            render_controller_audit_card(f, rchunks[1], mon, layout, allocated_sum, unalloc_bytes, dec_gb, bin_gib, trim_badge, false, zh, theme);
+        } else {
+            render_controller_audit_card(f, cols[1], mon, layout, allocated_sum, unalloc_bytes, dec_gb, bin_gib, trim_badge, false, zh, theme);
+        }
+    } else if !is_narrow && has_nvme && lower.width >= 72 && lower.height >= 6 && lower.height <= 12 {
+        // Medium landscape (e.g. 88x30): crisp 52/48 side-by-side so BOTH NVMe health & Audit stay visible
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+            .split(lower);
+        if let Some(ref specs) = mon.nvme_specs {
+            render_nvme_health_card(f, cols[0], mon, specs, false, zh, theme);
+        }
+        render_controller_audit_card(f, cols[1], mon, layout, allocated_sum, unalloc_bytes, dec_gb, bin_gib, trim_badge, false, zh, theme);
+    } else if !is_narrow && !has_nvme {
+        // No NVMe Identify (e.g. USB bridge): full-width Volumes (optional) + 50/50 Controller & Audit
+        if has_vols && lower.height >= 11 {
+            let vol_h = (snap.disk.volumes.len() as u16 + 3).clamp(4, lower.height.saturating_sub(7));
+            let vchunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(vol_h), Constraint::Length(7)])
+                .split(lower);
+            render_volumes_card(f, vchunks[0], snap, false, zh, theme);
+            render_controller_audit_card(f, vchunks[1], mon, layout, allocated_sum, unalloc_bytes, dec_gb, bin_gib, trim_badge, false, zh, theme);
+        } else {
+            render_controller_audit_card(f, lower, mon, layout, allocated_sum, unalloc_bytes, dec_gb, bin_gib, trim_badge, false, zh, theme);
+        }
     } else {
-        vec![
-            Line::from(vec![
-                Span::styled(if zh { "制造厂商  " } else { "Vendor    " }, Style::default().fg(theme.text_muted)),
-                Span::styled(mon.vendor_name.as_deref().unwrap_or("-"), Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
-            ]),
-            Line::from(vec![
-                Span::styled(if zh { "控制芯片  " } else { "Ctrl      " }, Style::default().fg(theme.text_muted)),
-                Span::styled(&layout.controller_name, Style::default().fg(theme.teal)),
-            ]),
-            Line::from(vec![
-                Span::styled(if zh { "分区表    " } else { "Scheme    " }, Style::default().fg(theme.text_muted)),
-                Span::styled(&layout.partition_scheme, Style::default().fg(theme.text_primary)),
-            ]),
-            Line::from(vec![
-                Span::styled(if zh { "介质属性  " } else { "Media     " }, Style::default().fg(theme.text_muted)),
-                Span::styled(format!("{} · {} · {}", rem_s, ej_s, trim_badge), Style::default().fg(theme.text_primary)),
-            ]),
-            Line::from(vec![
-                Span::styled(if zh { "逻辑块    " } else { "Block     " }, Style::default().fg(theme.text_muted)),
-                Span::styled(format!("{} B  ·  FW {}", layout.block_size_bytes, mon.firmware_rev.as_deref().unwrap_or("-")), Style::default().fg(theme.text_muted)),
-            ]),
-        ]
-    };
-    f.render_widget(Paragraph::new(hw_lines), hwi);
+        // Medium & Narrow vertical stack with graceful height degradation
+        let mut constraints: Vec<Constraint> = Vec::new();
+        let mut slots: Vec<&str> = Vec::new();
 
-    if !narrow && sheet_cols.len() == 2 {
-        let audit_block = Block::default()
-            .title(Span::styled(
-                if zh { " 容量审计与健康摘要 " } else { " Capacity Audit & SMART " },
-                Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
-            ))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.border))
-            .padding(Padding::horizontal(1));
-        let ai = audit_block.inner(sheet_cols[1]);
-        f.render_widget(audit_block, sheet_cols[1]);
+        if has_nvme && lower.height >= 10 {
+            let nv_h = if is_narrow {
+                6.min(lower.height.saturating_sub(6))
+            } else {
+                let ps_n = mon.nvme_specs.as_ref().map(|s| s.power_states.len() as u16).unwrap_or(0);
+                (ps_n + 8).min(lower.height.saturating_sub(6)).max(6)
+            };
+            constraints.push(Constraint::Length(nv_h));
+            slots.push("nvme");
+        }
+        let audit_min: u16 = if is_narrow { 6 } else { 6 };
+        let used_nv: u16 = if !constraints.is_empty() {
+            match constraints[0] {
+                Constraint::Length(h) => h,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let rem_after_nv = lower.height.saturating_sub(used_nv);
+        if has_vols && rem_after_nv >= audit_min + 4 {
+            let vh = (snap.disk.volumes.len() as u16 + 3).clamp(4, rem_after_nv.saturating_sub(audit_min));
+            constraints.push(Constraint::Length(vh));
+            slots.push("vols");
+        }
+        constraints.push(Constraint::Min(4));
+        slots.push("audit");
 
-        let alloc_gb = allocated_sum as f64 / 1_000_000_000.0;
-        let unalloc_mb = unalloc_bytes as f64 / 1_000_000.0;
-        let audit_lines = vec![
-            Line::from(vec![
-                Span::styled(if zh { "整盘字节  " } else { "Raw Bytes " }, Style::default().fg(theme.text_muted)),
-                Span::styled(format!("{} B", layout.total_bytes), Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
-            ]),
-            Line::from(vec![
-                Span::styled(if zh { "容量换算  " } else { "Scale     " }, Style::default().fg(theme.text_muted)),
-                Span::styled(format!("{:.2} GB (1000) ≈ {:.2} GiB (1024)", dec_gb, bin_gib), Style::default().fg(theme.teal)),
-            ]),
-            Line::from(vec![
-                Span::styled(if zh { "已划/对齐 " } else { "Alloc/Pad " }, Style::default().fg(theme.text_muted)),
-                Span::styled(format!("{:.2} GB  ·  {:.1} MB {}", alloc_gb, unalloc_mb, if zh { "未分配/GPT头" } else { "overhead" }), Style::default().fg(theme.text_muted)),
-            ]),
-            Line::from(vec![
-                Span::styled(if zh { "SMART健康 " } else { "SMART     " }, Style::default().fg(theme.text_muted)),
-                Span::styled(
-                    format!(
-                        "{}  ·  {}  ·  {}",
-                        mon.smart.health_pct.map(|h| format!("{}%", h)).unwrap_or_else(|| "-".into()),
-                        mon.smart.temp_c.map(|t| format!("{:.1}°C", t)).unwrap_or_else(|| "-".into()),
-                        mon.smart.written_tb.map(|w| format!("TBW {:.2}T", w)).unwrap_or_else(|| "TBW -".into()),
-                    ),
-                    Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled(if zh { "累计通电  " } else { "Power-On  " }, Style::default().fg(theme.text_muted)),
-                Span::styled(
-                    mon.smart.power_on_hours.map(|h| format!("{} h", h)).unwrap_or_else(|| "-".into()),
-                    Style::default().fg(theme.text_muted),
-                ),
-            ]),
-        ];
-        f.render_widget(Paragraph::new(audit_lines), ai);
+        let vchunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(constraints)
+            .split(lower);
+        for (i, slot) in slots.into_iter().enumerate() {
+            match slot {
+                "nvme" => {
+                    if let Some(ref specs) = mon.nvme_specs {
+                        render_nvme_health_card(f, vchunks[i], mon, specs, is_narrow, zh, theme);
+                    }
+                }
+                "vols" => render_volumes_card(f, vchunks[i], snap, is_narrow, zh, theme),
+                "audit" => render_controller_audit_card(f, vchunks[i], mon, layout, allocated_sum, unalloc_bytes, dec_gb, bin_gib, trim_badge, is_narrow, zh, theme),
+                _ => {}
+            }
+        }
     }
 }
 

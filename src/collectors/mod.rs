@@ -12,20 +12,157 @@ pub mod osinfo;
 pub mod topology;
 pub mod wifi;
 
-/// Shared smart-cooling thermal curve (percentage `25..=100` from max silicon °C).
-/// Single source of truth used by both macOS AppleSMC and Linux `hwmon` PWM fan controllers.
-pub fn smart_curve_pct(max_temp_c: Option<f32>) -> u8 {
-    let Some(t) = max_temp_c else {
-        return 45;
+/// Compute the combined CPU/GPU thermal control index for unified-SoC cooling:
+/// `0.65 * hotter + 0.35 * cooler`.
+/// - Protects strongly under sustained dual CPU+GPU load (heat soak),
+/// - Stays quieter on brief single-die bursts (e.g. short compiles),
+/// - Falls back to whichever sensor is available if one is `None`.
+/// Hardware safety override (`>=92°C`) always checks raw `max(CPU, GPU)`.
+pub fn combined_soc_temp_c(cpu: Option<f32>, gpu: Option<f32>) -> Option<f32> {
+    match (cpu, gpu) {
+        (Some(c), Some(g)) => Some(0.65 * c.max(g) + 0.35 * c.min(g)),
+        (Some(c), None) => Some(c),
+        (None, Some(g)) => Some(g),
+        (None, None) => None,
+    }
+}
+
+/// CrossOver / Wine game cooling curve returning `(final_target_pct, base_temp_pct, power_ff_pct)`:
+/// - Base curve from EMA-smoothed max(CPU, GPU) temp:
+///   `≤55°C→25%`, `55..72°C→48%`, `72..86°C→75%`, `≥86°C→75%` (cap keeps acoustics quiet)
+/// - Power feed-forward from EMA-smoothed system/SoC draw:
+///   `≤22W→+0%`, `22..55W→+10%`, `≥55W→+10%` (ramps half a beat early like native AAA titles)
+/// - Safety override (`≥92°C` raw temp -> `100%`) is enforced in `apply_fan_control`.
+pub fn game_curve_components(smooth_temp_c: Option<f32>, smooth_power_w: Option<f32>) -> (u8, u8, u8) {
+    let base: u8 = match smooth_temp_c {
+        None => 30,
+        Some(t) if t <= 55.0 => 25,
+        Some(t) if t <= 72.0 => {
+            let frac = (t - 55.0) / (72.0 - 55.0);
+            (25.0 + frac * 23.0).round().clamp(25.0, 48.0) as u8
+        }
+        Some(t) if t >= 86.0 => 75,
+        Some(t) => {
+            let frac = (t - 72.0) / (86.0 - 72.0);
+            (48.0 + frac * 27.0).round().clamp(48.0, 75.0) as u8
+        }
     };
-    if t <= 48.0 {
-        25
-    } else if t >= 80.0 {
-        100
-    } else {
-        // Smooth linear ramp 25% -> 100% across 48°C..80°C
-        let frac = (t - 48.0) / (80.0 - 48.0);
-        (25.0 + frac * 75.0).round().clamp(25.0, 100.0) as u8
+    let ff: u8 = match smooth_power_w {
+        Some(w) if w > 22.0 => {
+            let frac = ((w - 22.0) / (55.0 - 22.0)).clamp(0.0, 1.0);
+            (frac * 10.0).round().clamp(0.0, 10.0) as u8
+        }
+        _ => 0,
+    };
+    let final_pct = base.saturating_add(ff).clamp(25, 75);
+    (final_pct, base, ff)
+}
+
+pub fn game_curve_pct(smooth_temp_c: Option<f32>, smooth_power_w: Option<f32>) -> u8 {
+    game_curve_components(smooth_temp_c, smooth_power_w).0
+}
+
+/// Detect whether a CrossOver / Wine game process is currently running (zero subprocesses).
+#[cfg(target_os = "macos")]
+pub fn detect_crossover_process() -> Option<String> {
+    extern "C" {
+        fn proc_listallpids(buffer: *mut libc::c_void, buffersize: libc::c_int) -> libc::c_int;
+        fn proc_name(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+    let count = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return None;
+    }
+    let mut pids = vec![0i32; (count as usize).saturating_add(64)];
+    let nbytes = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
+    let filled = unsafe { proc_listallpids(pids.as_mut_ptr().cast(), nbytes) };
+    if filled <= 0 {
+        return None;
+    }
+    let mut name_buf = [0u8; 64];
+    for &pid in &pids[..(filled as usize).min(pids.len())] {
+        if pid <= 0 {
+            continue;
+        }
+        let len = unsafe { proc_name(pid, name_buf.as_mut_ptr().cast(), name_buf.len() as u32) };
+        if len <= 0 {
+            continue;
+        }
+        let name = String::from_utf8_lossy(&name_buf[..len as usize]).to_string();
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("wine64-preloader")
+            || lower.contains("wine-preloader")
+            || lower == "wine"
+            || lower == "wineserver"
+            || lower.contains("crossover")
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn detect_crossover_process() -> Option<String> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        let name = comm.trim().to_string();
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("wine64-preloader")
+            || lower.contains("wine-preloader")
+            || lower == "wine"
+            || lower == "wineserver"
+            || lower.contains("crossover")
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn detect_crossover_process() -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod fan_curve_tests {
+    use super::{combined_soc_temp_c, game_curve_components, game_curve_pct};
+
+    #[test]
+    fn combined_soc_temp_blends_hotter_and_cooler_dies() {
+        assert_eq!(combined_soc_temp_c(None, None), None);
+        assert_eq!(combined_soc_temp_c(Some(60.0), None), Some(60.0));
+        assert_eq!(combined_soc_temp_c(None, Some(55.0)), Some(55.0));
+        // Single-die burst stays quieter than raw max
+        let burst = combined_soc_temp_c(Some(75.0), Some(38.0)).unwrap();
+        assert!((burst - 62.05).abs() < 0.01);
+        // Order invariant (GPU hotter than CPU gives identical weight)
+        let gpu_hot = combined_soc_temp_c(Some(38.0), Some(75.0)).unwrap();
+        assert!((gpu_hot - burst).abs() < 0.01);
+        // Dual load gives full response
+        let dual = combined_soc_temp_c(Some(75.0), Some(75.0)).unwrap();
+        assert!((dual - 75.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn crossover_game_curve_applies_power_feedforward_and_caps_quietly() {
+        // Cool idle menu with low power -> 25% base + 0% FF
+        assert_eq!(game_curve_components(Some(45.0), Some(12.0)), (25, 25, 0));
+        // Early 3D load: temp still mild (60°C) but sustained power high (55W) -> +10% FF ramps early!
+        let (tot, base, ff) = game_curve_components(Some(60.0), Some(55.0));
+        assert_eq!(ff, 10);
+        assert_eq!(tot, base + ff);
+        assert!(tot > base);
+        // Sustained hot load caps smoothly at 75% (safety override >=92°C is applied in fan controller)
+        assert_eq!(game_curve_pct(Some(88.0), Some(65.0)), 75);
     }
 }
 
@@ -476,13 +613,35 @@ mod macos_collector {
             snap: &SystemSnapshot,
             mode: FanControlMode,
         ) -> Result<String, String> {
-            let max_temp = match (snap.cpu.temp_c, snap.gpu.temp_c) {
+            self.apply_fan_control_with_target(snap, mode, None)
+        }
+
+        pub fn apply_fan_control_with_target(
+            &mut self,
+            snap: &SystemSnapshot,
+            mode: FanControlMode,
+            target_pct_override: Option<u8>,
+        ) -> Result<String, String> {
+            let raw_max = match (snap.cpu.temp_c, snap.gpu.temp_c) {
                 (Some(c), Some(g)) => Some(c.max(g)),
                 (Some(c), None) => Some(c),
                 (None, Some(g)) => Some(g),
                 (None, None) => None,
             };
-            let res = fan::apply_fan_control(self.smc.as_ref(), &snap.fan.fans, mode, max_temp);
+            // Always trigger >=92°C safety override from raw max die temp;
+            // normal Smart/Game ramping uses combined CPU+GPU index (65% hotter + 35% cooler).
+            let control_temp = if raw_max.map(|t| t >= 92.0).unwrap_or(false) {
+                raw_max
+            } else {
+                super::combined_soc_temp_c(snap.cpu.temp_c, snap.gpu.temp_c)
+            };
+            let res = fan::apply_fan_control(
+                self.smc.as_ref(),
+                &snap.fan.fans,
+                mode,
+                control_temp,
+                target_pct_override,
+            );
             if res.is_ok() {
                 self.fan_override_count = if matches!(mode, FanControlMode::Auto) {
                     0

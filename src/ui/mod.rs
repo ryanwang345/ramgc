@@ -23,21 +23,22 @@ mod tests;
 pub use process_ops::{build_process_groups, evaluate_alert, send_macos_notification};
 
 use crate::collectors::files::{
-    delete_permanently, empty_trash, inspect_file, is_protected_delete_target, list_directory,
-    move_to_trash, quick_roots, rename_entry, reveal_in_file_manager,
+    clean_system_junk_paths, delete_permanently, empty_trash, inspect_file,
+    is_protected_delete_target, list_directory, move_to_trash, quick_roots, rename_entry,
+    reveal_in_file_manager,
 };
 use crate::collectors::io_devices::{
     read_drive_layout, sample_all_block_devices, sample_block_device_stats,
 };
 use crate::collectors::ram::inspect_process;
-use crate::collectors::SystemCollector;
+use crate::collectors::{detect_crossover_process, game_curve_components, SystemCollector};
 use crate::config::AppConfig;
 use crate::state::{
     format_bytes_human, format_bytes_short, format_storage_size, BlockDeviceRawStats,
-    BluetoothSnapshot, DevJunkEntry, DirItemEntry, FanControlMode, FileInspectInfo,
-    HomeNetworkTopology, IoDevice, IoDeviceKind, IoDevicesSnapshot, IoMonitorViewData, LanDevice,
+    BluetoothSnapshot, DevJunkEntry, DirItemEntry, FanControlMode, FanGameTelemetry,
+    FileInspectInfo, HomeNetworkTopology, IoDevice, IoDeviceKind, IoDevicesSnapshot, IoMonitorViewData, LanDevice,
     LargeFileEntry, ProcessGroup, RingHistory, StorageCategoryData, StorageCategoryKind,
-    SystemFileEntry, SystemSnapshot, TelemetryHistory, WifiStatus, HISTORY_LEN,
+    SystemFileEntry, SystemJunkEntry, SystemSnapshot, TelemetryHistory, WifiStatus, HISTORY_LEN,
 };
 use crate::ui::actions::{
     DiskDeleteKind, DiskModalTab, FileSortMode, HitMap, NetModalTab, ProcFilterPreset, SortMode,
@@ -62,11 +63,11 @@ use crossterm::terminal::{
 };
 use process_ops::{
     apply_batch_signal, fill_browse_indices, fill_junk_indices, fill_large_indices,
-    fill_storage_item_indices, fill_sys_indices, fill_visible_proc_indices,
+    fill_storage_item_indices, fill_sys_indices, fill_sys_junk_indices, fill_visible_proc_indices,
     resolve_ram_signal_targets, start_bluetooth_scan, start_dir_size_calc, start_io_scan,
-    start_junk_scan, start_large_scan, start_net_probe, start_storage_scan, start_system_scan,
-    start_topology_scan, start_wifi_scan, toggle_check_at, toggle_check_group_at, DiskScanMsg,
-    NetProbeResult, WifiScanResult,
+    start_junk_scan, start_large_scan, start_net_probe, start_storage_scan,
+    start_system_junk_scan, start_system_scan, start_topology_scan, start_wifi_scan,
+    toggle_check_at, toggle_check_group_at, DiskScanMsg, NetProbeResult, WifiScanResult,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::TableState;
@@ -212,6 +213,12 @@ struct DiskModalState {
     sys_scanned: bool,
     sys_scanning: bool,
 
+    sys_junk: Vec<SystemJunkEntry>,
+    sys_junk_indices: Vec<usize>,
+    sys_junk_scanned: bool,
+    sys_junk_scanning: bool,
+    sys_junk_prechecked: bool,
+
     browse_dir: String,
     browse_items: Vec<DirItemEntry>,
     browse_indices: Vec<usize>,
@@ -274,6 +281,12 @@ impl DiskModalState {
             sys_scanned: false,
             sys_scanning: false,
 
+            sys_junk: Vec::new(),
+            sys_junk_indices: Vec::new(),
+            sys_junk_scanned: false,
+            sys_junk_scanning: false,
+            sys_junk_prechecked: false,
+
             browse_dir: home,
             browse_items: Vec::new(),
             browse_indices: Vec::new(),
@@ -309,6 +322,7 @@ impl DiskModalState {
             DiskModalTab::DevCache => self.junk_indices.len(),
             DiskModalTab::LargeFiles => self.large_indices.len(),
             DiskModalTab::SystemFiles => self.sys_indices.len(),
+            DiskModalTab::SystemJunk => self.sys_junk_indices.len(),
             DiskModalTab::Browser => self.browse_indices.len(),
         }
     }
@@ -337,6 +351,11 @@ impl DiskModalState {
                 .get(self.selected)
                 .map(|&i| &self.sys_files[i])
                 .map(|s| (s.path.clone(), s.size_bytes, s.is_dir)),
+            DiskModalTab::SystemJunk => self
+                .sys_junk_indices
+                .get(self.selected)
+                .map(|&i| &self.sys_junk[i])
+                .map(|j| (j.path.clone(), j.size_bytes, j.is_dir)),
             DiskModalTab::Browser => self
                 .browse_indices
                 .get(self.selected)
@@ -415,6 +434,19 @@ struct FanUiState {
     mode: FanControlMode,
     manual_pct: u8,
     status: Option<(String, ToastKind)>,
+    ema_temp_c: Option<f32>,
+    ema_power_w: Option<f32>,
+    last_game_pct: Option<u8>,
+    last_game_write: Option<Instant>,
+    crossover_proc: Option<String>,
+    last_proc_check: Option<Instant>,
+    game_engaged: bool,
+    last_ff_pct: u8,
+    last_target_pct: u8,
+    show_details: bool,
+    boost_pct: u8,
+    confirm_boost: bool,
+    boost_choice_pct: u8,
 }
 
 impl Default for FanUiState {
@@ -423,6 +455,93 @@ impl Default for FanUiState {
             mode: FanControlMode::Auto,
             manual_pct: 70,
             status: None,
+            ema_temp_c: None,
+            ema_power_w: None,
+            last_game_pct: None,
+            last_game_write: None,
+            crossover_proc: None,
+            last_proc_check: None,
+            game_engaged: false,
+            last_ff_pct: 0,
+            last_target_pct: 25,
+            show_details: false,
+            boost_pct: 70,
+            confirm_boost: false,
+            boost_choice_pct: 70,
+        }
+    }
+}
+
+impl FanUiState {
+    fn update_ema_and_probe(&mut self, snap: &SystemSnapshot) -> (Option<f32>, Option<f32>) {
+        let raw_max_t = match (snap.cpu.temp_c, snap.gpu.temp_c) {
+            (Some(c), Some(g)) => Some(c.max(g)),
+            (Some(c), None) => Some(c),
+            (None, Some(g)) => Some(g),
+            (None, None) => None,
+        };
+        let combined_t = crate::collectors::combined_soc_temp_c(snap.cpu.temp_c, snap.gpu.temp_c);
+        if let Some(t) = combined_t {
+            self.ema_temp_c = Some(match self.ema_temp_c {
+                Some(prev) => 0.15 * t + 0.85 * prev,
+                None => t,
+            });
+        }
+        let raw_pwr = match (snap.cpu.power_watts, snap.gpu.power_watts) {
+            (Some(c), Some(g)) => Some(c + g),
+            _ => snap.system_power_watts,
+        };
+        if let Some(w) = raw_pwr {
+            self.ema_power_w = Some(match self.ema_power_w {
+                Some(prev) => 0.20 * w + 0.80 * prev,
+                None => w,
+            });
+        }
+        let need_proc = self
+            .last_proc_check
+            .map(|t| t.elapsed() >= Duration::from_secs(3))
+            .unwrap_or(true);
+        if need_proc {
+            self.crossover_proc = detect_crossover_process();
+            self.last_proc_check = Some(Instant::now());
+        }
+        let (tgt, _, ff) = game_curve_components(self.ema_temp_c, self.ema_power_w);
+        self.last_ff_pct = ff;
+        self.last_target_pct = match self.mode {
+            FanControlMode::Game => {
+                if raw_max_t.map(|t| t >= 92.0).unwrap_or(false) {
+                    100
+                } else {
+                    tgt
+                }
+            }
+            FanControlMode::Boost => self.boost_pct,
+            FanControlMode::Manual(p) => p,
+            FanControlMode::Auto => 20,
+        };
+        (raw_max_t, raw_pwr)
+    }
+
+    fn telemetry(&self, snap: &SystemSnapshot) -> FanGameTelemetry {
+        let raw_max_t = match (snap.cpu.temp_c, snap.gpu.temp_c) {
+            (Some(c), Some(g)) => Some(c.max(g)),
+            (Some(c), None) => Some(c),
+            (None, Some(g)) => Some(g),
+            (None, None) => None,
+        };
+        let raw_pwr = match (snap.cpu.power_watts, snap.gpu.power_watts) {
+            (Some(c), Some(g)) => Some(c + g),
+            _ => snap.system_power_watts,
+        };
+        FanGameTelemetry {
+            raw_max_temp_c: raw_max_t,
+            ema_temp_c: self.ema_temp_c,
+            raw_power_w: raw_pwr,
+            ema_power_w: self.ema_power_w,
+            power_ff_pct: self.last_ff_pct,
+            target_pct: self.last_target_pct,
+            crossover_proc: self.crossover_proc.clone(),
+            engaged: self.game_engaged,
         }
     }
 }
@@ -501,6 +620,9 @@ impl IoMonitorTracker {
         };
         if let Some(ref raw) = prev_raw {
             view.smart = raw.smart.clone();
+            view.nvme_specs = raw.nvme_specs.clone();
+            view.power_state_cur = raw.power_state_cur;
+            view.power_state_max = raw.power_state_max;
             if raw.vendor_name.is_some() {
                 view.vendor_name = raw.vendor_name.clone();
             }
@@ -585,6 +707,9 @@ impl IoMonitorTracker {
                 self.view.transport = ext.interconnect.clone();
                 self.view.is_waiting_for_device = false;
                 self.view.smart = ext.smart.clone();
+                self.view.nvme_specs = ext.nvme_specs.clone();
+                self.view.power_state_cur = ext.power_state_cur;
+                self.view.power_state_max = ext.power_state_max;
                 self.view.drive_layout = read_drive_layout(&ext.bsd_name);
                 self.prev_raw = Some(ext);
                 return;
@@ -631,6 +756,11 @@ impl IoMonitorTracker {
                 self.view.errors = cur.errors_read.saturating_add(cur.errors_write);
                 self.view.retries = cur.retries_read.saturating_add(cur.retries_write);
                 self.view.smart = cur.smart.clone();
+                self.view.power_state_cur = cur.power_state_cur;
+                self.view.power_state_max = cur.power_state_max;
+                if cur.nvme_specs.is_some() {
+                    self.view.nvme_specs = cur.nvme_specs.clone();
+                }
                 if !self.view.is_external {
                     if self.view.smart.temp_c.is_none() {
                         self.view.smart.temp_c = snap.disk.ssd_temp_c;
@@ -926,6 +1056,22 @@ impl TuiApp {
                         self.disk.selected = 0;
                     }
                 }
+                DiskScanMsg::SystemJunk(found) => {
+                    if !self.disk.sys_junk_prechecked {
+                        for it in &found {
+                            if !it.is_trash && !it.is_snapshot {
+                                self.disk.checked_paths.insert(it.path.clone());
+                            }
+                        }
+                        self.disk.sys_junk_prechecked = true;
+                    }
+                    self.disk.sys_junk = found;
+                    self.disk.sys_junk_scanned = true;
+                    self.disk.sys_junk_scanning = false;
+                    if self.disk.tab == DiskModalTab::SystemJunk {
+                        self.disk.selected = 0;
+                    }
+                }
                 DiskScanMsg::DirSizes(dir, sizes) => {
                     if dir == self.disk.browse_dir {
                         self.disk.sizing_busy = false;
@@ -1159,6 +1305,13 @@ impl TuiApp {
                         self.disk.sort_asc,
                         &mut self.disk.sys_indices,
                     ),
+                    DiskModalTab::SystemJunk => fill_sys_junk_indices(
+                        &self.disk.sys_junk,
+                        &self.disk.filter,
+                        self.disk.sort_mode,
+                        self.disk.sort_asc,
+                        &mut self.disk.sys_junk_indices,
+                    ),
                     DiskModalTab::Browser => fill_browse_indices(
                         &self.disk.browse_items,
                         &self.disk.filter,
@@ -1353,6 +1506,9 @@ impl TuiApp {
                     sys_files: &self.disk.sys_files,
                     sys_indices: &self.disk.sys_indices,
                     sys_scanning: self.disk.sys_scanning,
+                    sys_junk: &self.disk.sys_junk,
+                    sys_junk_indices: &self.disk.sys_junk_indices,
+                    sys_junk_scanning: self.disk.sys_junk_scanning,
                     browse_dir: &self.disk.browse_dir,
                     browse_items: &self.disk.browse_items,
                     browse_indices: &self.disk.browse_indices,
@@ -1416,12 +1572,19 @@ impl TuiApp {
             }
             ActiveModal::FanControl => {
                 let fs_ref = self.fan.status.as_ref().map(|(s, k)| (s.as_str(), *k));
+                let telem = self.fan.telemetry(&self.snapshot);
                 render_fan_modal(
                     f,
                     area,
                     &self.snapshot,
+                    &self.history,
+                    self.tick_rate.as_millis() as u64,
                     self.fan.mode,
+                    self.fan.boost_pct,
+                    self.fan.confirm_boost.then_some(self.fan.boost_choice_pct),
                     fs_ref,
+                    Some(&telem),
+                    self.fan.show_details,
                     self.lang,
                     &theme,
                     &mut self.hits,
@@ -1572,22 +1735,56 @@ impl TuiApp {
             ActiveModal::RamFreeUp => self.key_on_ram_modal(code),
             ActiveModal::DiskDetail => self.key_on_disk_modal(code),
             ActiveModal::NetDetail => self.key_on_net_modal(code),
-            ActiveModal::FanControl => match code {
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') => {
-                    Some(UiAction::CloseModal)
+            ActiveModal::FanControl => {
+                if self.fan.confirm_boost {
+                    return match code {
+                        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') | KeyCode::Char('N') => {
+                            Some(UiAction::FanBoostCancel)
+                        }
+                        KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            Some(UiAction::FanBoostConfirm)
+                        }
+                        KeyCode::Char('1') => Some(UiAction::FanBoostPick(70)),
+                        KeyCode::Char('2') => Some(UiAction::FanBoostPick(80)),
+                        KeyCode::Char('3') => Some(UiAction::FanBoostPick(90)),
+                        KeyCode::Char('4') => Some(UiAction::FanBoostPick(100)),
+                        KeyCode::Left | KeyCode::Char('h') | KeyCode::Down | KeyCode::Char('-') => {
+                            let next = match self.fan.boost_choice_pct {
+                                100 => 90,
+                                90 => 80,
+                                _ => 70,
+                            };
+                            Some(UiAction::FanBoostPick(next))
+                        }
+                        KeyCode::Right | KeyCode::Char('l') | KeyCode::Up | KeyCode::Char('+') | KeyCode::Char('=') => {
+                            let next = match self.fan.boost_choice_pct {
+                                70 => 80,
+                                80 => 90,
+                                _ => 100,
+                            };
+                            Some(UiAction::FanBoostPick(next))
+                        }
+                        _ => None,
+                    };
                 }
-                KeyCode::Char('1') | KeyCode::Char('a') => Some(UiAction::FanSetAuto),
-                KeyCode::Char('2') | KeyCode::Char('s') => Some(UiAction::FanSetSmart),
-                KeyCode::Char('3') | KeyCode::Char('b') => Some(UiAction::FanSetBoost),
-                KeyCode::Char('4') | KeyCode::Char('m') => Some(UiAction::FanSetManual),
-                KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Right | KeyCode::Up => {
-                    Some(UiAction::FanStepUp)
+                match code {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') => {
+                        Some(UiAction::CloseModal)
+                    }
+                    KeyCode::Char('1') | KeyCode::Char('a') => Some(UiAction::FanSetAuto),
+                    KeyCode::Char('2') | KeyCode::Char('c') => Some(UiAction::FanSetGame),
+                    KeyCode::Char('3') | KeyCode::Char('b') => Some(UiAction::FanSetBoost),
+                    KeyCode::Char('4') | KeyCode::Char('m') => Some(UiAction::FanSetManual),
+                    KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Right | KeyCode::Up => {
+                        Some(UiAction::FanStepUp)
+                    }
+                    KeyCode::Char('-') | KeyCode::Char('_') | KeyCode::Left | KeyCode::Down => {
+                        Some(UiAction::FanStepDown)
+                    }
+                    KeyCode::Char('d') | KeyCode::Char('D') => Some(UiAction::FanToggleDetails),
+                    _ => None,
                 }
-                KeyCode::Char('-') | KeyCode::Char('_') | KeyCode::Left | KeyCode::Down => {
-                    Some(UiAction::FanStepDown)
-                }
-                _ => None,
-            },
+            }
         }
     }
 
@@ -1811,6 +2008,8 @@ impl TuiApp {
             KeyCode::Char('3') => Some(UiAction::DiskSetTab(DiskModalTab::LargeFiles)),
             KeyCode::Char('4') => Some(UiAction::DiskSetTab(DiskModalTab::SystemFiles)),
             KeyCode::Char('5') => Some(UiAction::DiskSetTab(DiskModalTab::Browser)),
+            KeyCode::Char('6') => Some(UiAction::DiskSetTab(DiskModalTab::SystemJunk)),
+            KeyCode::Char('C') => Some(UiAction::DiskRequestCleanJunk),
             KeyCode::Char('l') if self.disk.tab == DiskModalTab::Storage && self.disk.active_category.is_none() => {
                 Some(UiAction::DiskSetTab(DiskModalTab::LargeFiles))
             }
@@ -1872,7 +2071,13 @@ impl TuiApp {
             KeyCode::Char('.') => Some(UiAction::DiskToggleHidden),
             KeyCode::Char('/') => Some(UiAction::DiskStartFilter),
             KeyCode::Char('e') => Some(UiAction::DiskStartRename),
-            KeyCode::Char('c') => Some(UiAction::DiskCalcSizes),
+            KeyCode::Char('c') => {
+                if self.disk.tab == DiskModalTab::Browser {
+                    Some(UiAction::DiskCalcSizes)
+                } else {
+                    Some(UiAction::DiskRequestCleanJunk)
+                }
+            }
             KeyCode::Char('o') => Some(UiAction::DiskRevealFinder),
             KeyCode::Char('x') => Some(UiAction::DiskRequestTrash),
             KeyCode::Char('X') | KeyCode::Delete => Some(UiAction::DiskRequestDelete),
@@ -2297,8 +2502,22 @@ impl TuiApp {
                 self.modal = ActiveModal::FanControl;
             }
             UiAction::FanSetAuto => self.set_fan_mode(FanControlMode::Auto),
-            UiAction::FanSetSmart => self.set_fan_mode(FanControlMode::Smart),
-            UiAction::FanSetBoost => self.set_fan_mode(FanControlMode::Boost),
+            UiAction::FanSetGame => self.set_fan_mode(FanControlMode::Game),
+            UiAction::FanSetBoost => {
+                self.fan.confirm_boost = true;
+                self.fan.boost_choice_pct = 70;
+            }
+            UiAction::FanBoostPick(pct) => {
+                self.fan.boost_choice_pct = pct;
+            }
+            UiAction::FanBoostConfirm => {
+                self.fan.confirm_boost = false;
+                self.fan.boost_pct = self.fan.boost_choice_pct;
+                self.set_fan_mode(FanControlMode::Boost);
+            }
+            UiAction::FanBoostCancel => {
+                self.fan.confirm_boost = false;
+            }
             UiAction::FanSetManual => {
                 if !matches!(self.fan.mode, FanControlMode::Manual(_)) {
                     self.fan.manual_pct = self.current_fan_pct();
@@ -2318,6 +2537,9 @@ impl TuiApp {
                 }
                 self.fan.manual_pct = self.fan.manual_pct.saturating_sub(10).max(20);
                 self.set_fan_mode(FanControlMode::Manual(self.fan.manual_pct));
+            }
+            UiAction::FanToggleDetails => {
+                self.fan.show_details = !self.fan.show_details;
             }
             UiAction::OpenSystem => {
                 self.sys_scroll = 0;
@@ -2527,6 +2749,21 @@ impl TuiApp {
                     total_bytes: sz,
                     skipped_protected: 0,
                 });
+            }
+            UiAction::DiskRequestCleanJunk => {
+                if self.disk.tab != DiskModalTab::SystemJunk {
+                    self.disk.tab = DiskModalTab::SystemJunk;
+                    self.disk.filter.clear();
+                    self.disk.filtering = false;
+                    self.disk.selected = 0;
+                    self.disk.banner = None;
+                    if !self.disk.sys_junk_scanned && !self.disk.sys_junk_scanning {
+                        self.disk.sys_junk_prechecked = false;
+                        start_system_junk_scan(&self.disk.tx, &mut self.disk.sys_junk_scanning);
+                    }
+                } else {
+                    self.request_system_junk_clean_confirm();
+                }
             }
             UiAction::DiskBreadcrumbJump(seg_idx) => {
                 let base_path = if self.disk.tab == DiskModalTab::Storage {
@@ -2942,6 +3179,12 @@ impl TuiApp {
                     start_system_scan(&self.disk.tx, &mut self.disk.sys_scanning);
                 }
             }
+            DiskModalTab::SystemJunk => {
+                if (force || !self.disk.sys_junk_scanned) && !self.disk.sys_junk_scanning {
+                    self.disk.sys_junk_prechecked = false;
+                    start_system_junk_scan(&self.disk.tx, &mut self.disk.sys_junk_scanning);
+                }
+            }
             DiskModalTab::Browser => {
                 if force || !self.disk.browse_loaded {
                     let cur = self.disk.browse_dir.clone();
@@ -3008,6 +3251,12 @@ impl TuiApp {
                 .sys_indices
                 .iter()
                 .map(|&i| self.disk.sys_files[i].path.clone())
+                .collect(),
+            DiskModalTab::SystemJunk => self
+                .disk
+                .sys_junk_indices
+                .iter()
+                .map(|&i| self.disk.sys_junk[i].path.clone())
                 .collect(),
             DiskModalTab::Browser => self
                 .disk
@@ -3133,6 +3382,7 @@ impl TuiApp {
                     .or_else(|| self.disk.dev_junk.iter().find(|j| &j.path == p).map(|j| j.size_bytes))
                     .or_else(|| self.disk.large_files.iter().find(|f| &f.path == p).map(|f| f.size_bytes))
                     .or_else(|| self.disk.sys_files.iter().find(|s| &s.path == p).map(|s| s.size_bytes))
+                    .or_else(|| self.disk.sys_junk.iter().find(|j| &j.path == p).map(|j| j.size_bytes))
                     .or_else(|| self.disk.browse_items.iter().find(|b| &b.path == p).map(|b| b.size_bytes))
                     .unwrap_or(0);
                 list.push((p.clone(), sz));
@@ -3181,11 +3431,89 @@ impl TuiApp {
         });
     }
 
+    fn request_system_junk_clean_confirm(&mut self) {
+        let mut paths = Vec::new();
+        let mut total_bytes = 0u64;
+        for it in &self.disk.sys_junk {
+            if self.disk.checked_paths.contains(&it.path) {
+                paths.push(it.path.clone());
+                total_bytes = total_bytes.saturating_add(it.size_bytes);
+            }
+        }
+        if paths.is_empty() {
+            if let Some((path, sz, _)) = self.disk.selected_entry() {
+                paths.push(path);
+                total_bytes = sz;
+            } else {
+                let zh = self.lang.is_zh();
+                self.disk.banner = Some(FreeUpBanner {
+                    title: if zh { "无可清理项" } else { "NOTHING SELECTED" }.to_string(),
+                    detail: if zh {
+                        "请先勾选需要清理的缓存、日志或临时文件".to_string()
+                    } else {
+                        "Select junk entries to clean first.".to_string()
+                    },
+                    kind: ToastKind::Warn,
+                });
+                return;
+            }
+        }
+        self.disk.pending_confirm = Some(DiskConfirmDeleteRequest {
+            kind: DiskDeleteKind::CleanSystemJunk,
+            paths,
+            total_bytes,
+            skipped_protected: 0,
+        });
+    }
+
     fn confirm_disk_delete(&mut self) {
         let Some(req) = self.disk.pending_confirm.take() else {
             return;
         };
         let zh = self.lang.is_zh();
+        if req.kind == DiskDeleteKind::CleanSystemJunk {
+            let (removed, freed, skipped, last_err) = clean_system_junk_paths(&req.paths);
+            let removed_set: HashSet<String> = removed.iter().cloned().collect();
+            self.disk.checked_paths.retain(|p| !removed_set.contains(p));
+            self.disk.sys_junk.retain(|j| !removed_set.contains(&j.path));
+            let base_msg = if zh {
+                format!("已清理 {} 项系统垃圾（释放 {}）", removed.len(), format_storage_size(freed))
+            } else {
+                format!("Cleaned {} junk item(s) ({})", removed.len(), format_storage_size(freed))
+            };
+            let detail = if skipped > 0 {
+                if zh {
+                    format!("{} · 跳过 {} 项占用/受保护项", base_msg, skipped)
+                } else {
+                    format!("{} · skipped {} busy/protected", base_msg, skipped)
+                }
+            } else if let Some(err) = last_err {
+                format!("{} · {}", base_msg, err)
+            } else {
+                base_msg
+            };
+            let kind = if !removed.is_empty() || skipped == 0 {
+                ToastKind::Success
+            } else {
+                ToastKind::Warn
+            };
+            self.disk.banner = Some(FreeUpBanner {
+                title: if matches!(kind, ToastKind::Success) {
+                    if zh { "✓ 清理完成" } else { "✓ CLEANED" }
+                } else if zh {
+                    "清理跳过"
+                } else {
+                    "SKIPPED"
+                }
+                .to_string(),
+                detail: detail.clone(),
+                kind,
+            });
+            self.show_toast(detail, kind);
+            self.disk.sys_junk_prechecked = true;
+            start_system_junk_scan(&self.disk.tx, &mut self.disk.sys_junk_scanning);
+            return;
+        }
         if req.kind == DiskDeleteKind::EmptyTrash {
             match empty_trash() {
                 Ok((n, freed)) => {
@@ -3228,9 +3556,9 @@ impl TuiApp {
         for p in &req.paths {
             let res = match req.kind {
                 DiskDeleteKind::Trash => move_to_trash(std::path::Path::new(p)).map(|_| ()),
-                DiskDeleteKind::Permanent | DiskDeleteKind::EmptyTrash => {
-                    delete_permanently(std::path::Path::new(p))
-                }
+                DiskDeleteKind::Permanent
+                | DiskDeleteKind::EmptyTrash
+                | DiskDeleteKind::CleanSystemJunk => delete_permanently(std::path::Path::new(p)),
             };
             match res {
                 Ok(()) => {
@@ -3269,13 +3597,13 @@ impl TuiApp {
                 (true, DiskDeleteKind::Trash) => {
                     format!("已移至废纸篓 {} 项 (~{})", ok_count, format_bytes_human(req.total_bytes))
                 }
-                (true, DiskDeleteKind::Permanent | DiskDeleteKind::EmptyTrash) => {
+                (true, DiskDeleteKind::Permanent | DiskDeleteKind::EmptyTrash | DiskDeleteKind::CleanSystemJunk) => {
                     format!("已永久删除 {} 项 (~{})", ok_count, format_bytes_human(req.total_bytes))
                 }
                 (false, DiskDeleteKind::Trash) => {
                     format!("Moved {} item(s) to Trash (~{})", ok_count, format_bytes_human(req.total_bytes))
                 }
-                (false, DiskDeleteKind::Permanent | DiskDeleteKind::EmptyTrash) => {
+                (false, DiskDeleteKind::Permanent | DiskDeleteKind::EmptyTrash | DiskDeleteKind::CleanSystemJunk) => {
                     format!("Deleted {} item(s) permanently (~{})", ok_count, format_bytes_human(req.total_bytes))
                 }
             };
@@ -3341,7 +3669,57 @@ impl TuiApp {
     }
 
     fn set_fan_mode(&mut self, target: FanControlMode) {
-        match self.collector.apply_fan_control(&self.snapshot, target) {
+        if target == FanControlMode::Game {
+            self.fan.last_proc_check = None;
+            self.fan.last_game_pct = None;
+            self.fan.last_game_write = None;
+            self.fan.update_ema_and_probe(&self.snapshot);
+            if let Some(ref proc_name) = self.fan.crossover_proc {
+                let (pct, base, ff) =
+                    game_curve_components(self.fan.ema_temp_c, self.fan.ema_power_w);
+                match self
+                    .collector
+                    .apply_fan_control_with_target(&self.snapshot, FanControlMode::Game, Some(pct))
+                {
+                    Ok(msg) => {
+                        self.fan.mode = FanControlMode::Game;
+                        self.fan.game_engaged = true;
+                        self.fan.last_game_pct = Some(pct);
+                        self.fan.last_game_write = Some(Instant::now());
+                        self.fan.status = Some((
+                            format!(
+                                "✓ {} · {} (base {}% + FF {}%)",
+                                proc_name, msg, base, ff
+                            ),
+                            ToastKind::Success,
+                        ));
+                    }
+                    Err(e) => {
+                        self.fan.status = Some((e, ToastKind::Warn));
+                    }
+                }
+            } else {
+                // Armed & watching: keep system Auto until CrossOver/Wine actually launches
+                self.collector.restore_fans_auto();
+                self.fan.mode = FanControlMode::Game;
+                self.fan.game_engaged = false;
+                let msg = if self.lang.is_zh() {
+                    "已启用 CrossOver 游戏守卫：未检测到 Wine/CrossOver，当前保持系统自动（启动游戏后自动接管）"
+                } else {
+                    "Game Guard armed: no CrossOver/Wine running, holding system Auto until launch"
+                };
+                self.fan.status = Some((msg.to_string(), ToastKind::Info));
+            }
+            return;
+        }
+        self.fan.game_engaged = false;
+        self.fan.last_game_pct = None;
+        self.fan.last_game_write = None;
+        let ov = matches!(target, FanControlMode::Boost).then_some(self.fan.boost_pct);
+        match self
+            .collector
+            .apply_fan_control_with_target(&self.snapshot, target, ov)
+        {
             Ok(msg) => {
                 self.fan.mode = target;
                 self.fan.status = Some((format!("✓ {}", msg), ToastKind::Success));
@@ -3527,11 +3905,77 @@ impl TuiApp {
         self.collector
             .update_in_place(&mut self.snapshot, refresh_procs);
 
-        // Keep Smart thermal curve & >=92°C safety override updated live every tick
-        if !matches!(self.fan.mode, FanControlMode::Auto) {
+        // Refresh EMA thermal/power filters & CrossOver detector when Game mode or Fan modal is active
+        if self.fan.mode == FanControlMode::Game || self.modal == ActiveModal::FanControl {
+            let (raw_max_t, _) = self.fan.update_ema_and_probe(&self.snapshot);
+            if self.fan.mode == FanControlMode::Game {
+                let emergency = raw_max_t.map(|t| t >= 92.0).unwrap_or(false);
+                if emergency {
+                    if let Ok(msg) = self.collector.apply_fan_control_with_target(
+                        &self.snapshot,
+                        FanControlMode::Game,
+                        Some(100),
+                    ) {
+                        self.fan.game_engaged = true;
+                        self.fan.last_game_pct = Some(100);
+                        self.fan.last_game_write = Some(Instant::now());
+                        if self.modal == ActiveModal::FanControl {
+                            self.fan.status = Some((format!("⚠ {}", msg), ToastKind::Warn));
+                        }
+                    }
+                } else if self.fan.crossover_proc.is_some() {
+                    let (target_pct, base_pct, ff_pct) =
+                        game_curve_components(self.fan.ema_temp_c, self.fan.ema_power_w);
+                    let delta_ok = self
+                        .fan
+                        .last_game_pct
+                        .map(|p| (p as i16 - target_pct as i16).abs() >= 3)
+                        .unwrap_or(true);
+                    let interval_ok = self
+                        .fan
+                        .last_game_write
+                        .map(|t| t.elapsed() >= Duration::from_secs(3))
+                        .unwrap_or(true);
+                    if !self.fan.game_engaged || (delta_ok && interval_ok) {
+                        if let Ok(msg) = self.collector.apply_fan_control_with_target(
+                            &self.snapshot,
+                            FanControlMode::Game,
+                            Some(target_pct),
+                        ) {
+                            self.fan.game_engaged = true;
+                            self.fan.last_game_pct = Some(target_pct);
+                            self.fan.last_game_write = Some(Instant::now());
+                            if self.modal == ActiveModal::FanControl {
+                                self.fan.status = Some((
+                                    format!("✓ {} (base {}% + FF {}%)", msg, base_pct, ff_pct),
+                                    ToastKind::Success,
+                                ));
+                            }
+                        }
+                    }
+                } else if self.fan.game_engaged {
+                    // CrossOver/Wine exited -> hand fan back to macOS system Auto seamlessly!
+                    self.collector.restore_fans_auto();
+                    self.fan.game_engaged = false;
+                    self.fan.last_game_pct = None;
+                    if self.modal == ActiveModal::FanControl {
+                        let msg = if self.lang.is_zh() {
+                            "CrossOver 已退出，已自动交回系统 Auto 散热控制"
+                        } else {
+                            "CrossOver exited — restored macOS system Auto fan control"
+                        };
+                        self.fan.status = Some((msg.to_string(), ToastKind::Info));
+                    }
+                }
+            }
+        }
+
+        // Keep Smart/Boost/Manual thermal curve & >=92°C safety override updated live every tick
+        if !matches!(self.fan.mode, FanControlMode::Auto | FanControlMode::Game) {
+            let ov = matches!(self.fan.mode, FanControlMode::Boost).then_some(self.fan.boost_pct);
             if let Ok(msg) = self
                 .collector
-                .apply_fan_control(&self.snapshot, self.fan.mode)
+                .apply_fan_control_with_target(&self.snapshot, self.fan.mode, ov)
             {
                 if self.modal == ActiveModal::FanControl {
                     self.fan.status = Some((format!("✓ {}", msg), ToastKind::Success));

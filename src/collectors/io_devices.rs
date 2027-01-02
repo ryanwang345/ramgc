@@ -7,7 +7,7 @@
 
 use crate::state::{
     format_bytes_human, BlockDeviceRawStats, DiskPartitionInfo, DriveLayoutInfo, IoDevice,
-    IoDeviceKind, IoDevicesSnapshot, NvmeSmartInfo,
+    IoDeviceKind, IoDevicesSnapshot, NvmeIdentifySpecs, NvmePowerState, NvmeSmartInfo,
 };
 
 #[cfg(target_os = "macos")]
@@ -18,13 +18,14 @@ use crate::collectors::iokit::{
 };
 
 /// Optional identity metadata returned by NVMe Identify Controller (4KB struct).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NvmeIdentityInfo {
     pub vendor_name: Option<String>,
     pub model: Option<String>,
     pub firmware: Option<String>,
     pub serial: Option<String>,
+    pub specs: NvmeIdentifySpecs,
 }
 
 /// Map common PCI-SIG Vendor IDs (from NVMe Identify Controller bytes `0..=1`) to manufacturer names.
@@ -199,25 +200,134 @@ pub(crate) fn read_nvme_smart_and_identity(
                 let mut id_buf = [0u8; 4096];
                 let r2 = ((**smart_iface).get_identify_data)(smart_ptr, id_buf.as_mut_ptr(), 0);
                 if r2 == KERN_SUCCESS {
-                    let vid = u16::from_le_bytes([id_buf[0], id_buf[1]]);
-                    let clean_ascii = |slice: &[u8]| -> Option<String> {
-                        let s = String::from_utf8_lossy(slice).trim().trim_matches('\0').trim().to_string();
-                        (!s.is_empty()).then_some(s)
-                    };
-                    ident_out = Some(NvmeIdentityInfo {
-                        vendor_name: nvme_pci_vendor_name(vid)
-                            .map(str::to_string)
-                            .or_else(|| (vid != 0).then(|| format!("PCI 0x{:04X}", vid))),
-                        serial: clean_ascii(&id_buf[4..24]),
-                        model: clean_ascii(&id_buf[24..64]),
-                        firmware: clean_ascii(&id_buf[64..72]),
-                    });
+                    ident_out = Some(parse_nvme_identify_controller(&id_buf));
                 }
                 let _ = ((**smart_iface).release)(smart_ptr);
             }
         }
         let _ = IODestroyPlugInInterface(plugin_ptr);
         (smart_out, ident_out)
+    }
+}
+
+/// Parse NVMe Identify Controller (`CNS = 01h`, 4096 bytes) into identity + controller specs.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_nvme_identify_controller(id_buf: &[u8]) -> NvmeIdentityInfo {
+    if id_buf.len() < 84 {
+        return NvmeIdentityInfo::default();
+    }
+    let clean_ascii = |slice: &[u8]| -> Option<String> {
+        let s = String::from_utf8_lossy(slice)
+            .trim()
+            .trim_matches('\0')
+            .trim()
+            .to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    let vid = u16::from_le_bytes([id_buf[0], id_buf[1]]);
+    let ieee = ((id_buf[75] as u32) << 16) | ((id_buf[74] as u32) << 8) | (id_buf[73] as u32);
+    let mdts = id_buf[77];
+    let cntlid = u16::from_le_bytes([id_buf[78], id_buf[79]]);
+    let ver = u32::from_le_bytes([id_buf[80], id_buf[81], id_buf[82], id_buf[83]]);
+    let nvme_version = if ver != 0 {
+        let major = (ver >> 16) as u16;
+        let minor = ((ver >> 8) & 0xFF) as u8;
+        let tert = (ver & 0xFF) as u8;
+        Some(if tert == 0 {
+            format!("{}.{}", major, minor)
+        } else {
+            format!("{}.{}.{}", major, minor, tert)
+        })
+    } else {
+        None
+    };
+
+    let (fw_slots, fw_no_reset, power_states, warn_temp_c, crit_temp_c) = if id_buf.len() >= 270 {
+        let frmw = id_buf[260];
+        let slots = (frmw >> 1) & 0x07;
+        let no_reset = (frmw & 0x10) != 0;
+        let npss = (id_buf[263] as usize + 1).min(32);
+        let wctemp_k = u16::from_le_bytes([id_buf[266], id_buf[267]]);
+        let cctemp_k = u16::from_le_bytes([id_buf[268], id_buf[269]]);
+        let warn_c = (wctemp_k > 200 && wctemp_k < 450).then_some((wctemp_k as i16) - 273);
+        let crit_c = (cctemp_k > 200 && cctemp_k < 450).then_some((cctemp_k as i16) - 273);
+
+        let mut pss = Vec::new();
+        for idx in 0..npss {
+            let off = 2048 + idx * 32;
+            if id_buf.len() < off + 32 {
+                break;
+            }
+            let psd = &id_buf[off..off + 32];
+            let max_raw = u16::from_le_bytes([psd[0], psd[1]]);
+            let flags = psd[3];
+            let max_scale = if (flags & 0x01) != 0 { 0.0001_f32 } else { 0.01_f32 };
+            let operational = (flags & 0x02) == 0;
+            let entry_lat_us = u32::from_le_bytes([psd[4], psd[5], psd[6], psd[7]]);
+            let exit_lat_us = u32::from_le_bytes([psd[8], psd[9], psd[10], psd[11]]);
+            let idle_raw = u16::from_le_bytes([psd[16], psd[17]]);
+            let idle_watts = match (psd[18] >> 6) & 0x03 {
+                1 => Some(idle_raw as f32 * 0.0001_f32),
+                2 => Some(idle_raw as f32 * 0.01_f32),
+                _ => None,
+            };
+            let active_raw = u16::from_le_bytes([psd[20], psd[21]]);
+            let active_watts = match (psd[22] >> 6) & 0x03 {
+                1 => Some(active_raw as f32 * 0.0001_f32),
+                2 => Some(active_raw as f32 * 0.01_f32),
+                _ => None,
+            };
+            let max_watts = max_raw as f32 * max_scale;
+            if max_raw == 0
+                && active_watts.is_none()
+                && idle_watts.is_none()
+                && entry_lat_us == 0
+                && exit_lat_us == 0
+            {
+                continue;
+            }
+            pss.push(NvmePowerState {
+                state: idx as u8,
+                operational,
+                max_watts,
+                active_watts,
+                idle_watts,
+                entry_lat_us,
+                exit_lat_us,
+            });
+        }
+        ((slots > 0).then_some(slots), no_reset, pss, warn_c, crit_c)
+    } else {
+        (None, false, Vec::new(), None, None)
+    };
+
+    let num_namespaces = if id_buf.len() >= 520 {
+        let nn = u32::from_le_bytes([id_buf[516], id_buf[517], id_buf[518], id_buf[519]]);
+        (nn > 0).then_some(nn)
+    } else {
+        None
+    };
+
+    NvmeIdentityInfo {
+        vendor_name: nvme_pci_vendor_name(vid)
+            .map(str::to_string)
+            .or_else(|| (vid != 0).then(|| format!("PCI 0x{:04X}", vid))),
+        serial: clean_ascii(&id_buf[4..24]),
+        model: clean_ascii(&id_buf[24..64]),
+        firmware: clean_ascii(&id_buf[64..72]),
+        specs: NvmeIdentifySpecs {
+            pci_vendor_id: (vid != 0).then_some(vid),
+            ieee_oui: (ieee != 0).then_some(ieee),
+            controller_id: (cntlid != 0).then_some(cntlid),
+            nvme_version,
+            num_namespaces,
+            max_transfer_pages: (mdts > 0 && mdts < 31).then_some(1u32 << mdts),
+            warn_temp_c,
+            crit_temp_c,
+            fw_slots,
+            fw_no_reset,
+            power_states,
+        },
     }
 }
 
@@ -231,36 +341,53 @@ pub fn parse_nvme_smart_log(blob: &[u8]) -> NvmeSmartInfo {
         // Valid SSD range roughly 0°C..127°C (273K..400K)
         (k > 273 && k < 400).then_some((k as f32) - 273.15)
     };
+    let read_u128_u64 = |off: usize| -> Option<u64> {
+        if blob.len() < off + 16 {
+            return None;
+        }
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(&blob[off..off + 16]);
+        Some(u128::from_le_bytes(raw).min(u64::MAX as u128) as u64)
+    };
 
+    info.critical_warning = Some(blob[0]);
     // Bytes 1..=2: Composite Temperature (Kelvin, LE u16)
     info.temp_c = k_to_c(u16::from_le_bytes([blob[1], blob[2]]));
+    if blob[3] <= 100 {
+        info.available_spare_pct = Some(blob[3]);
+    }
+    if blob[4] <= 100 {
+        info.spare_threshold_pct = Some(blob[4]);
+    }
     // Byte 5: Percentage Used (0..=100+)
+    info.percentage_used = Some(blob[5]);
     info.health_pct = Some(100u8.saturating_sub(blob[5]));
 
     // Bytes 32..48: Data Units Read (128-bit LE, each unit = 1000 * 512 bytes)
-    let mut rd_raw = [0u8; 16];
-    rd_raw.copy_from_slice(&blob[32..48]);
-    let rd_units = u128::from_le_bytes(rd_raw);
-    if rd_units > 0 {
-        info.read_tb = Some((rd_units as f64) * 512_000.0 / 1_000_000_000_000.0);
-    }
-
-    // Bytes 48..64: Data Units Written (128-bit LE, each unit = 1000 * 512 bytes)
-    let mut wr_raw = [0u8; 16];
-    wr_raw.copy_from_slice(&blob[48..64]);
-    let wr_units = u128::from_le_bytes(wr_raw);
-    if wr_units > 0 {
-        info.written_tb = Some((wr_units as f64) * 512_000.0 / 1_000_000_000_000.0);
-    }
-
-    // Bytes 128..144: Power On Hours (128-bit LE)
-    if blob.len() >= 144 {
-        let mut poh_raw = [0u8; 16];
-        poh_raw.copy_from_slice(&blob[128..144]);
-        let poh = u128::from_le_bytes(poh_raw);
-        if poh > 0 {
-            info.power_on_hours = Some(poh.min(u64::MAX as u128) as u64);
+    if let Some(rd_units) = read_u128_u64(32) {
+        if rd_units > 0 {
+            info.read_tb = Some((rd_units as f64) * 512_000.0 / 1_000_000_000_000.0);
         }
+    }
+    // Bytes 48..64: Data Units Written (128-bit LE, each unit = 1000 * 512 bytes)
+    if let Some(wr_units) = read_u128_u64(48) {
+        if wr_units > 0 {
+            info.written_tb = Some((wr_units as f64) * 512_000.0 / 1_000_000_000_000.0);
+        }
+    }
+
+    info.host_read_cmds = read_u128_u64(64);
+    info.host_write_cmds = read_u128_u64(80);
+    info.controller_busy_mins = read_u128_u64(96);
+    info.power_cycles = read_u128_u64(112);
+    info.power_on_hours = read_u128_u64(128);
+    info.unsafe_shutdowns = read_u128_u64(144);
+    info.media_errors = read_u128_u64(160);
+    info.error_log_entries = read_u128_u64(176);
+
+    if blob.len() >= 200 {
+        info.warning_temp_mins = Some(u32::from_le_bytes([blob[192], blob[193], blob[194], blob[195]]));
+        info.critical_temp_mins = Some(u32::from_le_bytes([blob[196], blob[197], blob[198], blob[199]]));
     }
 
     // Bytes 200..=215: Optional NVMe Temperature Sensors 1..=8 (2 bytes LE Kelvin each)
@@ -361,38 +488,60 @@ pub fn sample_all_block_devices() -> Vec<BlockDeviceRawStats> {
                         }
                     }
                 }
+                if stat.power_state_cur.is_none() {
+                    if let Some(pm) = cf_dict_get_subdict(&pd, "IOPowerManagement") {
+                        let cur_p = cf_dict_get_i64(&pm, "CurrentPowerState")
+                            .or_else(|| cf_dict_get_i64(&pm, "DevicePowerState"));
+                        let max_p = cf_dict_get_i64(&pm, "MaxPowerState");
+                        if let (Some(c), Some(m)) = (cur_p, max_p) {
+                            if m > 0 {
+                                stat.power_state_cur = Some(c.clamp(0, 255) as u8);
+                                stat.power_state_max = Some(m.clamp(0, 255) as u8);
+                            }
+                        }
+                    }
+                }
                 if stat.smart.temp_c.is_none() && stat.smart.health_pct.is_none() {
                     if let Some(blob) = cf_dict_get_bytes(&pd, "NVMeSMARTData") {
                         let parsed = parse_nvme_smart_log(&blob);
                         if parsed.temp_c.is_some() || parsed.health_pct.is_some() {
                             stat.smart = parsed;
                         }
-                    } else if cf_dict_get_subdict(&pd, "IOCFPlugInTypes").is_some() {
-                        let (smart_opt, ident_opt) = read_nvme_smart_and_identity(node);
+                    }
+                }
+                if ((stat.smart.temp_c.is_none() && stat.smart.health_pct.is_none())
+                    || stat.nvme_specs.is_none())
+                    && cf_dict_get_subdict(&pd, "IOCFPlugInTypes").is_some()
+                {
+                    let (smart_opt, ident_opt) = read_nvme_smart_and_identity(node);
+                    if stat.smart.temp_c.is_none() && stat.smart.health_pct.is_none() {
                         if let Some(parsed) = smart_opt {
                             stat.smart = parsed;
                         }
-                        if let Some(ident) = ident_opt {
-                            if stat.vendor_name.is_none() {
-                                stat.vendor_name = ident.vendor_name;
+                    }
+                    if let Some(ident) = ident_opt {
+                        if stat.vendor_name.is_none() {
+                            stat.vendor_name = ident.vendor_name;
+                        }
+                        if stat.firmware_rev.is_none() {
+                            stat.firmware_rev = ident.firmware;
+                        }
+                        if stat.serial_number.is_none() {
+                            stat.serial_number = ident.serial;
+                        }
+                        if stat.product_name.is_empty() {
+                            if let Some(m) = ident.model {
+                                stat.product_name = m;
                             }
-                            if stat.firmware_rev.is_none() {
-                                stat.firmware_rev = ident.firmware;
-                            }
-                            if stat.serial_number.is_none() {
-                                stat.serial_number = ident.serial;
-                            }
-                            if stat.product_name.is_empty() {
-                                if let Some(m) = ident.model {
-                                    stat.product_name = m;
-                                }
-                            }
+                        }
+                        if stat.nvme_specs.is_none() {
+                            stat.nvme_specs = Some(ident.specs);
                         }
                     }
                 }
             }
             depth += 1;
-            let next = if depth < 5 {
+            let next = if depth < 8 {
                 get_parent_service(node)
             } else {
                 None
@@ -474,6 +623,30 @@ pub fn friendly_partition_meta(content: &str, raw_label: &str) -> (&'static str,
     }
 }
 
+/// Recognize generic APFS physical-store placeholder GPT labels (empty, `"Container"`,
+/// `"Untitled"`, or `"Untitled <N>"`) and replace them using the dynamically discovered
+/// inner APFS container BSD name (e.g. `disk7` -> `"APFS Container (disk7)"`).
+/// Genuine custom GPT labels set by the user are always preserved verbatim.
+pub fn normalize_apfs_container_label(raw_lbl: &str, container_bsd: Option<&str>) -> String {
+    let trimmed = raw_lbl.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_placeholder = lower.is_empty()
+        || lower == "container"
+        || lower == "untitled"
+        || lower
+            .strip_prefix("untitled ")
+            .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false);
+    if is_placeholder {
+        match container_bsd.filter(|s| !s.is_empty()) {
+            Some(cb) => format!("APFS Container ({})", cb),
+            None => "APFS Container".to_string(),
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Read complete physical-to-logical drive anatomy (`Controller -> Whole Disk -> Partitions`)
 /// directly via IOKit in `< 2ms` with zero subprocesses.
 #[cfg(target_os = "macos")]
@@ -529,14 +702,36 @@ pub fn read_drive_layout(target_bsd: &str) -> Option<DriveLayoutInfo> {
                                             .unwrap_or_default();
                                         let raw_lbl = get_entry_name(part).unwrap_or_default();
                                         let (ctype, role) = friendly_partition_meta(&p_content, &raw_lbl);
-                                        let label = if raw_lbl.is_empty() {
-                                            p_bsd.clone()
-                                        } else if ctype == "Apple_APFS_ISC" {
+                                        let label = if ctype == "Apple_APFS_ISC" {
                                             "iSCPreboot".to_string()
                                         } else if ctype == "Apple_APFS_Recovery" {
                                             "Recovery".to_string()
-                                        } else if ctype == "Apple_APFS" && raw_lbl == "Container" {
-                                            "APFS Container".to_string()
+                                        } else if ctype == "Apple_APFS" {
+                                            // Discover inner APFS container BSD name (e.g. `disk7`) dynamically from IOKit
+                                            let mut container_bsd: Option<String> = None;
+                                            for_each_child_service(part, |pchild| {
+                                                if container_bsd.is_some() {
+                                                    return;
+                                                }
+                                                let is_apfs_scheme = read_entry_properties(pchild)
+                                                    .and_then(|d| cf_dict_get_string(&d, "IOClass"))
+                                                    .map(|c| c == "AppleAPFSContainerScheme")
+                                                    .unwrap_or(false);
+                                                if is_apfs_scheme {
+                                                    for_each_child_service(pchild, |m| {
+                                                        if container_bsd.is_none() {
+                                                            if let Some(md) = read_entry_properties(m) {
+                                                                if let Some(b) = cf_dict_get_string(&md, "BSD Name") {
+                                                                    container_bsd = Some(b);
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                            normalize_apfs_container_label(&raw_lbl, container_bsd.as_deref())
+                                        } else if raw_lbl.is_empty() {
+                                            p_bsd.clone()
                                         } else {
                                             raw_lbl
                                         };
@@ -1266,29 +1461,143 @@ mod tests {
 
     #[test]
     fn parses_nvme_smart_log_temp_health_and_tbw() {
-        let mut blob = vec![0u8; 256];
+        let mut blob = vec![0u8; 512];
+        // Critical Warning: 0x00
+        blob[0] = 0x00;
         // Composite temperature: 318 K = 44.85 C
         blob[1..=2].copy_from_slice(&318u16.to_le_bytes());
+        // Available Spare: 100%, Threshold: 10%
+        blob[3] = 100;
+        blob[4] = 10;
         // Percentage used: 3% -> health 97%
         blob[5] = 3;
         // Data Units Read: 2_000_000 -> ~1.024 TB
         blob[32..40].copy_from_slice(&2_000_000u64.to_le_bytes());
         // Data Units Written: 4_000_000 -> ~2.048 TB
         blob[48..56].copy_from_slice(&4_000_000u64.to_le_bytes());
+        // Host Read / Write Commands
+        blob[64..72].copy_from_slice(&409_700u64.to_le_bytes());
+        blob[80..88].copy_from_slice(&309_690u64.to_le_bytes());
+        // Controller Busy Time: 2 min
+        blob[96..104].copy_from_slice(&2u64.to_le_bytes());
+        // Power Cycles: 2
+        blob[112..120].copy_from_slice(&2u64.to_le_bytes());
         // Power On Hours: 120
         blob[128..136].copy_from_slice(&120u64.to_le_bytes());
+        // Unsafe Shutdowns: 1
+        blob[144..152].copy_from_slice(&1u64.to_le_bytes());
+        // Media Errors: 0, Error Log Entries: 0
+        blob[192..196].copy_from_slice(&5u32.to_le_bytes());
+        blob[196..200].copy_from_slice(&1u32.to_le_bytes());
         // Sensor 1: 315 K = 41.85 C, Sensor 2: 328 K = 54.85 C
         blob[200..=201].copy_from_slice(&315u16.to_le_bytes());
         blob[202..=203].copy_from_slice(&328u16.to_le_bytes());
 
         let s = parse_nvme_smart_log(&blob);
+        assert_eq!(s.critical_warning, Some(0));
         assert!((s.temp_c.unwrap() - 44.85).abs() < 0.1);
+        assert_eq!(s.available_spare_pct, Some(100));
+        assert_eq!(s.spare_threshold_pct, Some(10));
+        assert_eq!(s.percentage_used, Some(3));
         assert!((s.sensors_c[0].unwrap() - 41.85).abs() < 0.1);
         assert!((s.sensors_c[1].unwrap() - 54.85).abs() < 0.1);
         assert!(s.sensors_c[2].is_none());
         assert_eq!(s.health_pct, Some(97));
         assert!((s.read_tb.unwrap() - 1.024).abs() < 0.01);
         assert!((s.written_tb.unwrap() - 2.048).abs() < 0.01);
+        assert_eq!(s.host_read_cmds, Some(409_700));
+        assert_eq!(s.host_write_cmds, Some(309_690));
+        assert_eq!(s.controller_busy_mins, Some(2));
+        assert_eq!(s.power_cycles, Some(2));
         assert_eq!(s.power_on_hours, Some(120));
+        assert_eq!(s.unsafe_shutdowns, Some(1));
+        assert_eq!(s.media_errors, Some(0));
+        assert_eq!(s.error_log_entries, Some(0));
+        assert_eq!(s.warning_temp_mins, Some(5));
+        assert_eq!(s.critical_temp_mins, Some(1));
+    }
+
+    #[test]
+    fn parses_nvme_identify_controller_specs_and_power_states() {
+        let mut id = vec![0u8; 4096];
+        id[0..2].copy_from_slice(&0x15b7u16.to_le_bytes());
+        id[4..16].copy_from_slice(b"260901800111");
+        id[24..55].copy_from_slice(b"Sandisk Optimus GX Pro 8100 2TB");
+        id[64..72].copy_from_slice(b"830ZRR0A");
+        // IEEE OUI 0x001b44 (stored LSB first at 73..=75)
+        id[73] = 0x44;
+        id[74] = 0x1b;
+        id[75] = 0x00;
+        // MDTS = 8 -> 256 pages
+        id[77] = 8;
+        // CNTLID = 1
+        id[78..80].copy_from_slice(&1u16.to_le_bytes());
+        // VER = 2.0 (0x00020000)
+        id[80..84].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        // FRMW = 0x14 (2 slots, no reset required)
+        id[260] = 0x14;
+        // NPSS = 4 (5 states: PS0..PS4)
+        id[263] = 4;
+        // WCTEMP = 363 K (90 C), CCTEMP = 367 K (94 C)
+        id[266..268].copy_from_slice(&363u16.to_le_bytes());
+        id[268..270].copy_from_slice(&367u16.to_le_bytes());
+        // NN = 1
+        id[516..520].copy_from_slice(&1u32.to_le_bytes());
+        // PS0: max 8.00W (800 * 0.01), active 7.52W (752 * 0.01, scale=2 in bits 7:6)
+        let ps0 = 2048;
+        id[ps0..ps0 + 2].copy_from_slice(&800u16.to_le_bytes());
+        id[ps0 + 3] = 0x00;
+        id[ps0 + 20..ps0 + 22].copy_from_slice(&752u16.to_le_bytes());
+        id[ps0 + 22] = 2 << 6;
+        // PS3: non-operational, max 0.0450W (450 * 0.0001, flags=0x03), ent 1500, ex 8500
+        let ps3 = 2048 + 3 * 32;
+        id[ps3..ps3 + 2].copy_from_slice(&450u16.to_le_bytes());
+        id[ps3 + 3] = 0x03;
+        id[ps3 + 4..ps3 + 8].copy_from_slice(&1500u32.to_le_bytes());
+        id[ps3 + 8..ps3 + 12].copy_from_slice(&8500u32.to_le_bytes());
+        // PS4: non-operational, max 0.0030W (30 * 0.0001, flags=0x03), ent 1400, ex 48500
+        let ps4 = 2048 + 4 * 32;
+        id[ps4..ps4 + 2].copy_from_slice(&30u16.to_le_bytes());
+        id[ps4 + 3] = 0x03;
+        id[ps4 + 4..ps4 + 8].copy_from_slice(&1400u32.to_le_bytes());
+        id[ps4 + 8..ps4 + 12].copy_from_slice(&48500u32.to_le_bytes());
+
+        let parsed = parse_nvme_identify_controller(&id);
+        assert_eq!(parsed.vendor_name.as_deref(), Some("Western Digital / SanDisk"));
+        assert_eq!(parsed.serial.as_deref(), Some("260901800111"));
+        assert_eq!(parsed.model.as_deref(), Some("Sandisk Optimus GX Pro 8100 2TB"));
+        assert_eq!(parsed.firmware.as_deref(), Some("830ZRR0A"));
+        assert_eq!(parsed.specs.pci_vendor_id, Some(0x15b7));
+        assert_eq!(parsed.specs.ieee_oui, Some(0x001b44));
+        assert_eq!(parsed.specs.controller_id, Some(1));
+        assert_eq!(parsed.specs.nvme_version.as_deref(), Some("2.0"));
+        assert_eq!(parsed.specs.num_namespaces, Some(1));
+        assert_eq!(parsed.specs.max_transfer_pages, Some(256));
+        assert_eq!(parsed.specs.warn_temp_c, Some(90));
+        assert_eq!(parsed.specs.crit_temp_c, Some(94));
+        assert_eq!(parsed.specs.fw_slots, Some(2));
+        assert!(parsed.specs.fw_no_reset);
+        assert_eq!(parsed.specs.power_states.len(), 3);
+        assert_eq!(parsed.specs.power_states[0].state, 0);
+        assert!(parsed.specs.power_states[0].operational);
+        assert!((parsed.specs.power_states[0].max_watts - 8.00).abs() < 0.001);
+        assert!((parsed.specs.power_states[0].active_watts.unwrap() - 7.52).abs() < 0.001);
+        assert_eq!(parsed.specs.power_states[1].state, 3);
+        assert!(!parsed.specs.power_states[1].operational);
+        assert!((parsed.specs.power_states[1].max_watts - 0.0450).abs() < 0.0001);
+        assert_eq!(parsed.specs.power_states[1].entry_lat_us, 1500);
+        assert_eq!(parsed.specs.power_states[1].exit_lat_us, 8500);
+        assert_eq!(parsed.specs.power_states[2].state, 4);
+        assert!((parsed.specs.power_states[2].max_watts - 0.0030).abs() < 0.0001);
+    }
+
+    #[test]
+    fn normalizes_generic_apfs_container_placeholders() {
+        assert_eq!(normalize_apfs_container_label("Untitled 2", Some("disk7")), "APFS Container (disk7)");
+        assert_eq!(normalize_apfs_container_label("Untitled", None), "APFS Container");
+        assert_eq!(normalize_apfs_container_label("Container", Some("disk1")), "APFS Container (disk1)");
+        assert_eq!(normalize_apfs_container_label("", Some("disk3")), "APFS Container (disk3)");
+        assert_eq!(normalize_apfs_container_label("CustomData", Some("disk7")), "CustomData");
+        assert_eq!(normalize_apfs_container_label("Untitled Notes", Some("disk7")), "Untitled Notes");
     }
 }

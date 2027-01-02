@@ -107,15 +107,17 @@ pub enum DiskModalTab {
     LargeFiles,
     SystemFiles,
     Browser,
+    SystemJunk,
 }
 
 impl DiskModalTab {
-    pub const ALL: [DiskModalTab; 5] = [
+    pub const ALL: [DiskModalTab; 6] = [
         DiskModalTab::Storage,
         DiskModalTab::DevCache,
         DiskModalTab::LargeFiles,
         DiskModalTab::SystemFiles,
         DiskModalTab::Browser,
+        DiskModalTab::SystemJunk,
     ];
 
     pub fn next(self) -> Self {
@@ -124,17 +126,19 @@ impl DiskModalTab {
             Self::DevCache => Self::LargeFiles,
             Self::LargeFiles => Self::SystemFiles,
             Self::SystemFiles => Self::Browser,
-            Self::Browser => Self::Storage,
+            Self::Browser => Self::SystemJunk,
+            Self::SystemJunk => Self::Storage,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Storage => Self::Browser,
+            Self::Storage => Self::SystemJunk,
             Self::DevCache => Self::Storage,
             Self::LargeFiles => Self::DevCache,
             Self::SystemFiles => Self::LargeFiles,
             Self::Browser => Self::SystemFiles,
+            Self::SystemJunk => Self::Browser,
         }
     }
 }
@@ -163,6 +167,7 @@ pub enum DiskDeleteKind {
     Trash,
     Permanent,
     EmptyTrash,
+    CleanSystemJunk,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +227,7 @@ pub enum UiAction {
     DiskOpenCategory(StorageCategoryKind),
     DiskCloseCategory,
     DiskEmptyTrash,
+    DiskRequestCleanJunk,
     DiskOpenCategoryRoot,
     DiskBreadcrumbJump(usize),
     DiskRescan,
@@ -263,11 +269,15 @@ pub enum UiAction {
 
     // Smart Fan & Cooling Control Modal
     FanSetAuto,
-    FanSetSmart,
+    FanSetGame,
     FanSetBoost,
     FanSetManual,
     FanStepUp,
     FanStepDown,
+    FanToggleDetails,
+    FanBoostPick(u8),
+    FanBoostConfirm,
+    FanBoostCancel,
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -5,6 +5,7 @@ use crate::collectors::bluetooth::scan_bluetooth;
 use crate::collectors::disk::scan_dev_junk;
 use crate::collectors::files::{
     calc_dir_sizes, scan_large_files, scan_storage_categories_streaming, scan_system_files,
+    scan_system_junk,
 };
 use crate::collectors::io_devices::scan_io_devices;
 use crate::collectors::topology::scan_home_network_topology;
@@ -13,7 +14,8 @@ use crate::collectors::SystemCollector;
 use crate::state::{
     format_gib, BluetoothSnapshot, DevJunkEntry, DirItemEntry, HomeNetworkTopology,
     IoDevicesSnapshot, LanDevice, LargeFileEntry, NetProbeSample, ProcessGroup,
-    StorageCategoryData, StorageItemEntry, SystemFileEntry, SystemSnapshot, WifiStatus,
+    StorageCategoryData, StorageItemEntry, SystemFileEntry, SystemJunkEntry, SystemSnapshot,
+    WifiStatus,
 };
 use crate::ui::actions::{FileSortMode, ProcFilterPreset, SortMode};
 use crate::ui::cards::ToastKind;
@@ -642,6 +644,7 @@ pub(super) enum DiskScanMsg {
     DevJunk(Vec<DevJunkEntry>),
     LargeFiles(Vec<LargeFileEntry>),
     SystemFiles(Vec<SystemFileEntry>),
+    SystemJunk(Vec<SystemJunkEntry>),
     DirSizes(String, Vec<(String, u64)>),
 }
 
@@ -722,6 +725,49 @@ pub(super) fn start_system_scan(tx: &mpsc::Sender<DiskScanMsg>, scanning: &mut b
     std::thread::spawn(move || {
         let found = scan_system_files();
         let _ = tx_clone.send(DiskScanMsg::SystemFiles(found));
+    });
+}
+
+pub(super) fn start_system_junk_scan(tx: &mpsc::Sender<DiskScanMsg>, scanning: &mut bool) {
+    *scanning = true;
+    let tx_clone = tx.clone();
+    std::thread::spawn(move || {
+        let found = scan_system_junk();
+        let _ = tx_clone.send(DiskScanMsg::SystemJunk(found));
+    });
+}
+
+pub(super) fn fill_sys_junk_indices(
+    items: &[SystemJunkEntry],
+    filter: &str,
+    sort_mode: FileSortMode,
+    sort_asc: bool,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    let q = filter.trim().to_ascii_lowercase();
+    for (idx, it) in items.iter().enumerate() {
+        if q.is_empty()
+            || it.path.to_ascii_lowercase().contains(&q)
+            || it.category.to_ascii_lowercase().contains(&q)
+            || it.category_zh.to_ascii_lowercase().contains(&q)
+        {
+            out.push(idx);
+        }
+    }
+    out.sort_by(|&a, &b| {
+        let ia = &items[a];
+        let ib = &items[b];
+        let ord = match sort_mode {
+            FileSortMode::Size | FileSortMode::Modified => ia.size_bytes.cmp(&ib.size_bytes),
+            FileSortMode::Name => ia
+                .path
+                .to_ascii_lowercase()
+                .cmp(&ib.path.to_ascii_lowercase()),
+            FileSortMode::Kind => ia.category.cmp(&ib.category),
+        };
+        let d = if sort_asc { ord } else { ord.reverse() };
+        d.then_with(|| ib.size_bytes.cmp(&ia.size_bytes))
     });
 }
 

@@ -4,7 +4,7 @@ use crate::collectors::linux_parse::{
     parse_cpu_model, parse_diskstats_bytes, parse_loadavg, parse_nvidia_smi_csv, parse_proc_mounts,
     parse_proc_net_dev, parse_proc_stat, parse_uptime, LinuxCpuTicks,
 };
-use crate::collectors::smart_curve_pct;
+use crate::collectors::game_curve_pct;
 use crate::state::{
     BatteryMetrics, CpuMetrics, DiskMetrics, FanControlMode, FanInfo, FanMetrics, GpuMetrics,
     NetInterfaceInfo, NetMetrics, ThermalState, VolumeInfo,
@@ -783,8 +783,8 @@ pub(super) fn apply_linux_fan_control(mode: FanControlMode, max_temp_c: Option<f
     } else {
         match mode {
             FanControlMode::Auto => 0,
-            FanControlMode::Smart => smart_curve_pct(max_temp_c),
-            FanControlMode::Boost => 100,
+            FanControlMode::Game => game_curve_pct(max_temp_c, None),
+            FanControlMode::Boost => 70,
             FanControlMode::Manual(p) => p.clamp(20, 100),
         }
     };

@@ -12,7 +12,7 @@ use crate::state::{
     format_bytes_human, format_bytes_short, format_gb_decimal, format_gib, format_gib_short,
     format_ssd_watts, format_storage_size, format_unix_date, format_unix_mode, DevJunkEntry,
     DirItemEntry, FileInspectInfo, FileSafety, LargeFileEntry, StorageCategoryData,
-    StorageCategoryKind, StorageItemEntry, SystemFileEntry, SystemSnapshot,
+    StorageCategoryKind, StorageItemEntry, SystemFileEntry, SystemJunkEntry, SystemSnapshot,
 };
 use crate::ui::actions::{
     button_bar_rows, display_width, render_button_bar, truncate_to_width, ActionButton,
@@ -58,6 +58,9 @@ pub struct DiskModalContext<'a> {
     pub sys_files: &'a [SystemFileEntry],
     pub sys_indices: &'a [usize],
     pub sys_scanning: bool,
+    pub sys_junk: &'a [SystemJunkEntry],
+    pub sys_junk_indices: &'a [usize],
+    pub sys_junk_scanning: bool,
     pub browse_dir: &'a str,
     pub browse_items: &'a [DirItemEntry],
     pub browse_indices: &'a [usize],
@@ -320,6 +323,14 @@ pub fn render_disk_modal(
                     .selected()
                     .and_then(|s| ctx.sys_indices.get(s))
                     .map(|&i| ctx.sys_files[i].path.as_str());
+                (len, sp)
+            }
+            DiskModalTab::SystemJunk => {
+                let len = render_sys_junk_table(f, table_area, ctx, table_state, narrow, zh, theme);
+                let sp = table_state
+                    .selected()
+                    .and_then(|s| ctx.sys_junk_indices.get(s))
+                    .map(|&i| ctx.sys_junk[i].path.as_str());
                 (len, sp)
             }
             DiskModalTab::Browser => {
@@ -1213,6 +1224,7 @@ fn build_action_buttons<'a>(
     if ctx.tab == DiskModalTab::Storage && ctx.active_category.is_none() {
         if zh {
             v.push(ActionButton { key: "[↵]", label: "查看明细", key_color: theme.blue, action: UiAction::DiskOpenOrInspect });
+            v.push(ActionButton { key: "[c]", label: "清理垃圾", key_color: theme.green, action: UiAction::DiskRequestCleanJunk });
             v.push(ActionButton { key: "[b]", label: "全部文件", key_color: theme.teal, action: UiAction::DiskSetTab(DiskModalTab::Browser) });
             v.push(ActionButton { key: "[l]", label: "大文件", key_color: theme.amber, action: UiAction::DiskSetTab(DiskModalTab::LargeFiles) });
             v.push(ActionButton { key: "[E]", label: "清空废纸篓", key_color: theme.red, action: UiAction::DiskEmptyTrash });
@@ -1220,6 +1232,7 @@ fn build_action_buttons<'a>(
             v.push(ActionButton { key: "[Esc]", label: "完成", key_color: theme.blue, action: UiAction::CloseModal });
         } else {
             v.push(ActionButton { key: "[↵]", label: "Inspect", key_color: theme.blue, action: UiAction::DiskOpenOrInspect });
+            v.push(ActionButton { key: "[c]", label: "Clean Junk", key_color: theme.green, action: UiAction::DiskRequestCleanJunk });
             v.push(ActionButton { key: "[b]", label: "All Files", key_color: theme.teal, action: UiAction::DiskSetTab(DiskModalTab::Browser) });
             v.push(ActionButton { key: "[l]", label: "Large", key_color: theme.amber, action: UiAction::DiskSetTab(DiskModalTab::LargeFiles) });
             v.push(ActionButton { key: "[E]", label: "Empty Trash", key_color: theme.red, action: UiAction::DiskEmptyTrash });
@@ -1277,6 +1290,14 @@ fn build_action_buttons<'a>(
                 v.push(ActionButton { key: "[t]", label: "阈值", key_color: theme.amber, action: UiAction::DiskCycleMinSize });
                 v.push(ActionButton { key: "[b]", label: "定位", key_color: theme.blue, action: UiAction::DiskBrowseSelected });
             }
+            DiskModalTab::SystemJunk => {
+                v.push(ActionButton { key: "[c]", label: "清理所选", key_color: theme.red, action: UiAction::DiskRequestCleanJunk });
+                v.push(ActionButton { key: "[b]", label: "浏览", key_color: theme.blue, action: UiAction::DiskBrowseSelected });
+            }
+            DiskModalTab::SystemFiles => {
+                v.push(ActionButton { key: "[c]", label: "清理垃圾", key_color: theme.green, action: UiAction::DiskRequestCleanJunk });
+                v.push(ActionButton { key: "[b]", label: "浏览", key_color: theme.blue, action: UiAction::DiskBrowseSelected });
+            }
             _ => {
                 v.push(ActionButton { key: "[b]", label: "浏览", key_color: theme.blue, action: UiAction::DiskBrowseSelected });
             }
@@ -1304,6 +1325,14 @@ fn build_action_buttons<'a>(
             DiskModalTab::LargeFiles => {
                 v.push(ActionButton { key: "[t]", label: "Min", key_color: theme.amber, action: UiAction::DiskCycleMinSize });
                 v.push(ActionButton { key: "[b]", label: "Dir", key_color: theme.blue, action: UiAction::DiskBrowseSelected });
+            }
+            DiskModalTab::SystemJunk => {
+                v.push(ActionButton { key: "[c]", label: "Clean", key_color: theme.red, action: UiAction::DiskRequestCleanJunk });
+                v.push(ActionButton { key: "[b]", label: "Browse", key_color: theme.blue, action: UiAction::DiskBrowseSelected });
+            }
+            DiskModalTab::SystemFiles => {
+                v.push(ActionButton { key: "[c]", label: "Junk", key_color: theme.green, action: UiAction::DiskRequestCleanJunk });
+                v.push(ActionButton { key: "[b]", label: "Browse", key_color: theme.blue, action: UiAction::DiskBrowseSelected });
             }
             _ => {
                 v.push(ActionButton { key: "[b]", label: "Browse", key_color: theme.blue, action: UiAction::DiskBrowseSelected });
@@ -1497,6 +1526,10 @@ fn render_tab_bar(
             (DiskModalTab::Browser, true, false) => format!(" 5·全部文件({}) ", ctx.browse_items.len()),
             (DiskModalTab::Browser, false, true) => "5All".to_string(),
             (DiskModalTab::Browser, false, false) => format!(" 5·Browse({}) ", ctx.browse_items.len()),
+            (DiskModalTab::SystemJunk, true, true) => "6清理".to_string(),
+            (DiskModalTab::SystemJunk, true, false) => format!(" 6·垃圾清理({}) ", ctx.sys_junk.len()),
+            (DiskModalTab::SystemJunk, false, true) => "6Cln".to_string(),
+            (DiskModalTab::SystemJunk, false, false) => format!(" 6·Junk({}) ", ctx.sys_junk.len()),
         };
         let w = display_width(&lbl);
         let active = tab == ctx.tab;
@@ -1620,9 +1653,58 @@ fn render_info_bar(
                 if ctx.sys_scanning {
                     if zh { "正在扫描系统文件、缓存、日志、容器与核心目录...".to_string() } else { "Scanning system files, caches, logs, containers & OS dirs...".to_string() }
                 } else if zh {
-                    format!("共 {} 个系统/用户关键目录 · 绿=可安全清理 橙=需谨慎 红=系统只读", ctx.sys_indices.len())
+                    format!("共 {} 个系统/用户关键目录 · 绿=可安全清理 橙=需谨慎 红=系统只读 · [c]进入垃圾清理", ctx.sys_indices.len())
                 } else {
-                    format!("{} system & library locations · Green=Safe Amber=Caution Red=Sys-RO", ctx.sys_indices.len())
+                    format!("{} system & library locations · Green=Safe Amber=Caution Red=Sys-RO · [c] Junk Cleaner", ctx.sys_indices.len())
+                }
+            }
+            DiskModalTab::SystemJunk => {
+                let total: u64 = ctx.sys_junk.iter().map(|j| j.size_bytes).sum();
+                let tm_cnt = ctx.sys_junk.iter().filter(|j| j.is_snapshot).count();
+                let sel_bytes: u64 = ctx
+                    .sys_junk
+                    .iter()
+                    .filter(|j| ctx.checked_paths.contains(&j.path))
+                    .map(|j| j.size_bytes)
+                    .sum();
+                let sel_cnt = ctx
+                    .sys_junk
+                    .iter()
+                    .filter(|j| ctx.checked_paths.contains(&j.path))
+                    .count();
+                let tm_tag = if tm_cnt > 0 {
+                    if zh {
+                        format!(" · 含 {} 个 TM 快照", tm_cnt)
+                    } else {
+                        format!(" · {} TM snapshot(s)", tm_cnt)
+                    }
+                } else {
+                    String::new()
+                };
+                if ctx.sys_junk_scanning {
+                    if zh {
+                        "正在扫描系统垃圾（缓存、日志、临时文件、废纸篓、TM 本地快照）...".to_string()
+                    } else {
+                        "Scanning system junk (caches, logs, temp files, Trash, TM snapshots)...".to_string()
+                    }
+                } else if zh {
+                    format!(
+                        "可清理 {} 项 ({}){} · 已勾 {} 项 ({}) · 按 [c] 清理",
+                        ctx.sys_junk_indices.len(),
+                        format_storage_size(total),
+                        tm_tag,
+                        sel_cnt,
+                        format_storage_size(sel_bytes)
+                    )
+                } else {
+                    format!(
+                        "{} junk item(s) ({}){} · {} selected ({}) · press [c]",
+                        ctx.sys_junk_indices.len(),
+                        format_storage_size(total),
+                        tm_tag,
+                        sel_cnt,
+                        format_storage_size(sel_bytes)
+                    )
                 }
             }
             DiskModalTab::Browser => {
@@ -1643,6 +1725,108 @@ fn render_info_bar(
         lines.push(Line::from(Span::styled(msg, Style::default().fg(fg))));
     }
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sys_junk_table(
+    f: &mut Frame,
+    area: Rect,
+    ctx: &DiskModalContext<'_>,
+    state: &mut TableState,
+    narrow: bool,
+    zh: bool,
+    theme: &Theme,
+) -> usize {
+    let indices = ctx.sys_junk_indices;
+    if narrow {
+        let header = Row::new(if zh { vec!["选/大小", "分类 / 路径"] } else { vec!["Sel/Sz", "Category / Path"] })
+            .style(Style::default().fg(theme.text_muted).add_modifier(Modifier::BOLD));
+        let rows: Vec<Row> = indices
+            .iter()
+            .map(|&i| {
+                let j = &ctx.sys_junk[i];
+                let chk = if ctx.checked_paths.contains(&j.path) { "☑" } else { "☐" };
+                let chk_c = if ctx.checked_paths.contains(&j.path) { theme.green } else { theme.text_muted };
+                let cat_c = if j.is_trash {
+                    theme.red
+                } else if j.is_snapshot {
+                    theme.teal
+                } else {
+                    theme.amber
+                };
+                let sz_txt = if j.is_snapshot {
+                    if zh { "授权" } else { "Auth" }.to_string()
+                } else {
+                    format_bytes_short(j.size_bytes)
+                };
+                let c1 = Cell::from(Text::from(vec![
+                    Line::from(vec![
+                        Span::styled(format!("{} ", chk), Style::default().fg(chk_c)),
+                        Span::styled(sz_txt, Style::default().fg(if j.is_snapshot { theme.teal } else { theme.blue }).add_modifier(Modifier::BOLD)),
+                    ]),
+                    Line::from(""),
+                ]));
+                let disp_path = if j.is_snapshot {
+                    j.path
+                        .strip_prefix("com.apple.TimeMachine.")
+                        .unwrap_or(&j.path)
+                        .strip_suffix(".local")
+                        .unwrap_or(&j.path)
+                        .to_string()
+                } else {
+                    shorten_home_path(&j.path)
+                };
+                let c2 = Cell::from(Text::from(vec![
+                    Line::from(Span::styled(
+                        format!("[{}]", if zh { &j.category_zh } else { &j.category }),
+                        Style::default().fg(cat_c).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(disp_path, Style::default().fg(theme.text_primary))),
+                ]));
+                Row::new(vec![c1, c2]).height(2)
+            })
+            .collect();
+        let table = Table::new(rows, [Constraint::Length(8), Constraint::Min(14)])
+            .header(header)
+            .column_spacing(1)
+            .row_highlight_style(Style::default().bg(Color::Rgb(34, 92, 204)).fg(Color::White))
+            .highlight_symbol("▸");
+        f.render_stateful_widget(table, area, state);
+    } else {
+        let header = Row::new(if zh { vec!["选", "大小", "垃圾类型", "路径"] } else { vec!["", "Size", "Category", "Path"] })
+            .style(Style::default().fg(theme.text_muted).add_modifier(Modifier::BOLD));
+        let rows: Vec<Row> = indices
+            .iter()
+            .map(|&i| {
+                let j = &ctx.sys_junk[i];
+                let checked = ctx.checked_paths.contains(&j.path);
+                let cat_c = if j.is_trash {
+                    theme.red
+                } else if j.is_snapshot {
+                    theme.teal
+                } else {
+                    theme.amber
+                };
+                let sz_str = if j.is_snapshot {
+                    if zh { "需授权" } else { "Admin" }.to_string()
+                } else {
+                    format_storage_size(j.size_bytes)
+                };
+                Row::new(vec![
+                    Cell::from(if checked { "[✓]" } else { "[ ]" }).style(Style::default().fg(if checked { theme.green } else { theme.text_muted })),
+                    Cell::from(format!("{:>10}", sz_str)).style(Style::default().fg(if j.is_snapshot { theme.teal } else { theme.blue })),
+                    Cell::from(if zh { j.category_zh.as_str() } else { j.category.as_str() }).style(Style::default().fg(cat_c)),
+                    Cell::from(shorten_home_path(&j.path)).style(Style::default().fg(theme.text_primary)),
+                ])
+            })
+            .collect();
+        let table = Table::new(rows, [Constraint::Length(4), Constraint::Length(11), Constraint::Length(14), Constraint::Min(24)])
+            .header(header)
+            .row_highlight_style(Style::default().bg(Color::Rgb(34, 92, 204)).fg(Color::White))
+            .highlight_symbol("▸ ");
+        f.render_stateful_widget(table, area, state);
+    }
+    indices.len()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1948,6 +2132,14 @@ fn render_guide_box(
     f.render_widget(guide_block, area);
 
     let line1 = match (tab, zh) {
+        (DiskModalTab::SystemJunk, true) => Line::from(vec![
+            Span::styled("垃圾清理 ", Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
+            Span::styled("扫描可重建缓存、日志、临时文件、废纸篓及 TM 本地快照；默认不勾废纸篓与 TM 快照（删快照需系统 Touch ID/密码授权）", Style::default().fg(theme.text_primary)),
+        ]),
+        (DiskModalTab::SystemJunk, false) => Line::from(vec![
+            Span::styled("Junk Cln ", Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
+            Span::styled("Scans caches, logs, temp files, Trash & TM local snapshots (Trash/TM unchecked; TM prompts macOS admin auth)", Style::default().fg(theme.text_primary)),
+        ]),
         (DiskModalTab::SystemFiles, true) => Line::from(vec![
             Span::styled("安全等级 ", Style::default().fg(theme.green).add_modifier(Modifier::BOLD)),
             Span::styled("绿=缓存/日志/废纸篓(可安全清理) · 橙=应用与用户数据(需谨慎) · 红=系统核心/SIP只读(拦截删除)", Style::default().fg(theme.text_primary)),
@@ -1974,11 +2166,11 @@ fn render_guide_box(
         ]),
         (_, true) => Line::from(vec![
             Span::styled("SSD/SMART ", Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
-            Span::styled("NAND 闪存温度、剩余寿命%、累计写入 TBW · 按 [1-5]/[Tab] 切换存储/缓存/大文件/系统/浏览", Style::default().fg(theme.text_primary)),
+            Span::styled("NAND 闪存温度、剩余寿命%、累计写入 TBW · 按 [1-6]/[Tab] 切换存储/缓存/大文件/系统/浏览/垃圾清理", Style::default().fg(theme.text_primary)),
         ]),
         (_, false) => Line::from(vec![
             Span::styled("SSD/SMART ", Style::default().fg(theme.teal).add_modifier(Modifier::BOLD)),
-            Span::styled("NAND temp, endurance %, TBW · [1-5]/[Tab] switch Storage / Cache / Large / System / Browse", Style::default().fg(theme.text_primary)),
+            Span::styled("NAND temp, endurance %, TBW · [1-6]/[Tab] switch Storage / Cache / Large / System / Browse / Junk", Style::default().fg(theme.text_primary)),
         ]),
     };
 
@@ -2106,7 +2298,8 @@ fn render_disk_confirm_dialog(
 ) {
     let zh = lang.is_zh();
     let is_empty_trash = req.kind == DiskDeleteKind::EmptyTrash;
-    let is_perm = req.kind == DiskDeleteKind::Permanent || is_empty_trash;
+    let is_clean_junk = req.kind == DiskDeleteKind::CleanSystemJunk;
+    let is_perm = req.kind == DiskDeleteKind::Permanent || is_empty_trash || is_clean_junk;
     let popup = if area.width < 68 {
         let h = 13u16.min(area.height);
         Rect::new(area.x, area.y + area.height.saturating_sub(h) / 2, area.width, h)
@@ -2115,9 +2308,11 @@ fn render_disk_confirm_dialog(
     };
     let title = match (zh, req.kind) {
         (true, DiskDeleteKind::EmptyTrash) => " ⚠ 确认清空废纸篓？（不可恢复） ".to_string(),
+        (true, DiskDeleteKind::CleanSystemJunk) => " ⚠ 确认清理系统垃圾？（不可恢复） ".to_string(),
         (true, DiskDeleteKind::Permanent) => " ⚠ 确认永久删除？（不可恢复） ".to_string(),
         (true, DiskDeleteKind::Trash) => " 确认移到废纸篓？ ".to_string(),
         (false, DiskDeleteKind::EmptyTrash) => " ⚠ Empty Trash Permanently? ".to_string(),
+        (false, DiskDeleteKind::CleanSystemJunk) => " ⚠ Clean System Junk? (Irreversible) ".to_string(),
         (false, DiskDeleteKind::Permanent) => " ⚠ Permanent Delete? (Irreversible) ".to_string(),
         (false, DiskDeleteKind::Trash) => " Move to Trash? ".to_string(),
     };
@@ -2130,12 +2325,12 @@ fn render_disk_confirm_dialog(
 
     let btns = if zh {
         [
-            ActionButton { key: "[y/↵]", label: if is_empty_trash { "清空废纸篓" } else if is_perm { "永久删除" } else { "移到废纸篓" }, key_color: if is_perm { theme.red } else { theme.amber }, action: UiAction::DiskConfirmOk },
+            ActionButton { key: "[y/↵]", label: if is_empty_trash { "清空废纸篓" } else if is_clean_junk { "立即清理" } else if is_perm { "永久删除" } else { "移到废纸篓" }, key_color: if is_perm { theme.red } else { theme.amber }, action: UiAction::DiskConfirmOk },
             ActionButton { key: "[n/Esc]", label: "取消", key_color: theme.blue, action: UiAction::DiskConfirmCancel },
         ]
     } else {
         [
-            ActionButton { key: "[y/↵]", label: if is_empty_trash { "Empty Trash" } else if is_perm { "Delete Forever" } else { "Move to Trash" }, key_color: if is_perm { theme.red } else { theme.amber }, action: UiAction::DiskConfirmOk },
+            ActionButton { key: "[y/↵]", label: if is_empty_trash { "Empty Trash" } else if is_clean_junk { "Clean Now" } else if is_perm { "Delete Forever" } else { "Move to Trash" }, key_color: if is_perm { theme.red } else { theme.amber }, action: UiAction::DiskConfirmOk },
             ActionButton { key: "[n/Esc]", label: "Cancel", key_color: theme.blue, action: UiAction::DiskConfirmCancel },
         ]
     };
@@ -2154,9 +2349,11 @@ fn render_disk_confirm_dialog(
     };
     let note = match (zh, req.kind) {
         (true, DiskDeleteKind::EmptyTrash) => "废纸篓中的所有项目将被永久移除，无法恢复！",
+        (true, DiskDeleteKind::CleanSystemJunk) => "仅移除所选的可重建缓存、日志与临时文件，不会触碰个人文档与应用配置；正在占用的文件会自动跳过。",
         (true, DiskDeleteKind::Permanent) => "永久删除会直接移除文件或整个文件夹，无法从废纸篓恢复！",
         (true, DiskDeleteKind::Trash) => "文件将被安全移至系统废纸篓，随时可放回原处。",
         (false, DiskDeleteKind::EmptyTrash) => "All items in Trash will be permanently erased and cannot be recovered!",
+        (false, DiskDeleteKind::CleanSystemJunk) => "Only selected regenerable caches, logs & temp files will be removed (documents/settings untouched; busy files skipped).",
         (false, DiskDeleteKind::Permanent) => "Files and folders will be permanently removed and cannot be recovered from Trash!",
         (false, DiskDeleteKind::Trash) => "Items will be moved safely to Trash so you can restore them if needed.",
     };
@@ -2178,6 +2375,17 @@ fn render_disk_confirm_dialog(
         lines.push(Line::from(Span::styled(
             if zh { format!("已自动跳过 {} 个受保护系统路径", req.skipped_protected) } else { format!("Skipped {} protected system path(s)", req.skipped_protected) },
             Style::default().fg(theme.amber),
+        )));
+    }
+    let has_tm = req.paths.iter().any(|p| p.starts_with("com.apple.TimeMachine."));
+    if has_tm {
+        lines.push(Line::from(Span::styled(
+            if zh {
+                "包含 Time Machine 本地快照：将弹出 macOS 管理员 / Touch ID 授权确认框。"
+            } else {
+                "Includes Time Machine snapshot(s): macOS will prompt for admin / Touch ID auth."
+            },
+            Style::default().fg(theme.teal),
         )));
     }
     lines.push(Line::from(""));

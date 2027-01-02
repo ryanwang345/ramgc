@@ -540,6 +540,7 @@ fn render_mobile_and_desktop_sizes_without_panic() {
             let empty_cats: Vec<StorageCategoryData> = Vec::new();
             let empty_large: Vec<LargeFileEntry> = Vec::new();
             let empty_sys: Vec<SystemFileEntry> = Vec::new();
+            let empty_sys_junk: Vec<crate::state::SystemJunkEntry> = Vec::new();
             let empty_browse: Vec<DirItemEntry> = Vec::new();
             let junk_idx: Vec<usize> = (0..junk.len()).collect();
             let empty_idx: Vec<usize> = Vec::new();
@@ -562,6 +563,9 @@ fn render_mobile_and_desktop_sizes_without_panic() {
                 sys_files: &empty_sys,
                 sys_indices: &empty_idx,
                 sys_scanning: false,
+                sys_junk: &empty_sys_junk,
+                sys_junk_indices: &empty_idx,
+                sys_junk_scanning: false,
                 browse_dir: "/Users/dev",
                 browse_items: &empty_browse,
                 browse_indices: &empty_idx,
@@ -1068,6 +1072,27 @@ fn test_mobile_and_desktop_information_parity() {
             root_dir: Some("/Library".to_string()),
         },
     ];
+    let sys_junk_sample = vec![
+        crate::state::SystemJunkEntry {
+            path: "/Users/dev/Library/Caches/Google/Chrome".to_string(),
+            category: "Browser Cache".to_string(),
+            category_zh: "浏览器缓存".to_string(),
+            size_bytes: 1_850_000_000,
+            is_dir: true,
+            is_trash: false,
+            is_snapshot: false,
+        },
+        crate::state::SystemJunkEntry {
+            path: "com.apple.TimeMachine.2026-12-24-130852.local".to_string(),
+            category: "TM Snapshot".to_string(),
+            category_zh: "TM 快照".to_string(),
+            size_bytes: 0,
+            is_dir: false,
+            is_trash: false,
+            is_snapshot: true,
+        },
+    ];
+    let sys_junk_idx = vec![0usize, 1usize];
     let cat_idx = vec![0usize, 1usize];
     let disk_ctx_cache = DiskModalContext {
         tab: DiskModalTab::DevCache,
@@ -1087,6 +1112,9 @@ fn test_mobile_and_desktop_information_parity() {
         sys_files: &sys_sample,
         sys_indices: &empty_idx,
         sys_scanning: false,
+        sys_junk: &sys_junk_sample,
+        sys_junk_indices: &empty_idx,
+        sys_junk_scanning: false,
         browse_dir: "/Users/dev/Downloads",
         browse_items: &browse_sample,
         browse_indices: &empty_idx,
@@ -1173,6 +1201,39 @@ fn test_mobile_and_desktop_information_parity() {
         .unwrap();
     let browse_txt = buffer_to_text(terminal.backend().buffer());
     assert!(browse_txt.contains("archive.zip"), "Browser tab missing item:\n{}", browse_txt);
+
+    let disk_ctx_sys_junk = DiskModalContext {
+        tab: DiskModalTab::SystemJunk,
+        sys_junk_indices: &sys_junk_idx,
+        ..disk_ctx_cache
+    };
+    terminal
+        .draw(|f| render_disk_modal(f, f.area(), &snap, &mut disk_ts, &disk_ctx_sys_junk, &theme, &mut hits))
+        .unwrap();
+    let junk_cln_txt = buffer_to_text(terminal.backend().buffer());
+    for needle in ["6清理", "浏览器缓存", "Chrome", "TM 快照", "2026-12-24-130852"] {
+        assert!(junk_cln_txt.contains(needle), "SystemJunk tab missing '{}':\n{}", needle, junk_cln_txt);
+    }
+
+    let clean_req = crate::ui::modals::DiskConfirmDeleteRequest {
+        kind: crate::ui::actions::DiskDeleteKind::CleanSystemJunk,
+        paths: vec!["/Users/dev/Library/Caches/Google/Chrome".to_string()],
+        total_bytes: 1_850_000_000,
+        skipped_protected: 0,
+    };
+    let disk_ctx_confirm_junk = DiskModalContext {
+        confirm: Some(&clean_req),
+        ..disk_ctx_sys_junk
+    };
+    terminal
+        .draw(|f| render_disk_modal(f, f.area(), &snap, &mut disk_ts, &disk_ctx_confirm_junk, &theme, &mut hits))
+        .unwrap();
+    let confirm_junk_txt = buffer_to_text(terminal.backend().buffer());
+    assert!(
+        confirm_junk_txt.contains("确认清理系统垃圾") && confirm_junk_txt.contains("立即清理"),
+        "SystemJunk confirm dialog missing expected labels:\n{}",
+        confirm_junk_txt
+    );
 
     // 7. Mobile Net modal parity — Wi-Fi Status & Connected Devices + 2-line interface/port rows
     let mut dev_ts = TableState::default().with_selected(Some(0));
@@ -1786,14 +1847,61 @@ fn test_mobile_and_desktop_information_parity() {
         errors: 0,
         retries: 0,
         smart: crate::state::NvmeSmartInfo {
+            critical_warning: Some(0),
             temp_c: Some(48.0),
             sensors_c: [Some(44.0), Some(56.0), None, None, None, None, None, None],
+            available_spare_pct: Some(100),
+            spare_threshold_pct: Some(10),
+            percentage_used: Some(0),
             health_pct: Some(100),
             read_tb: Some(1.24),
             written_tb: Some(0.86),
+            host_read_cmds: Some(409_700),
+            host_write_cmds: Some(309_690),
+            controller_busy_mins: Some(2),
+            power_cycles: Some(2),
             power_on_hours: Some(32),
+            unsafe_shutdowns: Some(1),
+            media_errors: Some(0),
+            error_log_entries: Some(0),
+            warning_temp_mins: Some(0),
+            critical_temp_mins: Some(0),
         },
+        nvme_specs: Some(crate::state::NvmeIdentifySpecs {
+            pci_vendor_id: Some(0x15b7),
+            ieee_oui: Some(0x001b44),
+            controller_id: Some(1),
+            nvme_version: Some("2.0".to_string()),
+            num_namespaces: Some(1),
+            max_transfer_pages: Some(256),
+            warn_temp_c: Some(90),
+            crit_temp_c: Some(94),
+            fw_slots: Some(2),
+            fw_no_reset: true,
+            power_states: vec![
+                crate::state::NvmePowerState {
+                    state: 0,
+                    operational: true,
+                    max_watts: 8.00,
+                    active_watts: Some(7.52),
+                    idle_watts: None,
+                    entry_lat_us: 0,
+                    exit_lat_us: 0,
+                },
+                crate::state::NvmePowerState {
+                    state: 3,
+                    operational: false,
+                    max_watts: 0.0450,
+                    active_watts: None,
+                    idle_watts: None,
+                    entry_lat_us: 1500,
+                    exit_lat_us: 8500,
+                },
+            ],
+        }),
         internal_ssd_power_w: Some(0.45),
+        power_state_cur: Some(2),
+        power_state_max: Some(2),
         history_ordered: hist_arr,
     };
     let io_mon_ctx = NetModalContext {
@@ -1827,7 +1935,15 @@ fn test_mobile_and_desktop_information_parity() {
         "S1 44°C · S2 56°C",
         "NVMe SMART",
         "100%",
-        "0.45W",
+        "备用 100% (≥10%)",
+        "通电 32h · 2次 · 异常1 · 错0",
+        "NVMe 2.0",
+        "VID 0x15b7",
+        "OUI 001b44",
+        "256 Pages",
+        "警告 90°C · 临界 94°C",
+        "PS0 8.00W(活7.52W) · 2档",
+        "命令 R:409.7k W:309.7k",
         "[z]清零峰值",
     ] {
         assert!(
@@ -1904,6 +2020,12 @@ fn test_mobile_and_desktop_information_parity() {
     );
     for needle in [
         "Apple SSD Controller",
+        "硬盘规格与健康详情",
+        "状态 正常",
+        "异常断电",
+        "数据错 0",
+        "功耗档位",
+        "0.0450W",
         "GPT",
         "disk0s1",
         "iSCPreboot",
@@ -1913,6 +2035,9 @@ fn test_mobile_and_desktop_information_parity() {
         "Recovery",
         "500.28 GB",
         "465.92 GiB",
+        "0.12%",
+        "98.81%",
+        "1.07%",
         "[p]实时速率波形",
     ] {
         assert!(
@@ -1946,6 +2071,42 @@ fn test_mobile_and_desktop_information_parity() {
             "Mobile 42x40 drive layout view missing '{}':\n{}",
             needle,
             mob_layout_txt
+        );
+    }
+
+    // Verify medium (88x30) responsive breakpoint renders cleanly without dropping key specs
+    let mut med_term = Terminal::new(TestBackend::new(88, 30)).unwrap();
+    med_term
+        .draw(|f| {
+            render_net_modal(
+                f,
+                f.area(),
+                &snap,
+                &mut net_ts,
+                &mut dev_ts,
+                &mut bt_ts,
+                &mut io_ts,
+                &layout_ctx,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let med_layout_txt = buffer_to_text(med_term.backend().buffer());
+    for needle in [
+        "Apple SSD Controller",
+        "disk0s1",
+        "disk0s2",
+        "disk0s3",
+        "状态 正常",
+        "功耗档位",
+        "控制器与容量审计",
+    ] {
+        assert!(
+            med_layout_txt.contains(needle),
+            "Medium 88x30 drive layout view missing '{}':\n{}",
+            needle,
+            med_layout_txt
         );
     }
 
@@ -1989,4 +2150,231 @@ fn test_mobile_and_desktop_information_parity() {
             en_layout_txt
         );
     }
+
+    // Verify 2x2 separate Fan Control charts (CPU, GPU, Combined, Fan Speed) + plain-language summary
+    // on desktop 140x44, medium 96x34, and mobile 42x40.
+    let mut fan_hist = TelemetryHistory::new();
+    for step in 0..40 {
+        let mut s = snap.clone();
+        s.cpu.temp_c = Some(48.0 + (step as f32) * 0.55);
+        s.gpu.temp_c = Some(45.0 + (step as f32) * 0.48);
+        if let Some(f0) = s.fan.fans.get_mut(0) {
+            f0.rpm = 1200.0 + (step as f32) * 45.0;
+            f0.target_rpm = Some(1400.0 + (step as f32) * 40.0);
+        }
+        fan_hist.push(&s);
+    }
+    let game_telem = crate::state::FanGameTelemetry {
+        raw_max_temp_c: Some(68.1),
+        ema_temp_c: Some(65.8),
+        raw_power_w: Some(36.0),
+        ema_power_w: Some(34.5),
+        power_ff_pct: 4,
+        target_pct: 43,
+        crossover_proc: Some("wine64-preloader".to_string()),
+        engaged: true,
+    };
+    desk_term
+        .draw(|f| {
+            crate::ui::modals::render_fan_modal(
+                f,
+                f.area(),
+                &snap,
+                &fan_hist,
+                1000,
+                crate::state::FanControlMode::Game,
+                80,
+                None,
+                None,
+                Some(&game_telem),
+                false,
+                Lang::Zh,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let desk_fan_txt = buffer_to_text(desk_term.backend().buffer());
+    for needle in [
+        "风扇与散热控制",
+        "[1]",
+        "● [2] 游戏",
+        "● 接管中",
+        "[3]",
+        "[4]",
+        "[-] 手动-10%",
+        "[+] 手动+10%",
+        "CPU 温度",
+        "GPU 温度",
+        "综合温度（控风扇依据）",
+        "风扇转速",
+        "-59s",
+        "现在",
+        "65.8°C",
+        "34.5W",
+        "FF +4%",
+        "wine64-preloader",
+        "工程参数",
+    ] {
+        assert!(
+            desk_fan_txt.contains(needle),
+            "Desktop Game fan modal missing '{}':\n{}",
+            needle,
+            desk_fan_txt
+        );
+    }
+    assert!(!desk_fan_txt.contains("一句话看懂当前散热"), "Summary card should be removed:\n{}", desk_fan_txt);
+
+    // Manual mode default hides engineering jargon; English routine echoes stay filtered in ZH.
+    desk_term
+        .draw(|f| {
+            crate::ui::modals::render_fan_modal(
+                f,
+                f.area(),
+                &snap,
+                &fan_hist,
+                1000,
+                crate::state::FanControlMode::Manual(30),
+                80,
+                None,
+                Some(("✓ Restored system Auto fan control", ToastKind::Success)),
+                Some(&game_telem),
+                false,
+                Lang::Zh,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let desk_manual_clean = buffer_to_text(desk_term.backend().buffer());
+    assert!(desk_manual_clean.contains("● [4] 手动 30%"), "Missing active manual pill:\n{}", desk_manual_clean);
+    assert!(desk_manual_clean.contains("[-] 减速-10%"), "Missing explicit minus control:\n{}", desk_manual_clean);
+    assert!(desk_manual_clean.contains("[+] 加速+10%"), "Missing explicit plus control:\n{}", desk_manual_clean);
+    assert!(desk_manual_clean.contains("[-]减少 / [+]增加"), "Missing fan chart +/- hint:\n{}", desk_manual_clean);
+    assert!(desk_manual_clean.contains("距 92°C 还有"), "Missing headroom readout:\n{}", desk_manual_clean);
+    assert!(desk_manual_clean.contains("余量 "), "Missing top-border conclusion badge:\n{}", desk_manual_clean);
+    assert!(!desk_manual_clean.contains("Restored system Auto"), "Routine English echo leaked in ZH:\n{}", desk_manual_clean);
+    assert!(!desk_manual_clean.contains("死区±3%"), "Engineering jargon should be hidden by default:\n{}", desk_manual_clean);
+
+    desk_term
+        .draw(|f| {
+            crate::ui::modals::render_fan_modal(
+                f,
+                f.area(),
+                &snap,
+                &fan_hist,
+                1000,
+                crate::state::FanControlMode::Manual(30),
+                80,
+                None,
+                None,
+                Some(&game_telem),
+                true,
+                Lang::Zh,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let desk_manual_diag = buffer_to_text(desk_term.backend().buffer());
+    assert!(desk_manual_diag.contains("死区±3%/≥3s"), "Diagnostics strip missing when [d] toggled:\n{}", desk_manual_diag);
+    assert!(desk_manual_diag.contains("收起参数"), "Toggle label should switch to 收起参数:\n{}", desk_manual_diag);
+
+    // Boost confirmation dialog defaults to 70% and offers 70% / 80% / 90% / 100%
+    desk_term
+        .draw(|f| {
+            crate::ui::modals::render_fan_modal(
+                f,
+                f.area(),
+                &snap,
+                &fan_hist,
+                1000,
+                crate::state::FanControlMode::Auto,
+                70,
+                Some(70),
+                None,
+                Some(&game_telem),
+                false,
+                Lang::Zh,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let desk_boost_dlg = buffer_to_text(desk_term.backend().buffer());
+    for needle in [
+        "确认开启强冷模式？",
+        "● [1] 70%(默认)",
+        "[2] 80%",
+        "[3] 90%",
+        "[4] 100%",
+        "确认开启 70%",
+        "取消",
+    ] {
+        assert!(
+            desk_boost_dlg.contains(needle),
+            "Boost confirm dialog missing '{}':\n{}",
+            needle,
+            desk_boost_dlg
+        );
+    }
+
+    let mut mid_term = Terminal::new(TestBackend::new(96, 34)).unwrap();
+    mid_term
+        .draw(|f| {
+            crate::ui::modals::render_fan_modal(
+                f,
+                f.area(),
+                &snap,
+                &fan_hist,
+                1000,
+                crate::state::FanControlMode::Auto,
+                70,
+                None,
+                None,
+                Some(&game_telem),
+                false,
+                Lang::En,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let mid_fan_txt = buffer_to_text(mid_term.backend().buffer());
+    for needle in ["CPU Temp", "GPU Temp", "Combined Temp", "Fan Speed", "[1]", "[2]", "[3]", "[4]", "-59s", "Now", "Diagnostics"] {
+        assert!(
+            mid_fan_txt.contains(needle),
+            "Medium 96x34 Smart fan modal missing '{}':\n{}",
+            needle,
+            mid_fan_txt
+        );
+    }
+    assert!(!mid_fan_txt.contains("现在"), "EN fan modal leaked Chinese '现在':\n{}", mid_fan_txt);
+
+    mob_term
+        .draw(|f| {
+            crate::ui::modals::render_fan_modal(
+                f,
+                f.area(),
+                &snap,
+                &fan_hist,
+                1000,
+                crate::state::FanControlMode::Game,
+                80,
+                None,
+                None,
+                Some(&game_telem),
+                false,
+                Lang::Zh,
+                &theme,
+                &mut hits,
+            )
+        })
+        .unwrap();
+    let mob_fan_txt = buffer_to_text(mob_term.backend().buffer());
+    assert!(
+        mob_fan_txt.contains("[2]游戏"),
+        "Mobile 42x40 Game fan modal missing '[2]游戏':\n{}",
+        mob_fan_txt
+    );
 }

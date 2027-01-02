@@ -35,19 +35,19 @@ pub(super) fn cmd_fan(mode_arg: Option<&str>) {
                 md
             );
         }
-        println!("\nUsage: sudo vitals fan boost  |  sudo vitals fan 75  |  sudo vitals fan auto");
+        println!("\nUsage: sudo vitals fan game  |  sudo vitals fan boost  |  sudo vitals fan 75  |  sudo vitals fan auto");
         return;
     };
 
     let target_mode = match arg.to_ascii_lowercase().as_str() {
         "auto" => state::FanControlMode::Auto,
         "boost" | "max" | "full" => state::FanControlMode::Boost,
-        "smart" => state::FanControlMode::Smart,
+        "game" | "crossover" => state::FanControlMode::Game,
         other => {
             if let Ok(pct) = other.trim_end_matches('%').parse::<u8>() {
                 state::FanControlMode::Manual(pct.clamp(20, 100))
             } else {
-                eprintln!("Invalid fan mode '{}'. Use: auto, boost, smart, or 20..100", arg);
+                eprintln!("Invalid fan mode '{}'. Use: auto, game, boost, or 20..100", arg);
                 std::process::exit(1);
             }
         }

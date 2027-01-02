@@ -1,4 +1,4 @@
-use crate::collectors::smart_curve_pct;
+use crate::collectors::game_curve_pct;
 use crate::collectors::smc::SmcConnection;
 use crate::state::{FanControlMode, FanInfo, FanMetrics};
 
@@ -121,6 +121,7 @@ pub fn apply_fan_control(
     fans: &[FanInfo],
     mode: FanControlMode,
     max_temp_c: Option<f32>,
+    target_pct_override: Option<u8>,
 ) -> Result<String, String> {
     let smc = smc.ok_or_else(|| "AppleSMC not available on this Mac".to_string())?;
     if fans.is_empty() {
@@ -136,11 +137,13 @@ pub fn apply_fan_control(
     let thermal_override = max_temp_c.map(|t| t >= 92.0).unwrap_or(false);
     let target_pct = if thermal_override {
         100u8
+    } else if let Some(ov) = target_pct_override {
+        ov.clamp(20, 100)
     } else {
         match mode {
             FanControlMode::Auto => 0,
-            FanControlMode::Smart => smart_curve_pct(max_temp_c),
-            FanControlMode::Boost => 100,
+            FanControlMode::Game => game_curve_pct(max_temp_c, None),
+            FanControlMode::Boost => 70,
             FanControlMode::Manual(p) => p.clamp(20, 100),
         }
     };

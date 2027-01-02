@@ -210,9 +210,22 @@ pub struct ListeningPort {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum FanControlMode {
     Auto,
-    Smart,
+    Game,
     Boost,
     Manual(u8),
+}
+
+/// Live telemetry passed into the fan control modal for the CrossOver Game EMA + Power Feed-Forward view.
+#[derive(Debug, Clone, Default)]
+pub struct FanGameTelemetry {
+    pub raw_max_temp_c: Option<f32>,
+    pub ema_temp_c: Option<f32>,
+    pub raw_power_w: Option<f32>,
+    pub ema_power_w: Option<f32>,
+    pub power_ff_pct: u8,
+    pub target_pct: u8,
+    pub crossover_proc: Option<String>,
+    pub engaged: bool,
 }
 
 impl FanControlMode {
@@ -220,8 +233,8 @@ impl FanControlMode {
         match (self, zh) {
             (Self::Auto, true) => "系统自动".to_string(),
             (Self::Auto, false) => "Auto".to_string(),
-            (Self::Smart, true) => "智能温控".to_string(),
-            (Self::Smart, false) => "Smart".to_string(),
+            (Self::Game, true) => "CrossOver游戏".to_string(),
+            (Self::Game, false) => "Game".to_string(),
             (Self::Boost, true) => "一键强冷".to_string(),
             (Self::Boost, false) => "Boost".to_string(),
             (Self::Manual(pct), true) => format!("手动 {}%", pct),
@@ -658,16 +671,57 @@ pub struct IoDevicesSnapshot {
     pub devices: Vec<IoDevice>,
 }
 
+/// Single NVMe Power State Descriptor (`PSD0..PSD31`) from Identify Controller.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NvmePowerState {
+    pub state: u8,
+    pub operational: bool,
+    pub max_watts: f32,
+    pub active_watts: Option<f32>,
+    pub idle_watts: Option<f32>,
+    pub entry_lat_us: u32,
+    pub exit_lat_us: u32,
+}
+
+/// Controller identity & capability fields from NVMe Identify Controller (`CNS = 01h`, 4096 bytes).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NvmeIdentifySpecs {
+    pub pci_vendor_id: Option<u16>,
+    pub ieee_oui: Option<u32>,
+    pub controller_id: Option<u16>,
+    pub nvme_version: Option<String>,
+    pub num_namespaces: Option<u32>,
+    pub max_transfer_pages: Option<u32>,
+    pub warn_temp_c: Option<i16>,
+    pub crit_temp_c: Option<i16>,
+    pub fw_slots: Option<u8>,
+    pub fw_no_reset: bool,
+    pub power_states: Vec<NvmePowerState>,
+}
+
 /// Parsed NVMe SMART / Health Information Log (Log Identifier 02h) for internal & TB/USB4 drives.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct NvmeSmartInfo {
+    pub critical_warning: Option<u8>,
     pub temp_c: Option<f32>,
     /// Optional NVMe Temperature Sensors 1..=8 (bytes 200..=215).
     pub sensors_c: [Option<f32>; 8],
+    pub available_spare_pct: Option<u8>,
+    pub spare_threshold_pct: Option<u8>,
+    pub percentage_used: Option<u8>,
     pub health_pct: Option<u8>,
     pub read_tb: Option<f64>,
     pub written_tb: Option<f64>,
+    pub host_read_cmds: Option<u64>,
+    pub host_write_cmds: Option<u64>,
+    pub controller_busy_mins: Option<u64>,
+    pub power_cycles: Option<u64>,
     pub power_on_hours: Option<u64>,
+    pub unsafe_shutdowns: Option<u64>,
+    pub media_errors: Option<u64>,
+    pub error_log_entries: Option<u64>,
+    pub warning_temp_mins: Option<u32>,
+    pub critical_temp_mins: Option<u32>,
 }
 
 /// Raw cumulative counters from a single `IOBlockStorageDriver` instance.
@@ -692,6 +746,10 @@ pub struct BlockDeviceRawStats {
     pub retries_read: u64,
     pub retries_write: u64,
     pub smart: NvmeSmartInfo,
+    pub nvme_specs: Option<NvmeIdentifySpecs>,
+    /// Live IOKit `IOPowerManagement` state (`CurrentPowerState`, `MaxPowerState`).
+    pub power_state_cur: Option<u8>,
+    pub power_state_max: Option<u8>,
 }
 
 /// Single partition or container slice reported under a physical drive (`disk0s1`, `disk4s2`, ...).
@@ -748,7 +806,11 @@ pub struct IoMonitorViewData {
     pub errors: u64,
     pub retries: u64,
     pub smart: NvmeSmartInfo,
+    pub nvme_specs: Option<NvmeIdentifySpecs>,
     pub internal_ssd_power_w: Option<f32>,
+    /// Live IOKit `IOPowerManagement` state (`CurrentPowerState`, `MaxPowerState`).
+    pub power_state_cur: Option<u8>,
+    pub power_state_max: Option<u8>,
     pub history_ordered: [(f64, f64); HISTORY_LEN],
 }
 
@@ -782,7 +844,10 @@ impl Default for IoMonitorViewData {
             errors: 0,
             retries: 0,
             smart: NvmeSmartInfo::default(),
+            nvme_specs: None,
             internal_ssd_power_w: None,
+            power_state_cur: None,
+            power_state_max: None,
             history_ordered: [(0.0, 0.0); HISTORY_LEN],
         }
     }
@@ -951,6 +1016,17 @@ pub struct SystemFileEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SystemJunkEntry {
+    pub path: String,
+    pub category: String,
+    pub category_zh: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    pub is_trash: bool,
+    pub is_snapshot: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DirItemEntry {
     pub path: String,
     pub name: String,
@@ -1081,6 +1157,10 @@ pub struct TelemetryHistory {
     pub cpu: RingHistory<(f32, f32, f32)>,
     pub gpu: RingHistory<(f32, f32, f32)>,
     pub gpu_mem: RingHistory<f32>,
+    /// `(cpu_temp_c, gpu_temp_c, combined_temp_c)`: `0.0` means unavailable/unrecorded.
+    pub thermal: RingHistory<(f32, f32, f32)>,
+    /// Actual fan speed percentage (`0.0..=100.0`, `< 0.0` = unrecorded slot).
+    pub fan_pct: RingHistory<f32>,
     pub net: RingHistory<(f64, f64)>,
     /// `(gateway_ms, wan_ms)`: `0.0` = unprobed slot, `< 0.0` = timeout/packet loss, `> 0.0` = RTT in ms.
     pub net_latency: RingHistory<(f32, f32)>,
@@ -1097,6 +1177,8 @@ impl TelemetryHistory {
             cpu: RingHistory::new((0.0, 0.0, 0.0)),
             gpu: RingHistory::new((0.0, 0.0, 0.0)),
             gpu_mem: RingHistory::new(0.0),
+            thermal: RingHistory::new((0.0, 0.0, 0.0)),
+            fan_pct: RingHistory::new(-1.0),
             net: RingHistory::new((0.0, 0.0)),
             net_latency: RingHistory::new((0.0, 0.0)),
             wifi_rssi: RingHistory::new(0),
@@ -1277,6 +1359,28 @@ impl TelemetryHistory {
             .max(1) as f64;
         let mem_pct = ((snap.gpu.in_use_mem_bytes as f64 / mem_denom) * 100.0).clamp(0.0, 100.0) as f32;
         self.gpu_mem.push(mem_pct);
+        let combined_temp = crate::collectors::combined_soc_temp_c(snap.cpu.temp_c, snap.gpu.temp_c)
+            .unwrap_or(0.0);
+        self.thermal.push((
+            snap.cpu.temp_c.unwrap_or(0.0),
+            snap.gpu.temp_c.unwrap_or(0.0),
+            combined_temp,
+        ));
+        let pct_now = if snap.fan.fans.is_empty() {
+            -1.0
+        } else {
+            let sum: f32 = snap
+                .fan
+                .fans
+                .iter()
+                .map(|f| {
+                    let max_r = f.max_rpm.unwrap_or(5500.0).max(1000.0);
+                    ((f.rpm / max_r) * 100.0).clamp(0.0, 100.0)
+                })
+                .sum();
+            sum / snap.fan.fans.len() as f32
+        };
+        self.fan_pct.push(pct_now);
         self.net
             .push((snap.net.down_bytes_per_sec, snap.net.up_bytes_per_sec));
         let n_cores = snap.cpu.per_core_pct.len();
@@ -1291,6 +1395,18 @@ impl TelemetryHistory {
     pub fn gpu_mem_ordered(&self) -> [f32; HISTORY_LEN] {
         let mut out = [0.0; HISTORY_LEN];
         self.gpu_mem.copy_ordered(&mut out);
+        out
+    }
+
+    pub fn thermal_ordered(&self) -> [(f32, f32, f32); HISTORY_LEN] {
+        let mut out = [(0.0, 0.0, 0.0); HISTORY_LEN];
+        self.thermal.copy_ordered(&mut out);
+        out
+    }
+
+    pub fn fan_pct_ordered(&self) -> [f32; HISTORY_LEN] {
+        let mut out = [-1.0; HISTORY_LEN];
+        self.fan_pct.copy_ordered(&mut out);
         out
     }
 

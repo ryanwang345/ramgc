@@ -10,7 +10,7 @@
 
 use crate::state::{
     DirItemEntry, FileInspectInfo, FileSafety, LargeFileEntry, StorageCategoryData,
-    StorageCategoryKind, StorageItemEntry, SystemFileEntry,
+    StorageCategoryKind, StorageItemEntry, SystemFileEntry, SystemJunkEntry,
 };
 use std::io::Read;
 #[cfg(target_os = "macos")]
@@ -1019,6 +1019,376 @@ pub fn scan_system_files() -> Vec<SystemFileEntry> {
     out
 }
 
+/// Safe, regenerable junk root definitions: `(path, category_en, category_zh, require_uid, is_trash)`.
+fn system_junk_roots() -> Vec<(PathBuf, &'static str, &'static str, bool, bool)> {
+    let mut roots = Vec::new();
+    if let Some(home) = home_dir() {
+        #[cfg(target_os = "macos")]
+        {
+            roots.push((home.join("Library/Caches"), "App Cache", "应用缓存", false, false));
+            roots.push((home.join("Library/Logs"), "User Logs", "用户日志", false, false));
+            roots.push((home.join(".cache"), "CLI Cache", "工具缓存", false, false));
+            roots.push((home.join(".npm/_cacache"), "npm Cache", "npm 缓存", false, false));
+            roots.push((home.join("Library/Developer/Xcode/DerivedData"), "Xcode Cache", "Xcode 缓存", false, false));
+            roots.push((home.join(".cargo/registry/cache"), "Cargo Cache", "Cargo 缓存", false, false));
+            roots.push((home.join(".gradle/caches"), "Gradle Cache", "Gradle 缓存", false, false));
+            roots.push((home.join(".Trash"), "Trash", "废纸篓", false, true));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            roots.push((home.join(".cache"), "User Cache", "用户缓存", false, false));
+            roots.push((home.join(".npm/_cacache"), "npm Cache", "npm 缓存", false, false));
+            roots.push((home.join(".cargo/registry/cache"), "Cargo Cache", "Cargo 缓存", false, false));
+            roots.push((home.join(".gradle/caches"), "Gradle Cache", "Gradle 缓存", false, false));
+            roots.push((home.join(".local/share/Trash/files"), "Trash", "回收站", false, true));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        roots.push((PathBuf::from("/private/tmp"), "Temp Files", "临时文件", true, false));
+        roots.push((PathBuf::from("/private/var/tmp"), "Temp Files", "临时文件", true, false));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        roots.push((PathBuf::from("/tmp"), "Temp Files", "临时文件", true, false));
+        roots.push((PathBuf::from("/var/tmp"), "Temp Files", "临时文件", true, false));
+    }
+    roots
+}
+
+fn normalize_junk_path(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix("/tmp/") {
+            return PathBuf::from(format!("/private/tmp/{}", rest));
+        }
+        if let Some(rest) = s.strip_prefix("/var/tmp/") {
+            return PathBuf::from(format!("/private/var/tmp/{}", rest));
+        }
+    }
+    path.to_path_buf()
+}
+
+fn is_sensitive_apple_cache(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "cloudkit" | "familycircle" | "com.apple.akd" | "com.apple.tcc" | "com.apple.homekit"
+    ) || name_lower.starts_with("com.apple.icloud.")
+}
+
+fn classify_junk_entry(
+    path: &Path,
+    default_cat: &'static str,
+    default_cat_zh: &'static str,
+) -> (&'static str, &'static str) {
+    if default_cat != "App Cache" {
+        return (default_cat, default_cat_zh);
+    }
+    let name_lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if [
+        "homebrew", "pip", "cocoapods", "yarn", "pnpm", "poetry", "uv", "go-build", "bun",
+    ]
+    .iter()
+    .any(|k| name_lower.contains(k))
+    {
+        ("Package Cache", "包管理缓存")
+    } else if [
+        "chrome", "safari", "firefox", "edge", "brave", "arc", "opera", "vivaldi",
+    ]
+    .iter()
+    .any(|k| name_lower.contains(k))
+    {
+        ("Browser Cache", "浏览器缓存")
+    } else {
+        (default_cat, default_cat_zh)
+    }
+}
+
+/// Defense-in-depth check: only allow deleting strict descendants of safe junk roots,
+/// never parent roots, never protected paths, and only current-UID items in shared tmp dirs.
+pub fn is_safe_junk_cleanup_path(path: &Path) -> bool {
+    let norm = normalize_junk_path(path);
+    if is_protected_delete_target(&norm) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(&norm) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
+        return false;
+    }
+    let euid = unsafe { libc::geteuid() };
+    for (root, cat, _, require_uid, _) in system_junk_roots() {
+        if norm == root || !norm.starts_with(&root) {
+            continue;
+        }
+        if norm.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return false;
+        }
+        if require_uid && meta.uid() != euid {
+            return false;
+        }
+        if cat == "App Cache" {
+            let name_lower = norm
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if is_sensitive_apple_cache(&name_lower) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Scan individual cleanable system junk items (caches, logs, user-owned temp files, Trash)
+/// without ever targeting parent directories or protected system data.
+pub fn scan_system_junk() -> Vec<SystemJunkEntry> {
+    const MIN_JUNK_BYTES: u64 = 100 * 1024;
+    const MAX_ITEMS: usize = 200;
+    let euid = unsafe { libc::geteuid() };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for (root, default_cat, default_cat_zh, require_uid, is_trash) in system_junk_roots() {
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if is_protected_delete_target(&path) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
+                continue;
+            }
+            if require_uid && meta.uid() != euid {
+                continue;
+            }
+            if default_cat == "App Cache" {
+                let name_lower = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if is_sensitive_apple_cache(&name_lower) {
+                    continue;
+                }
+            }
+            let is_dir = ft.is_dir();
+            let size_bytes = if is_dir {
+                dir_size_fast(&path, 25_000).0
+            } else {
+                allocated_bytes(&meta)
+            };
+            if size_bytes < MIN_JUNK_BYTES {
+                continue;
+            }
+            let (cat, cat_zh) = classify_junk_entry(&path, default_cat, default_cat_zh);
+            out.push(SystemJunkEntry {
+                path: path.to_string_lossy().to_string(),
+                category: cat.to_string(),
+                category_zh: cat_zh.to_string(),
+                size_bytes,
+                is_dir,
+                is_trash,
+                is_snapshot: false,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    out.truncate(MAX_ITEMS);
+
+    // Append macOS Time Machine local snapshots (always unchecked by default; require admin prompt)
+    #[cfg(target_os = "macos")]
+    out.extend(scan_time_machine_snapshots());
+
+    out
+}
+
+/// Strictly validate and extract `YYYY-MM-DD-HHMMSS` from a Time Machine snapshot name
+/// (e.g. `com.apple.TimeMachine.2026-12-24-130852.local` -> `Some("2026-12-24-130852")`).
+pub fn parse_tm_snapshot_stamp(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    let core = trimmed
+        .strip_prefix("com.apple.TimeMachine.")
+        .unwrap_or(trimmed);
+    let stamp = core.strip_suffix(".local").unwrap_or(core);
+    let bytes = stamp.as_bytes();
+    if bytes.len() != 17 {
+        return None;
+    }
+    let is_valid = bytes.iter().enumerate().all(|(i, &b)| match i {
+        4 | 7 | 10 => b == b'-',
+        _ => b.is_ascii_digit(),
+    });
+    is_valid.then(|| stamp.to_string())
+}
+
+/// Parse stdout of `tmutil listlocalsnapshots /` into `SystemJunkEntry` rows.
+pub fn parse_tm_list_output(raw: &str) -> Vec<SystemJunkEntry> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("com.apple.TimeMachine.") {
+            continue;
+        }
+        if parse_tm_snapshot_stamp(trimmed).is_none() {
+            continue;
+        }
+        out.push(SystemJunkEntry {
+            path: trimmed.to_string(),
+            category: "TM Snapshot".to_string(),
+            category_zh: "TM 快照".to_string(),
+            size_bytes: 0,
+            is_dir: false,
+            is_trash: false,
+            is_snapshot: true,
+        });
+    }
+    out
+}
+
+/// Enumerate Time Machine local snapshots on `/` without needing sudo.
+#[cfg(target_os = "macos")]
+pub fn scan_time_machine_snapshots() -> Vec<SystemJunkEntry> {
+    let Ok(output) = std::process::Command::new("/usr/bin/tmutil")
+        .args(["listlocalsnapshots", "/"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_tm_list_output(&text)
+}
+
+/// Delete validated Time Machine local snapshots via the official macOS admin/Touch ID prompt.
+/// Returns `(removed_names, last_error)`.
+#[cfg(target_os = "macos")]
+pub fn delete_time_machine_snapshots(names: &[String]) -> (Vec<String>, Option<String>) {
+    let mut valid: Vec<(String, String)> = Vec::new();
+    for n in names {
+        if let Some(stamp) = parse_tm_snapshot_stamp(n) {
+            valid.push((n.clone(), stamp));
+        }
+    }
+    if valid.is_empty() {
+        return (Vec::new(), Some("No valid Time Machine snapshot timestamps".to_string()));
+    }
+    // Every stamp is strictly verified as YYYY-MM-DD-HHMMSS (digits + hyphens only).
+    let shell_cmd = valid
+        .iter()
+        .map(|(_, stamp)| format!("/usr/bin/tmutil deletelocalsnapshots {}", stamp))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let script = format!("do shell script \"{}\" with administrator privileges", shell_cmd);
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => (valid.into_iter().map(|(n, _)| n).collect(), None),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            (
+                Vec::new(),
+                Some(if err.is_empty() {
+                    "Time Machine snapshot deletion cancelled or failed".to_string()
+                } else {
+                    err
+                }),
+            )
+        }
+        Err(e) => (Vec::new(), Some(format!("Failed to launch osascript: {}", e))),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn delete_time_machine_snapshots(_names: &[String]) -> (Vec<String>, Option<String>) {
+    (Vec::new(), Some("Time Machine snapshots are macOS-only".to_string()))
+}
+
+/// Safely remove selected system junk entries, skipping busy/protected entries.
+/// Time Machine local snapshots are batched into a single macOS admin prompt.
+/// Returns `(removed_paths, freed_bytes, skipped_count, last_error)`.
+pub fn clean_system_junk_paths(paths: &[String]) -> (Vec<String>, u64, usize, Option<String>) {
+    let mut removed = Vec::new();
+    let mut freed = 0u64;
+    let mut skipped = 0usize;
+    let mut last_err = None;
+    let mut tm_names = Vec::new();
+
+    for raw in paths {
+        if raw.starts_with("com.apple.TimeMachine.") && parse_tm_snapshot_stamp(raw).is_some() {
+            tm_names.push(raw.clone());
+            continue;
+        }
+        let p = Path::new(raw);
+        if !is_safe_junk_cleanup_path(p) {
+            skipped += 1;
+            continue;
+        }
+        let norm = normalize_junk_path(p);
+        let Ok(meta) = std::fs::symlink_metadata(&norm) else {
+            skipped += 1;
+            continue;
+        };
+        let sz = if meta.is_dir() {
+            dir_size_fast(&norm, MAX_DIR_SIZE_ENTRIES).0
+        } else {
+            allocated_bytes(&meta)
+        };
+        let res = if meta.is_dir() {
+            std::fs::remove_dir_all(&norm)
+        } else {
+            std::fs::remove_file(&norm)
+        };
+        match res {
+            Ok(()) => {
+                removed.push(raw.clone());
+                freed = freed.saturating_add(sz);
+            }
+            Err(e) => {
+                skipped += 1;
+                last_err = Some(e.to_string());
+            }
+        }
+    }
+
+    if !tm_names.is_empty() {
+        let (tm_ok, tm_err) = delete_time_machine_snapshots(&tm_names);
+        if tm_ok.is_empty() {
+            skipped += tm_names.len();
+        } else {
+            skipped += tm_names.len().saturating_sub(tm_ok.len());
+            removed.extend(tm_ok);
+        }
+        if tm_err.is_some() {
+            last_err = tm_err;
+        }
+    }
+
+    (removed, freed, skipped, last_err)
+}
+
 /// Fast single-level directory listing (zero recursion, shows any file including hidden/system).
 pub fn list_directory(dir: &Path, include_hidden: bool) -> Result<Vec<DirItemEntry>, String> {
     let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
@@ -1437,5 +1807,67 @@ mod tests {
         let data = apfs_volume_space_used("/System/Volumes/Data").expect("data SPACEUSED");
         assert!(root > 1_000_000_000 && root < 100_000_000_000, "unexpected root bytes: {}", root);
         assert!(data > root, "expected Data volume ({}) > root OS volume ({})", data, root);
+    }
+
+    #[test]
+    fn system_junk_guard_blocks_roots_and_cleans_user_tmp() {
+        assert!(!is_safe_junk_cleanup_path(Path::new("/System")));
+        assert!(!is_safe_junk_cleanup_path(Path::new("/private/tmp")));
+        assert!(!is_safe_junk_cleanup_path(Path::new("/tmp")));
+        if let Some(h) = home_dir() {
+            assert!(!is_safe_junk_cleanup_path(&h.join("Library/Caches")));
+            assert!(!is_safe_junk_cleanup_path(&h.join("Library/Caches/CloudKit")));
+            assert!(!is_safe_junk_cleanup_path(&h.join("Documents")));
+            assert!(!is_safe_junk_cleanup_path(&h.join(".Trash")));
+        }
+
+        #[cfg(target_os = "macos")]
+        let base_tmp = PathBuf::from("/private/tmp");
+        #[cfg(not(target_os = "macos"))]
+        let base_tmp = PathBuf::from("/tmp");
+        let tmp_dir = base_tmp.join(format!(
+            "vitals_junk_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let junk_file = tmp_dir.join("cache.bin");
+        std::fs::write(&junk_file, vec![0xABu8; 160 * 1024]).unwrap();
+
+        let tmp_str = tmp_dir.to_string_lossy().to_string();
+        assert!(is_safe_junk_cleanup_path(&tmp_dir));
+        let (removed, freed, skipped, err) = clean_system_junk_paths(&[tmp_str.clone()]);
+        assert_eq!(removed, vec![tmp_str]);
+        assert!(freed >= 128 * 1024, "expected freed bytes >= 128KB, got {}", freed);
+        assert_eq!(skipped, 0);
+        assert!(err.is_none());
+        assert!(!tmp_dir.exists());
+    }
+
+    #[test]
+    fn parses_time_machine_snapshots_and_rejects_injection() {
+        assert_eq!(
+            parse_tm_snapshot_stamp("com.apple.TimeMachine.2026-12-24-130852.local").as_deref(),
+            Some("2026-12-24-130852")
+        );
+        assert_eq!(parse_tm_snapshot_stamp("2026-12-28-201850").as_deref(), Some("2026-12-28-201850"));
+        assert!(parse_tm_snapshot_stamp("com.apple.TimeMachine.2026-12-24;rm -rf /.local").is_none());
+        assert!(parse_tm_snapshot_stamp("not-a-snapshot").is_none());
+
+        let raw = "\
+Snapshots for disk /:
+com.apple.TimeMachine.2026-12-24-130852.local
+com.apple.TimeMachine.2026-12-28-201850.local
+com.apple.TimeMachine.bad;cmd.local
+";
+        let entries = parse_tm_list_output(raw);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.is_snapshot));
+        assert_eq!(entries[0].category_zh, "TM 快照");
+        assert_eq!(entries[1].path, "com.apple.TimeMachine.2026-12-28-201850.local");
     }
 }
