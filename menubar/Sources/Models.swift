@@ -1,0 +1,224 @@
+import Foundation
+
+// MARK: - Root Snapshot (matches `vitals --json`)
+
+struct VitalsSnapshot: Codable, Sendable {
+    let os: OsInfo?
+    let cpu: CpuInfo
+    let gpu: GpuInfo
+    let disk: DiskInfo
+    let ram: RamInfo
+    let battery: BatteryInfo?
+    let system_power_watts: Double?
+    let fan: FanSection?
+    let net: NetInfo
+    let top_processes: [ProcessItem]
+    let listening_ports: [PortItem]?
+}
+
+struct OsInfo: Codable, Sendable {
+    let os_name: String
+    let hostname: String
+    let model: String
+    let cpu_summary: String
+    let total_ram_bytes: UInt64
+}
+
+struct CpuInfo: Codable, Sendable {
+    let chip_name: String
+    let user_pct: Double
+    let system_pct: Double
+    let idle_pct: Double
+    let temp_c: Double?
+    let power_watts: Double?
+    let thermal_state: String
+    let core_count: Int
+    let p_core_count: Int
+    let e_core_count: Int
+    let load_avg: [Double]
+    let uptime_secs: UInt64
+
+    var totalPct: Double {
+        max(0, min(100, user_pct + system_pct))
+    }
+}
+
+struct GpuInfo: Codable, Sendable {
+    let chip_name: String
+    let core_count: Int
+    let device_pct: Double
+    let render_pct: Double
+    let tiler_pct: Double
+    let temp_c: Double?
+    let power_watts: Double?
+    let in_use_mem_bytes: UInt64
+    let alloc_mem_bytes: UInt64
+}
+
+struct DiskInfo: Codable, Sendable {
+    let volume_name: String
+    let used_bytes: UInt64
+    let total_bytes: UInt64
+    let read_bytes_per_sec: Double
+    let write_bytes_per_sec: Double
+    let ssd_temp_c: Double?
+    let ssd_power_watts: Double?
+    let ssd_health_pct: Int?
+    let ssd_tbw_tb: Double?
+    let smart_status: String?
+    let volumes: [VolumeInfo]
+}
+
+struct VolumeInfo: Codable, Sendable, Identifiable {
+    let name: String
+    let mount_point: String
+    let fs_type: String
+    let used_bytes: UInt64
+    let total_bytes: UInt64
+    let is_internal: Bool
+
+    var id: String { mount_point }
+    var usedFraction: Double {
+        guard total_bytes > 0 else { return 0 }
+        return min(1, max(0, Double(used_bytes) / Double(total_bytes)))
+    }
+}
+
+struct RamInfo: Codable, Sendable {
+    let used_bytes: UInt64
+    let total_bytes: UInt64
+    let app_bytes: UInt64
+    let wired_bytes: UInt64
+    let compressed_bytes: UInt64
+    let swap_used_bytes: UInt64
+    let swap_total_bytes: UInt64
+    let pressure: String
+
+    var usedFraction: Double {
+        guard total_bytes > 0 else { return 0 }
+        return min(1, max(0, Double(used_bytes) / Double(total_bytes)))
+    }
+}
+
+struct BatteryInfo: Codable, Sendable {
+    let pct: Double?
+    let charging: Bool?
+    let power_watts: Double?
+}
+
+struct FanSection: Codable, Sendable {
+    let fans: [FanItem]
+}
+
+struct FanItem: Codable, Sendable, Identifiable {
+    let index: Int
+    let rpm: Double
+    let min_rpm: Double
+    let max_rpm: Double
+    let target_rpm: Double
+    let duty_pct: Double
+    let power_watts: Double?
+    let manual_mode: Bool
+
+    var id: Int { index }
+}
+
+struct NetInfo: Codable, Sendable {
+    let down_bytes_per_sec: Double
+    let up_bytes_per_sec: Double
+    let local_ip: String
+    let primary_iface: String
+}
+
+struct ProcessItem: Codable, Sendable, Identifiable {
+    let pid: Int
+    let name: String
+    let app_group: String
+    let phys_footprint: UInt64
+    let cpu_pct: Double
+
+    var id: Int { pid }
+}
+
+struct PortItem: Codable, Sendable, Identifiable {
+    let port: Int
+    let process_name: String
+    let pid: Int
+
+    var id: String { "\(pid)-\(port)" }
+}
+
+// MARK: - Formatting Helpers
+
+enum Fmt {
+    static func bytesGB(_ bytes: UInt64) -> String {
+        let gb = Double(bytes) / 1_073_741_824.0
+        if gb >= 100 { return String(format: "%.0fG", gb) }
+        return String(format: "%.1fG", gb)
+    }
+
+    static func decimalStorage(_ bytes: UInt64) -> String {
+        let tb = Double(bytes) / 1_000_000_000_000.0
+        if tb >= 1.0 { return String(format: "%.2fT", tb) }
+        let gb = Double(bytes) / 1_000_000_000.0
+        if gb >= 100 { return String(format: "%.0fG", gb) }
+        return String(format: "%.1fG", gb)
+    }
+
+    static func rate(_ bps: Double) -> String {
+        if bps < 1024 { return String(format: "%.0fB", bps) }
+        let kb = bps / 1024.0
+        if kb < 1024 { return String(format: "%.0fK", kb) }
+        let mb = kb / 1024.0
+        if mb < 1024 { return String(format: "%.1fM", mb) }
+        return String(format: "%.2fG", mb / 1024.0)
+    }
+
+    static func uptime(_ secs: UInt64, zh: Bool) -> String {
+        let days = secs / 86_400
+        let hrs = (secs % 86_400) / 3_600
+        let mins = (secs % 3_600) / 60
+        if days > 0 {
+            return zh ? "\(days)天 \(hrs)时" : "\(days)d \(hrs)h"
+        }
+        if hrs > 0 {
+            return zh ? "\(hrs)时 \(mins)分" : "\(hrs)h \(mins)m"
+        }
+        return zh ? "\(mins)分" : "\(mins)m"
+    }
+
+    static func temp(_ c: Double?) -> String {
+        guard let c else { return "--°C" }
+        return String(format: "%.0f°C", c)
+    }
+
+    static func watts(_ w: Double?) -> String {
+        guard let w else { return "--W" }
+        if w >= 10 { return String(format: "%.1fW", w) }
+        return String(format: "%.2fW", w)
+    }
+}
+
+// MARK: - User Preferences
+
+enum BarDisplayMode: String, CaseIterable, Identifiable {
+    case compact
+    case detailed
+    case thermal
+    case iconOnly
+
+    var id: String { rawValue }
+
+    func label(zh: Bool) -> String {
+        switch (self, zh) {
+        case (.compact, true): return "精简"
+        case (.compact, false): return "Compact"
+        case (.detailed, true): return "全能"
+        case (.detailed, false): return "Full"
+        case (.thermal, true): return "温风"
+        case (.thermal, false): return "Temp"
+        case (.iconOnly, true): return "仅图标"
+        case (.iconOnly, false): return "Icon"
+        }
+    }
+}
