@@ -37,6 +37,8 @@ swiftc \
 
 echo "[4/4] Ad-hoc signing VitalsMenu.app..."
 codesign --force --deep --sign - "$APP_DIR"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
+mdimport "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "Built self-contained app bundle: $APP_DIR"
 du -sh "$APP_DIR"

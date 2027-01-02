@@ -242,7 +242,7 @@ struct MenuBarPopoverView: View {
                     topProcessesCard
                 }
                 .buttonStyle(.plain)
-                .help(zh ? "点击查看 Top 12 内存进程" : "View top 12 memory apps")
+                .help(zh ? "点击搜索与分页查看全部应用" : "Search & browse all apps")
             }
         }
     }
@@ -498,6 +498,26 @@ struct MenuBarPopoverView: View {
             }
             .padding(10)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.quaternary.opacity(0.45)))
+
+            Button {
+                monitor.activeDetail = .processes
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.blue)
+                    Text(zh ? "搜索并分页浏览全部应用内存" : "Search & browse all apps")
+                        .font(.system(size: 11, weight: .medium))
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.quaternary.opacity(0.45)))
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -660,53 +680,200 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // MARK: - Top Processes Detail View
+    // MARK: - Searchable & Paginated Processes Detail View
 
     private func processesDetailView(_ snap: VitalsSnapshot) -> some View {
-        let list = monitor.groupedProcesses(limit: 12)
+        let allItems = monitor.filteredGroupedProcesses(
+            query: monitor.processSearchQuery,
+            sortByCpu: monitor.processSortByCpu
+        )
+        let pageSize = 10
+        let totalCount = allItems.count
+        let totalPages = max(1, (totalCount + pageSize - 1) / pageSize)
+        let curPage = min(max(0, monitor.processPage), totalPages - 1)
+        let startIdx = curPage * pageSize
+        let endIdx = min(startIdx + pageSize, totalCount)
+        let pageSlice = startIdx < endIdx ? Array(allItems[startIdx..<endIdx]) : []
         let totalRam = max(Double(snap.ram.total_bytes), 1)
 
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: 8) {
             detailHeader(
-                title: zh ? "内存占用 Top 12" : "Top 12 Memory Apps",
-                subtitle: zh ? "按应用分组（真实物理占用 Footprint）" : "Grouped physical footprint",
+                title: zh ? "应用内存浏览" : "Memory Apps",
+                subtitle: zh
+                    ? "共 \(totalCount) 项 · 真实物理占用 Footprint"
+                    : "\(totalCount) apps · physical footprint",
                 tint: .blue
             )
 
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(list.enumerated()), id: \.element.id) { idx, proc in
-                    let pct = Double(proc.bytes) / totalRam * 100.0
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text("\(idx + 1)")
-                                .font(.system(size: 9.5, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .frame(width: 16, alignment: .trailing)
-                            Text(proc.name)
-                                .font(.system(size: 11, weight: .medium))
-                                .lineLimit(1)
-                            if proc.count > 1 {
-                                Text("×\(proc.count)")
-                                    .font(.system(size: 9, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Text(String(format: "%.1f%%", pct))
-                                .font(.system(size: 9.5, design: .monospaced))
+            // Live Search Bar + Sort Switcher
+            HStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    TextField(
+                        zh ? "搜索应用名或 PID..." : "Search app or PID...",
+                        text: $monitor.processSearchQuery
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+                    if !monitor.processSearchQuery.isEmpty {
+                        Button {
+                            monitor.processSearchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
-                            Text(Fmt.bytesGB(proc.bytes))
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .monospacedDigit()
-                                .frame(width: 44, alignment: .trailing)
                         }
-                        ProgressView(value: min(1, max(0, pct / 100.0)))
-                            .tint(pct >= 20 ? .orange : .blue)
-                            .padding(.leading, 22)
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.quaternary.opacity(0.6)))
+
+                Picker("", selection: $monitor.processSortByCpu) {
+                    Text(zh ? "内存" : "RAM").tag(false)
+                    Text("CPU").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 92)
+            }
+
+            // Paginated Process List (click an app row to expand PIDs)
+            VStack(alignment: .leading, spacing: 5) {
+                if pageSlice.isEmpty {
+                    Text(zh ? "未找到匹配的应用或进程" : "No matching apps or processes")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 80)
+                } else {
+                    ForEach(Array(pageSlice.enumerated()), id: \.element.id) { offset, proc in
+                        let rank = startIdx + offset + 1
+                        let pct = Double(proc.bytes) / totalRam * 100.0
+                        let isExpanded = monitor.expandedProcessGroup == proc.name
+                        VStack(alignment: .leading, spacing: 2) {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.14)) {
+                                    monitor.expandedProcessGroup = isExpanded ? nil : proc.name
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 5) {
+                                        Text("\(rank)")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                            .frame(width: 18, alignment: .trailing)
+                                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                            .font(.system(size: 7.5, weight: .bold))
+                                            .foregroundStyle(.tertiary)
+                                            .frame(width: 8)
+                                        Text(proc.name)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .lineLimit(1)
+                                        if proc.count > 1 {
+                                            Text("×\(proc.count)")
+                                                .font(.system(size: 9, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        if monitor.processSortByCpu {
+                                            Text(String(format: "%.1f%%", proc.cpuPct))
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                                .foregroundStyle(proc.cpuPct >= 20 ? .orange : .teal)
+                                        } else {
+                                            Text(String(format: "%.1f%%", pct))
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(Fmt.bytesGB(proc.bytes))
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                            .monospacedDigit()
+                                            .frame(width: 44, alignment: .trailing)
+                                    }
+                                    ProgressView(value: min(1, max(0, pct / 100.0)))
+                                        .tint(pct >= 20 ? .orange : .blue)
+                                        .padding(.leading, 31)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if isExpanded {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(proc.children.prefix(6)) { kid in
+                                        HStack(spacing: 5) {
+                                            Text("PID \(kid.pid)")
+                                                .font(.system(size: 9, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 58, alignment: .leading)
+                                            Text(kid.name)
+                                                .font(.system(size: 9.5))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text(Fmt.memMB(kid.phys_footprint))
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    if proc.children.count > 6 {
+                                        Text(zh ? "…另有 \(proc.children.count - 6) 个子进程" : "…+\(proc.children.count - 6) more")
+                                            .font(.system(size: 9))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                                .padding(.leading, 31)
+                                .padding(.vertical, 3)
+                            }
+                        }
                     }
                 }
             }
             .padding(10)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.quaternary.opacity(0.45)))
+
+            // Pagination Bar
+            HStack {
+                Button {
+                    monitor.processPage = max(0, curPage - 1)
+                } label: {
+                    HStack(spacing: 2) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(zh ? "上一页" : "Prev")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(curPage == 0)
+
+                Spacer()
+                Text(
+                    zh
+                        ? "第 \(curPage + 1) / \(totalPages) 页 · 共 \(totalCount) 项"
+                        : "Page \(curPage + 1) / \(totalPages) · \(totalCount) items"
+                )
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+                Spacer()
+
+                Button {
+                    monitor.processPage = min(totalPages - 1, curPage + 1)
+                } label: {
+                    HStack(spacing: 2) {
+                        Text(zh ? "下一页" : "Next")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(curPage + 1 >= totalPages)
+            }
         }
     }
 

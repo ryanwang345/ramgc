@@ -17,6 +17,7 @@ struct GroupedProcess: Identifiable, Sendable {
     let bytes: UInt64
     let cpuPct: Double
     let count: Int
+    let children: [ProcessItem]
     var id: String { name }
 }
 
@@ -96,6 +97,22 @@ final class MonitorService: ObservableObject {
     @Published var isRefreshing: Bool = false
     @Published var showSettings: Bool = false
     @Published var activeDetail: ActiveDetail = .overview
+    @Published var processSearchQuery: String = "" {
+        didSet {
+            if oldValue != processSearchQuery {
+                processPage = 0
+            }
+        }
+    }
+    @Published var processPage: Int = 0
+    @Published var processSortByCpu: Bool = false {
+        didSet {
+            if oldValue != processSortByCpu {
+                processPage = 0
+            }
+        }
+    }
+    @Published var expandedProcessGroup: String? = nil
     @Published var cpuHistory: [Double] = []
     @Published var perCoreHistory: [[Double]] = []
     @Published var gpuHistory: [Double] = []
@@ -209,22 +226,44 @@ final class MonitorService: ObservableObject {
     }
 
     var topGroupedProcesses: [GroupedProcess] {
-        groupedProcesses(limit: 5)
+        Array(filteredGroupedProcesses(query: "").prefix(5))
     }
 
-    func groupedProcesses(limit: Int) -> [GroupedProcess] {
+    func filteredGroupedProcesses(query: String, sortByCpu: Bool = false) -> [GroupedProcess] {
         guard let procs = snapshot?.top_processes else { return [] }
-        var buckets: [String: (UInt64, Double, Int)] = [:]
-        for p in procs {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered: [ProcessItem]
+        if q.isEmpty {
+            filtered = procs
+        } else {
+            filtered = procs.filter { p in
+                p.name.lowercased().contains(q)
+                    || p.app_group.lowercased().contains(q)
+                    || String(p.pid).contains(q)
+            }
+        }
+        var buckets: [String: (UInt64, Double, [ProcessItem])] = [:]
+        for p in filtered {
             let key = p.app_group.isEmpty ? p.name : p.app_group
-            let cur = buckets[key] ?? (0, 0, 0)
-            buckets[key] = (cur.0 + p.phys_footprint, cur.1 + p.cpu_pct, cur.2 + 1)
+            var cur = buckets[key] ?? (0, 0, [])
+            cur.0 += p.phys_footprint
+            cur.1 += p.cpu_pct
+            cur.2.append(p)
+            buckets[key] = cur
         }
         return buckets
-            .map { GroupedProcess(name: $0.key, bytes: $0.value.0, cpuPct: $0.value.1, count: $0.value.2) }
-            .sorted { $0.bytes > $1.bytes }
-            .prefix(limit)
-            .map { $0 }
+            .map { key, val in
+                let sortedKids = val.2.sorted {
+                    sortByCpu ? ($0.cpu_pct != $1.cpu_pct ? $0.cpu_pct > $1.cpu_pct : $0.phys_footprint > $1.phys_footprint) : ($0.phys_footprint > $1.phys_footprint)
+                }
+                return GroupedProcess(name: key, bytes: val.0, cpuPct: val.1, count: val.2.count, children: sortedKids)
+            }
+            .sorted {
+                if sortByCpu && $0.cpuPct != $1.cpuPct {
+                    return $0.cpuPct > $1.cpuPct
+                }
+                return $0.bytes > $1.bytes
+            }
     }
 
     // MARK: - Zero-Fork Persistent NDJSON Streaming
