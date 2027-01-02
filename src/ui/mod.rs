@@ -30,11 +30,11 @@ use crate::collectors::files::{
 use crate::collectors::io_devices::{
     read_drive_layout, sample_all_block_devices, sample_block_device_stats,
 };
-use crate::collectors::ram::inspect_process;
-use crate::collectors::{detect_crossover_process, game_curve_components, SystemCollector};
+use crate::collectors::ram::{inspect_process, purge_memory_cache};
+use crate::collectors::{detect_crossover_process, game_curve_components, CachePurgeOutcome, SystemCollector};
 use crate::config::AppConfig;
 use crate::state::{
-    format_bytes_human, format_bytes_short, format_storage_size, BlockDeviceRawStats,
+    format_bytes_human, format_bytes_short, format_gib, format_storage_size, BlockDeviceRawStats,
     BluetoothSnapshot, DevJunkEntry, DirItemEntry, FanControlMode, FanGameTelemetry,
     FileInspectInfo, HomeNetworkTopology, IoDevice, IoDeviceKind, IoDevicesSnapshot, IoMonitorViewData, LanDevice,
     LargeFileEntry, ProcessGroup, RingHistory, StorageCategoryData, StorageCategoryKind,
@@ -138,6 +138,8 @@ struct RamModalState {
     inspect_target: Option<RamInspectTarget>,
     pending_confirm: Option<ConfirmSignalRequest>,
     banner: Option<FreeUpBanner>,
+    purge_in_progress: bool,
+    purge_rx: Option<std::sync::mpsc::Receiver<CachePurgeOutcome>>,
 }
 
 impl Default for RamModalState {
@@ -158,6 +160,8 @@ impl Default for RamModalState {
             inspect_target: None,
             pending_confirm: None,
             banner: None,
+            purge_in_progress: false,
+            purge_rx: None,
         }
     }
 }
@@ -913,6 +917,7 @@ impl NetModalState {
 struct TuiApp {
     opts: TuiOptions,
     collector: SystemCollector,
+    shared_client: crate::shared::SharedClient,
     snapshot: SystemSnapshot,
     history: TelemetryHistory,
 
@@ -950,9 +955,20 @@ struct TuiApp {
 impl TuiApp {
     fn new(opts: TuiOptions) -> Self {
         let mut collector = SystemCollector::with_protected(opts.protected_names.clone());
-        std::thread::sleep(Duration::from_millis(100));
-        // Start with zero background process scanning until user opens Free Up or Net/Ports
-        let snapshot = collector.sample(false);
+        let mut shared_client = crate::shared::SharedClient::new();
+        // Zero-latency launch: overlay the live cached hub snapshot immediately (< 1 ms, no 100ms sleep!)
+        // and fall back silently to an instant local sample if no shared hub is running.
+        let mut snapshot = collector.sample(false);
+        let instant_synced = if let Some(cached) = crate::shared::read_cached_snapshot() {
+            crate::shared::apply_shared_json(&cached, &mut snapshot)
+        } else {
+            false
+        };
+        if !instant_synced {
+            if let Some(line) = shared_client.poll_latest() {
+                let _ = crate::shared::apply_shared_json(&line, &mut snapshot);
+            }
+        }
         let mut history = TelemetryHistory::new();
         history.push(&snapshot);
 
@@ -975,16 +991,27 @@ impl TuiApp {
         start_io_scan(&net_modal.io_tx, &mut net_modal.io_scanning);
         net_modal.last_io_poll = Some(Instant::now());
 
+        let tick_rate = Duration::from_millis(opts.interval_ms.max(250));
+        // If standalone (no shared hub yet), fire the first delta tick quickly (~150ms) so rates appear fast
+        let initial_last_tick = if instant_synced {
+            Instant::now()
+        } else {
+            Instant::now()
+                .checked_sub(tick_rate.saturating_sub(Duration::from_millis(150)))
+                .unwrap_or_else(Instant::now)
+        };
+
         Self {
-            tick_rate: Duration::from_millis(opts.interval_ms.max(250)),
+            tick_rate,
             theme_kind: opts.theme,
             lang: opts.lang,
             compact: opts.compact,
             opts,
             collector,
+            shared_client,
             snapshot,
             history,
-            last_tick: Instant::now(),
+            last_tick: initial_last_tick,
             tick_count: 0,
             paused: false,
             modal: ActiveModal::None,
@@ -1220,6 +1247,112 @@ impl TuiApp {
             self.net_modal.topo_scanned = true;
             self.net_modal.topo_scanning = false;
             self.net_modal.selected_topo = self.net_modal.selected_topo.min(topo_len.saturating_sub(1));
+            self.dirty = true;
+        }
+        let purge_outcome = self
+            .ram
+            .purge_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(outcome) = purge_outcome {
+            self.ram.purge_in_progress = false;
+            self.ram.purge_rx = None;
+            self.collector.update_in_place(&mut self.snapshot, self.modal == ActiveModal::RamFreeUp);
+            let zh = self.lang.is_zh();
+            if outcome.ok {
+                let cache_freed = outcome
+                    .cache_before_bytes
+                    .saturating_sub(outcome.cache_after_bytes);
+                let used_freed = outcome
+                    .used_before_bytes
+                    .saturating_sub(outcome.used_after_bytes);
+                let freed = cache_freed.max(used_freed);
+                self.session_freed_bytes = self.session_freed_bytes.saturating_add(freed);
+                let (title, detail) = if zh {
+                    let msg = if cache_freed >= 5 * 1024 * 1024 {
+                        format!(
+                            "已释放 Cache {}（{} → {}）· 内存 {} → {}",
+                            format_gib(cache_freed),
+                            format_gib(outcome.cache_before_bytes),
+                            format_gib(outcome.cache_after_bytes),
+                            format_gib(outcome.used_before_bytes),
+                            format_gib(outcome.used_after_bytes),
+                        )
+                    } else if used_freed >= 5 * 1024 * 1024 {
+                        format!(
+                            "已释放 {} · Cache {} → {} · 内存 {} → {}",
+                            format_gib(used_freed),
+                            format_gib(outcome.cache_before_bytes),
+                            format_gib(outcome.cache_after_bytes),
+                            format_gib(outcome.used_before_bytes),
+                            format_gib(outcome.used_after_bytes),
+                        )
+                    } else {
+                        format!(
+                            "系统缓存已很干净（Cache {} → {} · 内存 {} → {}）",
+                            format_gib(outcome.cache_before_bytes),
+                            format_gib(outcome.cache_after_bytes),
+                            format_gib(outcome.used_before_bytes),
+                            format_gib(outcome.used_after_bytes),
+                        )
+                    };
+                    ("✓ 缓存释放完成".to_string(), msg)
+                } else {
+                    let msg = if cache_freed >= 5 * 1024 * 1024 {
+                        format!(
+                            "Freed {} cache ({} → {}) · RAM {} → {}",
+                            format_gib(cache_freed),
+                            format_gib(outcome.cache_before_bytes),
+                            format_gib(outcome.cache_after_bytes),
+                            format_gib(outcome.used_before_bytes),
+                            format_gib(outcome.used_after_bytes),
+                        )
+                    } else if used_freed >= 5 * 1024 * 1024 {
+                        format!(
+                            "Reclaimed {} ({} → {} cache) · RAM {} → {}",
+                            format_gib(used_freed),
+                            format_gib(outcome.cache_before_bytes),
+                            format_gib(outcome.cache_after_bytes),
+                            format_gib(outcome.used_before_bytes),
+                            format_gib(outcome.used_after_bytes),
+                        )
+                    } else {
+                        format!(
+                            "Cache already clean ({} → {} · RAM {} → {})",
+                            format_gib(outcome.cache_before_bytes),
+                            format_gib(outcome.cache_after_bytes),
+                            format_gib(outcome.used_before_bytes),
+                            format_gib(outcome.used_after_bytes),
+                        )
+                    };
+                    ("✓ CACHE PURGED".to_string(), msg)
+                };
+                self.ram.banner = Some(FreeUpBanner {
+                    title: title.clone(),
+                    detail: detail.clone(),
+                    kind: ToastKind::Success,
+                });
+                self.show_toast(format!("{} · {}", title, detail), ToastKind::Success);
+            } else {
+                let err = outcome.error.unwrap_or_else(|| "purge failed".to_string());
+                let (title, detail) = if err == "Cancelled by user" {
+                    if zh {
+                        ("已取消清理缓存".to_string(), "未执行管理员授权，缓存未改动".to_string())
+                    } else {
+                        ("PURGE CANCELLED".to_string(), "Admin authorization cancelled; cache unchanged".to_string())
+                    }
+                } else if zh {
+                    ("缓存释放失败".to_string(), err.clone())
+                } else {
+                    ("PURGE FAILED".to_string(), err.clone())
+                };
+                self.ram.banner = Some(FreeUpBanner {
+                    title,
+                    detail: detail.clone(),
+                    kind: ToastKind::Warn,
+                });
+                self.show_toast(detail, ToastKind::Warn);
+            }
             self.dirty = true;
         }
     }
@@ -1918,6 +2051,7 @@ impl TuiApp {
                 KeyCode::Char('K') => Some(UiAction::RamKill),
                 KeyCode::Char('z') => Some(UiAction::RamFreeze),
                 KeyCode::Char('r') => Some(UiAction::RamResume),
+                KeyCode::Char('c') => Some(UiAction::RamPurgeCache),
                 _ => None,
             };
         }
@@ -1975,6 +2109,7 @@ impl TuiApp {
             KeyCode::Char('z') => Some(UiAction::RamFreeze),
             KeyCode::Char('r') => Some(UiAction::RamResume),
             KeyCode::Char('R') => Some(UiAction::RamResumeAll),
+            KeyCode::Char('c') => Some(UiAction::RamPurgeCache),
             _ => None,
         }
     }
@@ -2686,6 +2821,56 @@ impl TuiApp {
                     format!("✓ Resumed {} frozen process(es)", n),
                     ToastKind::Success,
                 );
+            }
+            UiAction::RamPurgeCache => {
+                let zh = self.lang.is_zh();
+                if self.ram.purge_in_progress {
+                    self.show_toast(
+                        if zh {
+                            "正在释放缓存，请稍候...".to_string()
+                        } else {
+                            "Cache purge already in progress...".to_string()
+                        },
+                        ToastKind::Info,
+                    );
+                } else {
+                    let is_root = unsafe { libc::geteuid() } == 0;
+                    self.ram.purge_in_progress = true;
+                    let (title, detail) = if zh {
+                        if is_root {
+                            (
+                                "正在释放 Cache 缓存...".to_string(),
+                                "正在执行 /usr/sbin/purge，请稍候".to_string(),
+                            )
+                        } else {
+                            (
+                                "等待管理员授权...".to_string(),
+                                "请在系统弹窗验证 Touch ID 或密码以执行 purge".to_string(),
+                            )
+                        }
+                    } else if is_root {
+                        (
+                            "PURGING CACHE...".to_string(),
+                            "Running /usr/sbin/purge...".to_string(),
+                        )
+                    } else {
+                        (
+                            "AWAITING ADMIN AUTH...".to_string(),
+                            "Approve Touch ID / password dialog to run /usr/sbin/purge".to_string(),
+                        )
+                    };
+                    self.ram.banner = Some(FreeUpBanner {
+                        title,
+                        detail,
+                        kind: ToastKind::Info,
+                    });
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.ram.purge_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(purge_memory_cache());
+                    });
+                    self.dirty = true;
+                }
             }
             UiAction::DiskSetTab(tab) => {
                 self.disk.tab = tab;
@@ -3902,8 +4087,19 @@ impl TuiApp {
         self.tick_count = self.tick_count.wrapping_add(1);
         // Only scan processes/sockets when user actually opens Free Up or Net/Ports
         let refresh_procs = matches!(self.modal, ActiveModal::RamFreeUp | ActiveModal::NetDetail);
-        self.collector
-            .update_in_place(&mut self.snapshot, refresh_procs);
+        let got_shared = self
+            .shared_client
+            .poll_latest()
+            .map(|line| crate::shared::apply_shared_json(&line, &mut self.snapshot))
+            .unwrap_or(false);
+        if got_shared {
+            if refresh_procs {
+                self.collector.update_in_place(&mut self.snapshot, true);
+            }
+        } else if !self.shared_client.is_synced() {
+            self.collector
+                .update_in_place(&mut self.snapshot, refresh_procs);
+        }
 
         // Refresh EMA thermal/power filters & CrossOver detector when Game mode or Fan modal is active
         if self.fan.mode == FanControlMode::Game || self.modal == ActiveModal::FanControl {

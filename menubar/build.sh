@@ -23,14 +23,13 @@ fi
 cp "$REPO_ROOT/target/release/vitals" "$MACOS_DIR/vitals"
 chmod +x "$MACOS_DIR/vitals"
 
-echo "[3/4] Compiling native SwiftUI menu bar shell..."
+echo "[3/4] Compiling pure AppKit menu bar shell (zero SwiftUI)..."
 ARCH="$(uname -m)"
 swiftc \
   -O \
   -swift-version 5 \
   -target "${ARCH}-apple-macosx14.0" \
   -parse-as-library \
-  -framework SwiftUI \
   -framework AppKit \
   "$SCRIPT_DIR/Sources/"*.swift \
   -o "$MACOS_DIR/VitalsMenu"

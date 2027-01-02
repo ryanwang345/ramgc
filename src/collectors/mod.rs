@@ -12,6 +12,17 @@ pub mod osinfo;
 pub mod topology;
 pub mod wifi;
 
+/// Outcome of a one-click OS memory cache purge (macOS `/usr/sbin/purge`).
+#[derive(Debug, Clone)]
+pub struct CachePurgeOutcome {
+    pub ok: bool,
+    pub cache_before_bytes: u64,
+    pub cache_after_bytes: u64,
+    pub used_before_bytes: u64,
+    pub used_after_bytes: u64,
+    pub error: Option<String>,
+}
+
 /// Compute the combined CPU/GPU thermal control index for unified-SoC cooling:
 /// `0.65 * hotter + 0.35 * cooler`.
 /// - Protects strongly under sustained dual CPU+GPU load (heat soak),
@@ -196,7 +207,7 @@ pub mod disk {
 #[cfg(target_os = "linux")]
 pub mod ram {
     #[allow(unused_imports)]
-    pub use super::linux::{derive_app_group, inspect_process, RamCollector};
+    pub use super::linux::{derive_app_group, inspect_process, purge_memory_cache, RamCollector};
 }
 #[cfg(target_os = "linux")]
 pub use linux::SystemCollector;

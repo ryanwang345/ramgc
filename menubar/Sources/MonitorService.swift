@@ -1,25 +1,5 @@
 import AppKit
 import Foundation
-import SwiftUI
-
-enum ActiveDetail: Equatable {
-    case overview
-    case cpu
-    case gpu
-    case ram
-    case fanPower
-    case ioNet
-    case processes
-}
-
-struct GroupedProcess: Identifiable, Sendable {
-    let name: String
-    let bytes: UInt64
-    let cpuPct: Double
-    let count: Int
-    let children: [ProcessItem]
-    var id: String { name }
-}
 
 private final class StreamWorkerBox: @unchecked Sendable {
     private let lock = NSLock()
@@ -48,24 +28,22 @@ private final class StreamWorkerBox: @unchecked Sendable {
         return generation == gen
     }
 
-    func appendAndExtractLines(_ chunk: Data, gen: UInt64) -> [Data] {
+    func appendAndExtractLatestLine(_ chunk: Data, gen: UInt64) -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        guard generation == gen else { return [] }
+        guard generation == gen else { return nil }
         buffer.append(chunk)
-        var lines: [Data] = []
+        var latest: Data?
         while let nl = buffer.firstIndex(of: 0x0A) {
-            let line = buffer.prefix(upTo: nl)
-            if !line.isEmpty {
-                lines.append(Data(line))
+            if nl > buffer.startIndex {
+                latest = buffer.subdata(in: buffer.startIndex..<nl)
             }
-            buffer.removeSubrange(...nl)
+            buffer.removeSubrange(buffer.startIndex...nl)
         }
-        // Guard against runaway memory if malformed stdout lacks newlines
-        if buffer.count > 2 * 1024 * 1024 {
+        if buffer.count > 1024 * 1024 {
             buffer.removeAll(keepingCapacity: false)
         }
-        return lines
+        return latest
     }
 
     func stop() {
@@ -79,7 +57,7 @@ private final class StreamWorkerBox: @unchecked Sendable {
         let oldProc = process
         pipe = nil
         process = nil
-        buffer.removeAll(keepingCapacity: true)
+        buffer.removeAll(keepingCapacity: false)
         lock.unlock()
 
         oldPipe?.fileHandleForReading.readabilityHandler = nil
@@ -90,157 +68,156 @@ private final class StreamWorkerBox: @unchecked Sendable {
     }
 }
 
-@MainActor
-final class MonitorService: ObservableObject {
-    @Published var snapshot: VitalsSnapshot?
-    @Published var errorMessage: String?
-    @Published var isRefreshing: Bool = false
-    @Published var showSettings: Bool = false
-    @Published var activeDetail: ActiveDetail = .overview
-    @Published var processSearchQuery: String = "" {
-        didSet {
-            if oldValue != processSearchQuery {
-                processPage = 0
-            }
-        }
-    }
-    @Published var processPage: Int = 0
-    @Published var processSortByCpu: Bool = false {
-        didSet {
-            if oldValue != processSortByCpu {
-                processPage = 0
-            }
-        }
-    }
-    @Published var expandedProcessGroup: String? = nil
-    @Published var cpuHistory: [Double] = []
-    @Published var perCoreHistory: [[Double]] = []
-    @Published var gpuHistory: [Double] = []
-    @Published var gpuRenderHistory: [Double] = []
-    @Published var gpuTilerHistory: [Double] = []
-    @Published var ramHistory: [Double] = []
-    @Published var powerHistory: [Double] = []
-    @Published var netDownHistory: [Double] = []
-    @Published var netUpHistory: [Double] = []
-    @Published var diskReadHistory: [Double] = []
-    @Published var diskWriteHistory: [Double] = []
+final class MonitorService {
+    var snapshot: VitalsSnapshot?
+    var errorMessage: String?
 
-    @Published var displayMode: BarDisplayMode {
-        didSet { UserDefaults.standard.set(displayMode.rawValue, forKey: "vitals.displayMode") }
+    var cpuHistory: [Float] = []
+    var perCoreHistory: [[Float]] = []
+    var gpuHistory: [Float] = []
+    var gpuRenderHistory: [Float] = []
+    var gpuTilerHistory: [Float] = []
+    var ramHistory: [Float] = []
+    var powerHistory: [Float] = []
+    var netDownHistory: [Float] = []
+    var netUpHistory: [Float] = []
+    var diskReadHistory: [Float] = []
+    var diskWriteHistory: [Float] = []
+    var extReadHistory: [Float] = []
+    var extWriteHistory: [Float] = []
+
+    var onUpdate: (() -> Void)?
+    var onHudChanged: (() -> Void)?
+
+    var popoverOpen: Bool = false {
+        didSet {
+            guard oldValue != popoverOpen else { return }
+            if !popoverOpen {
+                // Drop cached process list immediately when popover closes to reclaim heap
+                cachedProcesses = []
+            }
+            startStreaming()
+        }
     }
-    @Published var refreshInterval: Double {
+
+    private(set) var cachedProcesses: [ProcessItem] = []
+    /// Tiny (< 500 B) snapshot of the last Top 5 groups (persisted in UserDefaults) so Overview
+    /// always mounts all 5 rows on frame 0 with zero mid-open rebuild or height jump.
+    private(set) var lastTop5: [GroupedProcess] = []
+    private static let lastTop5DefaultsKey = "vitals.lastTop5"
+
+    var displayMode: BarDisplayMode {
+        didSet {
+            UserDefaults.standard.set(displayMode.rawValue, forKey: "vitals.displayMode")
+            onUpdate?()
+        }
+    }
+    var refreshInterval: Double {
         didSet {
             UserDefaults.standard.set(refreshInterval, forKey: "vitals.refreshInterval")
             startStreaming()
         }
     }
-    @Published var useChinese: Bool {
-        didSet { UserDefaults.standard.set(useChinese, forKey: "vitals.useChinese") }
+    var useChinese: Bool {
+        didSet {
+            UserDefaults.standard.set(useChinese, forKey: "vitals.useChinese")
+            onUpdate?()
+            onHudChanged?()
+        }
+    }
+    var hudEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(hudEnabled, forKey: "vitals.hudEnabled")
+            onHudChanged?()
+        }
+    }
+    var hudStyle: HudStyle {
+        didSet {
+            UserDefaults.standard.set(hudStyle.rawValue, forKey: "vitals.hudStyle")
+            onHudChanged?()
+        }
+    }
+    var hudOpacity: Double {
+        didSet {
+            UserDefaults.standard.set(hudOpacity, forKey: "vitals.hudOpacity")
+            onHudChanged?()
+        }
+    }
+    var hudClickThrough: Bool {
+        didSet {
+            UserDefaults.standard.set(hudClickThrough, forKey: "vitals.hudClickThrough")
+            onHudChanged?()
+        }
     }
 
-    private let maxHistory = 40
+    private let maxHistory = 36
     private let worker = StreamWorkerBox()
-    private var fallbackTimer: Timer?
-    private var inFlightFallback = false
     private let vitalsPath: String?
-    private var terminateObserver: NSObjectProtocol?
+    private var currentIncludesProcs = false
 
     init() {
-        let savedMode = UserDefaults.standard.string(forKey: "vitals.displayMode") ?? BarDisplayMode.compact.rawValue
+        let d = UserDefaults.standard
+        let savedMode = d.string(forKey: "vitals.displayMode") ?? BarDisplayMode.compact.rawValue
         self.displayMode = BarDisplayMode(rawValue: savedMode) ?? .compact
-        let savedInterval = UserDefaults.standard.double(forKey: "vitals.refreshInterval")
-        // Default 1.0s to match `vitals` CLI continuous cadence (now zero fork/exec overhead!)
+        let savedInterval = d.double(forKey: "vitals.refreshInterval")
         self.refreshInterval = savedInterval > 0 ? savedInterval : 1.0
-        if UserDefaults.standard.object(forKey: "vitals.useChinese") != nil {
-            self.useChinese = UserDefaults.standard.bool(forKey: "vitals.useChinese")
-        } else {
-            self.useChinese = true
-        }
-        self.vitalsPath = Self.locateVitalsBinary()
-
-        terminateObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.shutdown()
+        self.useChinese = d.object(forKey: "vitals.useChinese") != nil ? d.bool(forKey: "vitals.useChinese") : true
+        self.hudEnabled = d.bool(forKey: "vitals.hudEnabled")
+        let savedHudStyle = d.string(forKey: "vitals.hudStyle") ?? HudStyle.strip.rawValue
+        self.hudStyle = HudStyle(rawValue: savedHudStyle) ?? .strip
+        let savedOpacity = d.double(forKey: "vitals.hudOpacity")
+        self.hudOpacity = savedOpacity >= 0.2 ? min(1.0, savedOpacity) : 0.85
+        self.hudClickThrough = d.object(forKey: "vitals.hudClickThrough") != nil ? d.bool(forKey: "vitals.hudClickThrough") : false
+        if let rawTop = d.data(forKey: Self.lastTop5DefaultsKey),
+           let decoded = try? JSONDecoder().decode([CachedTopApp].self, from: rawTop) {
+            self.lastTop5 = decoded.prefix(5).map {
+                GroupedProcess(name: $0.name, bytes: $0.bytes, cpuPct: $0.cpuPct, count: $0.count, children: [])
             }
         }
-
+        self.vitalsPath = Self.locateVitalsBinary()
         startStreaming()
     }
 
-    deinit {
-        if let obs = terminateObserver {
-            NotificationCenter.default.removeObserver(obs)
-        }
-        worker.stop()
-        fallbackTimer?.invalidate()
-    }
-
     func shutdown() {
-        fallbackTimer?.invalidate()
-        fallbackTimer = nil
         worker.stop()
     }
 
     static func locateVitalsBinary() -> String? {
         let fm = FileManager.default
-        let bundled = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/MacOS/vitals")
-            .path
+        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/vitals").path
         if fm.isExecutableFile(atPath: bundled) { return bundled }
-
-        let candidates = [
-            NSHomeDirectory() + "/.cargo/bin/vitals",
-            "/opt/homebrew/bin/vitals",
-            "/usr/local/bin/vitals",
-        ]
-        return candidates.first { fm.isExecutableFile(atPath: $0) }
+        for c in [NSHomeDirectory() + "/.cargo/bin/vitals", "/opt/homebrew/bin/vitals", "/usr/local/bin/vitals"] {
+            if fm.isExecutableFile(atPath: c) { return c }
+        }
+        return nil
     }
 
     var menuBarText: String {
-        guard let snap = snapshot else {
-            return "Vitals"
-        }
+        guard let snap = snapshot else { return "Vitals" }
         switch displayMode {
         case .iconOnly:
             return ""
         case .compact:
-            let temp = Fmt.temp(snap.cpu.temp_c)
-            let ram = Fmt.bytesGB(snap.ram.used_bytes)
-            return "\(temp) · \(ram)"
+            return "\(Fmt.temp(snap.cpu.temp_c)) · \(Fmt.bytesGB(snap.ram.used_bytes))"
         case .thermal:
-            let temp = Fmt.temp(snap.cpu.temp_c)
-            let rpm = Int((snap.fan?.fans.first?.rpm ?? 0).rounded())
-            return "\(temp) · \(rpm) RPM"
+            let rpm = String(format: "%.1f", snap.fan?.fans.first?.rpm ?? 0)
+            return "\(Fmt.temp(snap.cpu.temp_c)) · \(rpm) RPM"
         case .detailed:
-            let cpu = String(format: "%.0f%%", snap.cpu.totalPct)
-            let temp = Fmt.temp(snap.cpu.temp_c)
-            let ram = Fmt.bytesGB(snap.ram.used_bytes)
-            let dn = Fmt.rate(snap.net.down_bytes_per_sec)
-            let up = Fmt.rate(snap.net.up_bytes_per_sec)
-            return "CPU \(cpu) \(temp) · \(ram) · ↓\(dn) ↑\(up)"
+            let cpu = String(format: "%.1f%%", snap.cpu.totalPct)
+            return "CPU \(cpu) \(Fmt.temp(snap.cpu.temp_c)) · \(Fmt.bytesGB(snap.ram.used_bytes)) · ↓\(Fmt.rate(snap.net.down_bytes_per_sec)) ↑\(Fmt.rate(snap.net.up_bytes_per_sec))"
         }
     }
 
-    var topGroupedProcesses: [GroupedProcess] {
-        Array(filteredGroupedProcesses(query: "").prefix(5))
+    func filteredGroupedProcesses(query: String, sortByCpu: Bool) -> [GroupedProcess] {
+        Self.groupProcesses(cachedProcesses, query: query, sortByCpu: sortByCpu)
     }
 
-    func filteredGroupedProcesses(query: String, sortByCpu: Bool = false) -> [GroupedProcess] {
-        guard let procs = snapshot?.top_processes else { return [] }
+    private static func groupProcesses(_ procs: [ProcessItem], query: String, sortByCpu: Bool) -> [GroupedProcess] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered: [ProcessItem]
-        if q.isEmpty {
-            filtered = procs
-        } else {
-            filtered = procs.filter { p in
-                p.name.lowercased().contains(q)
-                    || p.app_group.lowercased().contains(q)
-                    || String(p.pid).contains(q)
-            }
+        let filtered = q.isEmpty ? procs : procs.filter {
+            $0.name.lowercased().contains(q)
+                || $0.app_group.lowercased().contains(q)
+                || String($0.pid).contains(q)
         }
         var buckets: [String: (UInt64, Double, [ProcessItem])] = [:]
         for p in filtered {
@@ -251,70 +228,58 @@ final class MonitorService: ObservableObject {
             cur.2.append(p)
             buckets[key] = cur
         }
-        return buckets
-            .map { key, val in
-                let sortedKids = val.2.sorted {
-                    sortByCpu ? ($0.cpu_pct != $1.cpu_pct ? $0.cpu_pct > $1.cpu_pct : $0.phys_footprint > $1.phys_footprint) : ($0.phys_footprint > $1.phys_footprint)
-                }
-                return GroupedProcess(name: key, bytes: val.0, cpuPct: val.1, count: val.2.count, children: sortedKids)
+        return buckets.map { key, val in
+            let kids = val.2.sorted {
+                sortByCpu ? ($0.cpu_pct != $1.cpu_pct ? $0.cpu_pct > $1.cpu_pct : $0.phys_footprint > $1.phys_footprint) : ($0.phys_footprint > $1.phys_footprint)
             }
-            .sorted {
-                if sortByCpu && $0.cpuPct != $1.cpuPct {
-                    return $0.cpuPct > $1.cpuPct
-                }
-                return $0.bytes > $1.bytes
-            }
+            return GroupedProcess(name: key, bytes: val.0, cpuPct: val.1, count: val.2.count, children: kids)
+        }.sorted {
+            if sortByCpu && $0.cpuPct != $1.cpuPct { return $0.cpuPct > $1.cpuPct }
+            return $0.bytes > $1.bytes
+        }
     }
 
-    // MARK: - Zero-Fork Persistent NDJSON Streaming
-
     func startStreaming() {
-        fallbackTimer?.invalidate()
-        fallbackTimer = nil
         guard let path = vitalsPath else {
             worker.stop()
             errorMessage = useChinese ? "未找到 vitals 二进制文件" : "vitals binary not found"
+            onUpdate?()
             return
         }
-
+        let includeProcs = popoverOpen
+        currentIncludesProcs = includeProcs
         let intervalMs = max(250, Int((refreshInterval * 1000.0).rounded()))
         let (gen, proc, outPipe) = worker.begin()
         proc.executableURL = URL(fileURLWithPath: path)
-        proc.arguments = ["--stream", "--interval", "\(intervalMs)"]
+        var args = ["--stream", "--interval", "\(intervalMs)"]
+        if !includeProcs {
+            args.append("--no-procs")
+        }
+        proc.arguments = args
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
         proc.qualityOfService = .utility
 
         let box = worker
-        let decoder = JSONDecoder()
-
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                // EOF — worker terminated
-                handle.readabilityHandler = nil
-                return
-            }
-            let lines = box.appendAndExtractLines(data, gen: gen)
-            guard !lines.isEmpty, let latestLine = lines.last else { return }
-            guard let snap = try? decoder.decode(VitalsSnapshot.self, from: latestLine) else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.worker.isCurrent(gen) else { return }
-                self.applySnapshot(snap)
+            autoreleasepool {
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    return
+                }
+                guard let line = box.appendAndExtractLatestLine(data, gen: gen) else { return }
+                let decoder = JSONDecoder()
+                guard let snap = try? decoder.decode(VitalsSnapshot.self, from: line) else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.worker.isCurrent(gen) else { return }
+                    self.applySnapshot(snap)
+                }
             }
         }
 
-        proc.terminationHandler = { [weak self] finished in
+        proc.terminationHandler = { _ in
             outPipe.fileHandleForReading.readabilityHandler = nil
-            Task { @MainActor [weak self] in
-                guard let self, self.worker.isCurrent(gen) else { return }
-                if finished.terminationStatus != 0 {
-                    // Older external `vitals` without `--stream`: degrade gracefully to one-shot polling
-                    self.startFallbackPolling()
-                } else {
-                    self.errorMessage = nil
-                }
-            }
         }
 
         do {
@@ -323,127 +288,85 @@ final class MonitorService: ObservableObject {
         } catch {
             outPipe.fileHandleForReading.readabilityHandler = nil
             errorMessage = error.localizedDescription
-            startFallbackPolling()
+            onUpdate?()
         }
     }
 
     func refreshNow() {
-        // Restarting stream gives immediate fresh reading; or run one-shot if fallback mode is active
-        if fallbackTimer != nil {
-            pollOnceFallback()
-        } else {
-            isRefreshing = true
-            startStreaming()
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 350_000_000)
-                self?.isRefreshing = false
-            }
-        }
-    }
-
-    private func startFallbackPolling() {
-        fallbackTimer?.invalidate()
-        pollOnceFallback()
-        fallbackTimer = Timer.scheduledTimer(withTimeInterval: max(1.0, refreshInterval), repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.pollOnceFallback()
-            }
-        }
-    }
-
-    private func pollOnceFallback() {
-        guard !inFlightFallback, let path = vitalsPath else { return }
-        inFlightFallback = true
-        isRefreshing = true
-        Task { [weak self] in
-            let result = await Task.detached(priority: .utility) {
-                Self.fetchSnapshotOnce(binaryPath: path)
-            }.value
-            guard let self else { return }
-            self.inFlightFallback = false
-            self.isRefreshing = false
-            switch result {
-            case .success(let snap):
-                self.applySnapshot(snap)
-            case .failure(let err):
-                self.errorMessage = err.localizedDescription
-            }
-        }
+        startStreaming()
     }
 
     private func applySnapshot(_ snap: VitalsSnapshot) {
-        self.errorMessage = nil
-        self.isRefreshing = false
-        self.snapshot = snap
-        self.push(&self.cpuHistory, snap.cpu.totalPct)
-        if let cores = snap.cpu.per_core_pct {
-            if self.perCoreHistory.count != cores.count {
-                self.perCoreHistory = Array(repeating: [], count: cores.count)
-            }
-            for (idx, pct) in cores.enumerated() {
-                self.push(&self.perCoreHistory[idx], pct)
+        errorMessage = nil
+        snapshot = snap
+        if currentIncludesProcs, let procs = snap.top_processes {
+            cachedProcesses = procs
+            let top5 = Array(Self.groupProcesses(procs, query: "", sortByCpu: false).prefix(5))
+            lastTop5 = top5
+            let compact = top5.map { CachedTopApp(name: $0.name, bytes: $0.bytes, cpuPct: $0.cpuPct, count: $0.count) }
+            if let encoded = try? JSONEncoder().encode(compact) {
+                UserDefaults.standard.set(encoded, forKey: Self.lastTop5DefaultsKey)
             }
         }
-        self.push(&self.gpuHistory, snap.gpu.device_pct)
-        self.push(&self.gpuRenderHistory, snap.gpu.render_pct)
-        self.push(&self.gpuTilerHistory, snap.gpu.tiler_pct)
-        self.push(&self.ramHistory, snap.ram.usedFraction * 100.0)
-        self.push(&self.powerHistory, snap.system_power_watts ?? snap.cpu.power_watts ?? 0)
-        self.push(&self.netDownHistory, snap.net.down_bytes_per_sec / 1024.0)
-        self.push(&self.netUpHistory, snap.net.up_bytes_per_sec / 1024.0)
-        self.push(&self.diskReadHistory, snap.disk.read_bytes_per_sec / 1_048_576.0)
-        self.push(&self.diskWriteHistory, snap.disk.write_bytes_per_sec / 1_048_576.0)
+        push(&cpuHistory, Float(snap.cpu.totalPct))
+        if popoverOpen {
+            if let cores = snap.cpu.per_core_pct {
+                if perCoreHistory.count != cores.count {
+                    perCoreHistory = Array(repeating: [], count: cores.count)
+                }
+                for (idx, pct) in cores.enumerated() {
+                    push(&perCoreHistory[idx], Float(pct))
+                }
+            }
+        }
+        push(&gpuHistory, Float(snap.gpu.device_pct))
+        push(&gpuRenderHistory, Float(snap.gpu.render_pct))
+        push(&gpuTilerHistory, Float(snap.gpu.tiler_pct))
+        push(&ramHistory, Float(snap.ram.usedFraction * 100.0))
+        push(&powerHistory, Float(snap.system_power_watts ?? snap.cpu.power_watts ?? 0))
+        push(&netDownHistory, Float(snap.net.down_bytes_per_sec / 1024.0))
+        push(&netUpHistory, Float(snap.net.up_bytes_per_sec / 1024.0))
+        push(&diskReadHistory, Float((snap.disk.internal_read_bytes_per_sec ?? snap.disk.read_bytes_per_sec) / 1_048_576.0))
+        push(&diskWriteHistory, Float((snap.disk.internal_write_bytes_per_sec ?? snap.disk.write_bytes_per_sec) / 1_048_576.0))
+        push(&extReadHistory, Float((snap.disk.external_read_bytes_per_sec ?? 0) / 1_048_576.0))
+        push(&extWriteHistory, Float((snap.disk.external_write_bytes_per_sec ?? 0) / 1_048_576.0))
+        onUpdate?()
     }
 
-    private func push(_ arr: inout [Double], _ value: Double) {
+    private func push(_ arr: inout [Float], _ value: Float) {
         arr.append(value)
         if arr.count > maxHistory {
             arr.removeFirst(arr.count - maxHistory)
         }
     }
 
-    private nonisolated static func fetchSnapshotOnce(binaryPath: String) -> Result<VitalsSnapshot, Error> {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: binaryPath)
-        proc.arguments = ["--json"]
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-        do {
-            try proc.run()
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0 else {
-                let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(proc.terminationStatus)"
-                return .failure(NSError(domain: "VitalsMenu", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: msg]))
-            }
-            let snap = try JSONDecoder().decode(VitalsSnapshot.self, from: data)
-            return .success(snap)
-        } catch {
-            return .failure(error)
-        }
-    }
-
     func openInTerminal(commandArgs: String = "") {
         guard let path = vitalsPath else { return }
-        let escaped = path.replacingOccurrences(of: "\"", with: "\\\"")
         let suffix = commandArgs.isEmpty ? "" : " \(commandArgs)"
-        let script = """
-        tell application "Terminal"
-            activate
-            do script "\\"\(escaped)\\"\(suffix)"
-        end tell
-        """
-        if let apple = NSAppleScript(source: script) {
-            var err: NSDictionary?
-            apple.executeAndReturnError(&err)
+        let scriptPath = "/tmp/vitals-launch.command"
+        let escaped = path.replacingOccurrences(of: "'", with: "'\\''")
+        let body = "#!/bin/sh\nexec '\(escaped)'\(suffix)\n"
+        do {
+            try body.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
+        } catch {
+            return
         }
-    }
-
-    func revealVitalsInFinder() {
-        guard let path = vitalsPath else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        let scriptURL = URL(fileURLWithPath: scriptPath)
+        let ws = NSWorkspace.shared
+        // Prefer user's iTerm2 if installed; otherwise fall back to macOS Terminal.app.
+        // Using a .command file via NSWorkspace avoids AppleScript TCC (-1743) blocks completely.
+        let candidates = [
+            "/Applications/iTerm.app",
+            "/System/Applications/Utilities/Terminal.app",
+        ]
+        for appPath in candidates where FileManager.default.fileExists(atPath: appPath) {
+            let appURL = URL(fileURLWithPath: appPath)
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            ws.open([scriptURL], withApplicationAt: appURL, configuration: cfg) { _, _ in }
+            return
+        }
+        ws.open(scriptURL)
     }
 }

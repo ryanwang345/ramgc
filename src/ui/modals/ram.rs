@@ -412,6 +412,7 @@ pub fn render_ram_modal(
                 ActionButton { key: "[/]", label: "搜索", key_color: theme.blue, action: UiAction::RamStartFilter },
                 ActionButton { key: "[Spc]", label: "勾选", key_color: theme.green, action: UiAction::RamToggleCheck },
                 ActionButton { key: "[R]", label: "全复", key_color: theme.teal, action: UiAction::RamResumeAll },
+                ActionButton { key: "[c]", label: "缓存", key_color: theme.green, action: UiAction::RamPurgeCache },
                 ActionButton { key: "[Esc]", label: "返回", key_color: theme.blue, action: UiAction::CloseModal },
             ]
         } else {
@@ -426,6 +427,7 @@ pub fn render_ram_modal(
                 ActionButton { key: "[z]", label: "休眠", key_color: theme.blue, action: UiAction::RamFreeze },
                 ActionButton { key: "[r]", label: "恢复", key_color: theme.teal, action: UiAction::RamResume },
                 ActionButton { key: "[R]", label: "全恢复", key_color: theme.teal, action: UiAction::RamResumeAll },
+                ActionButton { key: "[c]", label: "清缓存", key_color: theme.green, action: UiAction::RamPurgeCache },
                 ActionButton { key: "[s]", label: "排序", key_color: theme.blue, action: UiAction::RamToggleSort },
                 ActionButton { key: "[/]", label: "搜索", key_color: theme.blue, action: UiAction::RamStartFilter },
                 ActionButton { key: "[Esc]", label: "返回", key_color: theme.blue, action: UiAction::CloseModal },
@@ -445,6 +447,7 @@ pub fn render_ram_modal(
             ActionButton { key: "[/]", label: "Filter", key_color: theme.blue, action: UiAction::RamStartFilter },
             ActionButton { key: "[Spc]", label: "Check", key_color: theme.green, action: UiAction::RamToggleCheck },
             ActionButton { key: "[R]", label: "ResAll", key_color: theme.teal, action: UiAction::RamResumeAll },
+            ActionButton { key: "[c]", label: "Purge", key_color: theme.green, action: UiAction::RamPurgeCache },
             ActionButton { key: "[Esc]", label: "Back", key_color: theme.blue, action: UiAction::CloseModal },
         ]
     } else {
@@ -459,6 +462,7 @@ pub fn render_ram_modal(
             ActionButton { key: "[z]", label: "Freeze", key_color: theme.blue, action: UiAction::RamFreeze },
             ActionButton { key: "[r]", label: "Resume", key_color: theme.teal, action: UiAction::RamResume },
             ActionButton { key: "[R]", label: "ResAll", key_color: theme.teal, action: UiAction::RamResumeAll },
+            ActionButton { key: "[c]", label: "Purge", key_color: theme.green, action: UiAction::RamPurgeCache },
             ActionButton { key: "[s]", label: "Sort", key_color: theme.blue, action: UiAction::RamToggleSort },
             ActionButton { key: "[/]", label: "Filter", key_color: theme.blue, action: UiAction::RamStartFilter },
             ActionButton { key: "[Esc]", label: "Close", key_color: theme.blue, action: UiAction::CloseModal },

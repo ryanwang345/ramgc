@@ -166,7 +166,7 @@ pub(super) fn render_gpu_card(
         .constraints([
             Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(3),
+            Constraint::Length(1),
         ])
         .split(inner);
 
@@ -229,9 +229,10 @@ pub(super) fn render_gpu_card(
         gpu_right_w,
     );
 
+    let total_only: Vec<(f32, f32, f32)> = data.iter().map(|&(d, _, _)| (d, 0.0, 0.0)).collect();
     f.render_widget(
         StackedAreaChart {
-            data: &data,
+            data: &total_only,
             colors: [theme.blue, theme.red, theme.teal],
             bg: theme.chart_bg,
             gridline: theme.gridline,
@@ -239,23 +240,8 @@ pub(super) fn render_gpu_card(
         chunks[1],
     );
 
-    let legend_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(chunks[2]);
-
-    let (l_d, l_r, l_t) = if lang.is_zh() {
-        ("总负载", "画面与AI渲染", "几何图形")
-    } else {
-        ("Device", "Render", "Tiler")
-    };
-    render_legend_row(f, legend_rows[0], theme.blue, l_d, snap.gpu.device_pct, theme);
-    render_legend_row(f, legend_rows[1], theme.red, l_r, snap.gpu.render_pct, theme);
-    render_legend_row(f, legend_rows[2], theme.teal, l_t, snap.gpu.tiler_pct, theme);
+    let l_d = if lang.is_zh() { "总负载" } else { "Device" };
+    render_legend_row(f, chunks[2], theme.blue, l_d, snap.gpu.device_pct, theme);
 }
 
 pub(super) fn render_disk_card(

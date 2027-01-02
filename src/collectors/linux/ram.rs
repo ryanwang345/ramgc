@@ -401,6 +401,17 @@ impl RamCollector {
     }
 }
 
+pub fn purge_memory_cache() -> crate::collectors::CachePurgeOutcome {
+    crate::collectors::CachePurgeOutcome {
+        ok: false,
+        cache_before_bytes: 0,
+        cache_after_bytes: 0,
+        used_before_bytes: 0,
+        used_after_bytes: 0,
+        error: Some("One-click purge uses macOS /usr/sbin/purge (on Linux use `sync; sudo sysctl vm.drop_caches=3`)".to_string()),
+    }
+}
+
 pub fn inspect_process(pid: i32) -> ProcessInspectInfo {
     let base = format!("/proc/{}", pid);
     let exe_path = fs::read_link(format!("{}/exe", base))

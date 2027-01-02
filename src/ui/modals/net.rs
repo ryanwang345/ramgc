@@ -4581,7 +4581,27 @@ fn render_nvme_health_card(
     };
 
     let mut lines: Vec<Line> = Vec::new();
-    let max_h = inner.height as usize;
+    let side_by_side =
+        !narrow && inner.width >= 90 && inner.height >= 5 && !specs.power_states.is_empty();
+    let (info_area, sep_area, side_ps_area) = if side_by_side {
+        let ps_w = if inner.width >= 104 {
+            51
+        } else {
+            49
+        };
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(38),
+                Constraint::Length(3),
+                Constraint::Length(ps_w),
+            ])
+            .split(inner);
+        (cols[0], Some(cols[1]), Some(cols[2]))
+    } else {
+        (inner, None, None)
+    };
+    let max_h = info_area.height as usize;
     let lw: u16 = if narrow { 5 } else { 7 };
 
     if narrow {
@@ -4640,7 +4660,8 @@ fn render_nvme_health_card(
         // Clean aligned key-value rows (zero crowding or truncation on wide & medium screens)
         let status_color = if cw_val != 0 { theme.red } else { theme.green };
         let err_color = if merr > 0 || el > 0 { theme.red } else { theme.green };
-        let spacious_nv = inner.height >= 14;
+        let spacious_nv = !side_by_side && inner.height >= 14;
+        let show_fw = side_by_side || spacious_nv;
 
         lines.push(Line::from(vec![
             Span::styled(if zh { "状态 " } else { "Status " }, Style::default().fg(theme.text_muted)),
@@ -4651,7 +4672,7 @@ fn render_nvme_health_card(
                 Style::default().fg(theme.teal),
             ),
         ]));
-        if spacious_nv && lines.len() < max_h {
+        if show_fw && lines.len() < max_h {
             lines.push(kv_row(
                 if zh { "固件规格" } else { "Firmware" },
                 lw + 2,
@@ -4661,7 +4682,7 @@ fn render_nvme_health_card(
                     format!("{} · MaxXfer {}", fw_slots_str, xfer_str)
                 },
                 Style::default().fg(theme.text_muted),
-                inner.width,
+                info_area.width,
                 theme,
             ));
         }
@@ -4675,7 +4696,7 @@ fn render_nvme_health_card(
                     format!("Spare {} (Min {}) · Used {}", sp, st, used)
                 },
                 Style::default().fg(theme.text_primary),
-                inner.width,
+                info_area.width,
                 theme,
             ));
         }
@@ -4689,28 +4710,32 @@ fn render_nvme_health_card(
                     format!("Warn/Crit {} · OverTemp {}/{}m", thr_str, wt, ct)
                 },
                 Style::default().fg(theme.text_primary),
-                inner.width,
+                info_area.width,
                 theme,
             ));
         }
         let mut extra_ps_h: u16 = 0;
-        let has_ps_compact = !specs.power_states.is_empty() && inner.height >= 5;
-        if inner.height >= 6 {
+        let has_ps_compact = !side_by_side && !specs.power_states.is_empty() && inner.height >= 5;
+        if lines.len() < max_h && (side_by_side || inner.height >= 6) {
             lines.push(kv_row(
                 if zh { "使用统计" } else { "Activity" },
                 lw + 2,
                 if zh {
-                    format!("通电 {}h · 开关 {}次 · 异常断电 {} · 忙碌 {}分", poh, cyc, unsf, busy)
+                    if info_area.width >= 54 {
+                        format!("通电 {}h · 开关 {}次 · 异常断电 {} · 忙碌 {}分", poh, cyc, unsf, busy)
+                    } else {
+                        format!("通电 {}h · 开关 {}次 · 异常断电 {}", poh, cyc, unsf)
+                    }
                 } else {
                     format!("POH {}h · Cyc {} · Unsafe {} · Busy {}m", poh, cyc, unsf, busy)
                 },
                 Style::default().fg(theme.text_muted),
-                inner.width,
+                info_area.width,
                 theme,
             ));
         }
         if lines.len() < max_h {
-            lines.push(Line::from(vec![
+            let mut err_spans = vec![
                 Span::styled(
                     format!("{} ", pad_display_right(if zh { "错误计数" } else { "Errors" }, lw + 2)),
                     Style::default().fg(theme.text_muted),
@@ -4719,22 +4744,40 @@ fn render_nvme_health_card(
                 Span::styled(merr.to_string(), Style::default().fg(err_color).add_modifier(Modifier::BOLD)),
                 Span::styled(if zh { "  ·  日志错 " } else { "  ·  ErrLog " }, Style::default().fg(theme.text_muted)),
                 Span::styled(el.to_string(), Style::default().fg(err_color).add_modifier(Modifier::BOLD)),
-            ]));
+            ];
+            if zh && info_area.width < 54 {
+                err_spans.push(Span::styled(
+                    format!("  ·  忙碌 {}分", busy),
+                    Style::default().fg(theme.text_muted),
+                ));
+            }
+            lines.push(Line::from(err_spans));
         }
-        if !zh && lines.len() < max_h && inner.height >= 10 {
-            let hr = mon.smart.host_read_cmds.map(format_with_commas).unwrap_or_else(|| "-".into());
-            let hw = mon.smart.host_write_cmds.map(format_with_commas).unwrap_or_else(|| "-".into());
-            let mut extra = vec![format!("HostCmd R:{} / W:{}", hr, hw)];
+        if lines.len() < max_h && (side_by_side || inner.height >= 10) {
+            let mut extra = Vec::new();
             if let Some(oui) = specs.ieee_oui {
                 extra.push(format!("OUI 0x{:06x}", oui));
             }
             if let Some(cid) = specs.controller_id {
-                extra.push(format!("CtrlID {}", cid));
+                extra.push(if zh {
+                    format!("主控 {}", cid)
+                } else {
+                    format!("CtrlID {}", cid)
+                });
             }
             if let Some(ns) = specs.num_namespaces {
                 extra.push(format!("NS {}", ns));
             }
-            lines.push(kv_row("Identify", lw + 2, extra.join(" · "), Style::default().fg(theme.text_muted), inner.width, theme));
+            if !extra.is_empty() {
+                lines.push(kv_row(
+                    if zh { "主控标识" } else { "Identify" },
+                    lw + 2,
+                    extra.join(" · "),
+                    Style::default().fg(theme.text_muted),
+                    info_area.width,
+                    theme,
+                ));
+            }
         }
         if spacious_nv && lines.len() < max_h && !specs.power_states.is_empty() {
             lines.push(Line::from(""));
@@ -4747,20 +4790,43 @@ fn render_nvme_health_card(
     }
 
     let used_h = lines.len() as u16;
-    f.render_widget(Paragraph::new(lines), Rect { x: inner.x, y: inner.y, width: inner.width, height: used_h.min(inner.height) });
+    f.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            x: info_area.x,
+            y: info_area.y,
+            width: info_area.width,
+            height: used_h.min(info_area.height),
+        },
+    );
 
-    // Supported Power States sub-table
-    let rem_h = inner.height.saturating_sub(used_h);
+    // Draw subtle vertical divider when rendering side-by-side
+    if let Some(sep) = sep_area {
+        let sep_lines: Vec<Line> = (0..sep.height)
+            .map(|_| Line::from(Span::styled(" │ ", Style::default().fg(theme.border))))
+            .collect();
+        f.render_widget(Paragraph::new(sep_lines), sep);
+    }
+
+    // Supported Power States sub-table (right column when wide, stacked below when narrow)
+    let ps_area = if let Some(right) = side_ps_area {
+        right
+    } else {
+        let rem_h = inner.height.saturating_sub(used_h);
+        if specs.power_states.is_empty() || rem_h < 2 {
+            return;
+        }
+        Rect {
+            x: inner.x,
+            y: inner.y + used_h,
+            width: inner.width,
+            height: rem_h,
+        }
+    };
+    let rem_h = ps_area.height;
     if specs.power_states.is_empty() || rem_h < 2 {
         return;
     }
-
-    let ps_area = Rect {
-        x: inner.x,
-        y: inner.y + used_h,
-        width: inner.width,
-        height: rem_h,
-    };
 
     if narrow || rem_h < 4 {
         // Ultra-compact inline power-state lines so watts stay visible even in short/narrow panes
@@ -4791,8 +4857,8 @@ fn render_nvme_health_card(
         }
         f.render_widget(Paragraph::new(plines), ps_area);
     } else {
-        // Crisp aligned Power States mini-table with optional divider
-        let has_sep = ps_area.height >= specs.power_states.len() as u16 + 3;
+        // Crisp aligned Power States mini-table with optional divider (skip horizontal divider when side-by-side)
+        let has_sep = !side_by_side && ps_area.height >= specs.power_states.len() as u16 + 3;
         let tbl_top = if has_sep {
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -4809,7 +4875,11 @@ fn render_nvme_health_card(
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 if zh {
-                    "功耗档位（工作=可读写 · 休眠=省电待机）"
+                    if ps_area.width >= 40 {
+                        "功耗档位（工作=可读写 · 休眠=省电待机）"
+                    } else {
+                        "功耗档位（工作/休眠）"
+                    }
                 } else {
                     "Power States (+ Active · - Sleep)"
                 },
@@ -4820,7 +4890,7 @@ fn render_nvme_health_card(
         let tbl_y = hdr_y + 1;
         let tbl_h = ps_area.y + ps_area.height - tbl_y;
         if tbl_h >= 2 {
-            let show_lat = ps_area.width >= 48;
+            let show_lat = ps_area.width >= 47;
             let header = if show_lat {
                 Row::new(if zh {
                     vec!["档位", "状态", "峰值", "活跃", "待机", "进入", "唤醒"]
@@ -4876,10 +4946,10 @@ fn render_nvme_health_card(
                     [
                         Constraint::Length(4),
                         Constraint::Length(4),
-                        Constraint::Length(8),
-                        Constraint::Length(8),
-                        Constraint::Length(8),
                         Constraint::Length(7),
+                        Constraint::Length(6),
+                        Constraint::Length(7),
+                        Constraint::Length(6),
                         Constraint::Min(7),
                     ],
                 )
@@ -4889,8 +4959,8 @@ fn render_nvme_health_card(
                     [
                         Constraint::Length(4),
                         Constraint::Length(4),
-                        Constraint::Length(8),
-                        Constraint::Length(8),
+                        Constraint::Length(7),
+                        Constraint::Length(6),
                         Constraint::Min(7),
                     ],
                 )
@@ -5609,12 +5679,24 @@ fn render_io_drive_layout_view(
                 rows,
                 [
                     Constraint::Length(10),
-                    Constraint::Length(18),
+                    Constraint::Length(20),
                     Constraint::Length(20),
                     Constraint::Length(12),
                     Constraint::Length(13),
                     Constraint::Length(17),
                     Constraint::Min(15),
+                ],
+            )
+        } else if ti.width >= 82 {
+            Table::new(
+                rows,
+                [
+                    Constraint::Length(10),
+                    Constraint::Length(20),
+                    Constraint::Length(12),
+                    Constraint::Length(10),
+                    Constraint::Length(14),
+                    Constraint::Min(12),
                 ],
             )
         } else {
@@ -5697,7 +5779,13 @@ fn render_io_drive_layout_view(
                 6.min(lower.height.saturating_sub(6))
             } else {
                 let ps_n = mon.nvme_specs.as_ref().map(|s| s.power_states.len() as u16).unwrap_or(0);
-                (ps_n + 8).min(lower.height.saturating_sub(6)).max(6)
+                // Side-by-side NVMe card fits ALL 5 power states in ps_n + 4 lines (border + header + table hdr + rows)!
+                let desired = if lower.width >= 94 {
+                    ps_n.max(6) + 4
+                } else {
+                    ps_n + 9
+                };
+                desired.min(lower.height.saturating_sub(5)).max(6)
             };
             constraints.push(Constraint::Length(nv_h));
             slots.push("nvme");

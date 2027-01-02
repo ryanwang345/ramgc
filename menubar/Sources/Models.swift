@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Root Snapshot (matches `vitals --json`)
+// MARK: - Root Snapshot (matches `vitals --json` / `vitals --stream`)
 
 struct VitalsSnapshot: Codable, Sendable {
     let os: OsInfo?
@@ -12,7 +12,7 @@ struct VitalsSnapshot: Codable, Sendable {
     let system_power_watts: Double?
     let fan: FanSection?
     let net: NetInfo
-    let top_processes: [ProcessItem]
+    let top_processes: [ProcessItem]?
     let listening_ports: [PortItem]?
 }
 
@@ -73,7 +73,13 @@ struct DiskInfo: Codable, Sendable {
     let total_bytes: UInt64
     let read_bytes_per_sec: Double
     let write_bytes_per_sec: Double
+    let internal_read_bytes_per_sec: Double?
+    let internal_write_bytes_per_sec: Double?
+    let external_read_bytes_per_sec: Double?
+    let external_write_bytes_per_sec: Double?
     let ssd_temp_c: Double?
+    let external_ssd_temp_c: Double?
+    let external_ssd_health_pct: Int?
     let ssd_power_watts: Double?
     let ssd_health_pct: Int?
     let ssd_tbw_tb: Double?
@@ -179,67 +185,65 @@ struct PortItem: Codable, Sendable, Identifiable {
 enum Fmt {
     static func bytesGB(_ bytes: UInt64) -> String {
         let gb = Double(bytes) / 1_073_741_824.0
-        if gb >= 100 { return String(format: "%.0fG", gb) }
         return String(format: "%.1fG", gb)
     }
 
     static func decimalStorage(_ bytes: UInt64) -> String {
         let tb = Double(bytes) / 1_000_000_000_000.0
-        if tb >= 1.0 { return String(format: "%.2fT", tb) }
+        if tb >= 1.0 { return String(format: "%.1fT", tb) }
         let gb = Double(bytes) / 1_000_000_000.0
-        if gb >= 100 { return String(format: "%.0fG", gb) }
         return String(format: "%.1fG", gb)
     }
 
     static func rate(_ bps: Double) -> String {
         if bps < 1024 { return String(format: "%.0fB", bps) }
         let kb = bps / 1024.0
-        if kb < 1024 { return String(format: "%.0fK", kb) }
+        if kb < 1024 { return String(format: "%.1fK", kb) }
         let mb = kb / 1024.0
         if mb < 1024 { return String(format: "%.1fM", mb) }
-        return String(format: "%.2fG", mb / 1024.0)
+        return String(format: "%.1fG", mb / 1024.0)
     }
 
     static func uptime(_ secs: UInt64, zh: Bool) -> String {
         let days = secs / 86_400
         let hrs = (secs % 86_400) / 3_600
         let mins = (secs % 3_600) / 60
-        if days > 0 {
-            return zh ? "\(days)天 \(hrs)时" : "\(days)d \(hrs)h"
-        }
-        if hrs > 0 {
-            return zh ? "\(hrs)时 \(mins)分" : "\(hrs)h \(mins)m"
-        }
+        if days > 0 { return zh ? "\(days)天 \(hrs)时" : "\(days)d \(hrs)h" }
+        if hrs > 0 { return zh ? "\(hrs)时 \(mins)分" : "\(hrs)h \(mins)m" }
         return zh ? "\(mins)分" : "\(mins)m"
     }
 
     static func temp(_ c: Double?) -> String {
         guard let c else { return "--°C" }
-        return String(format: "%.0f°C", c)
-    }
-
-    static func memMB(_ bytes: UInt64) -> String {
-        let mb = Double(bytes) / 1_048_576.0
-        if mb >= 1024 { return String(format: "%.2f GB", mb / 1024.0) }
-        return String(format: "%.1f MB", mb)
+        return String(format: "%.1f°C", c)
     }
 
     static func watts(_ w: Double?) -> String {
         guard let w else { return "--W" }
-        if w >= 10 { return String(format: "%.1fW", w) }
-        return String(format: "%.2fW", w)
+        return String(format: "%.1fW", w)
+    }
+
+    static func autoBytes(_ bytes: UInt64) -> String {
+        let kb = 1024.0
+        let mb = kb * 1024.0
+        let gb = mb * 1024.0
+        let tb = gb * 1024.0
+        let b = Double(bytes)
+        if b >= tb { return String(format: "%.2f TB", b / tb) }
+        if b >= gb { return String(format: "%.2f GB", b / gb) }
+        if b >= mb { return String(format: "%.2f MB", b / mb) }
+        if b >= kb { return String(format: "%.2f KB", b / kb) }
+        return "\(bytes) B"
     }
 }
 
-// MARK: - User Preferences
+// MARK: - Preferences
 
-enum BarDisplayMode: String, CaseIterable, Identifiable {
+enum BarDisplayMode: String, CaseIterable {
     case compact
     case detailed
     case thermal
     case iconOnly
-
-    var id: String { rawValue }
 
     func label(zh: Bool) -> String {
         switch (self, zh) {
@@ -247,10 +251,49 @@ enum BarDisplayMode: String, CaseIterable, Identifiable {
         case (.compact, false): return "Compact"
         case (.detailed, true): return "全能"
         case (.detailed, false): return "Full"
-        case (.thermal, true): return "温风"
-        case (.thermal, false): return "Temp"
+        case (.thermal, true): return "散热"
+        case (.thermal, false): return "Thermal"
         case (.iconOnly, true): return "仅图标"
         case (.iconOnly, false): return "Icon"
         }
     }
+}
+
+enum HudStyle: String, CaseIterable {
+    case strip
+    case card
+
+    func label(zh: Bool) -> String {
+        switch (self, zh) {
+        case (.strip, true): return "横条"
+        case (.strip, false): return "Strip"
+        case (.card, true): return "卡片"
+        case (.card, false): return "Card"
+        }
+    }
+}
+
+enum ActiveDetail: Equatable {
+    case overview
+    case cpu
+    case gpu
+    case ram
+    case fanPower
+    case ioNet
+    case processes
+}
+
+struct GroupedProcess {
+    let name: String
+    let bytes: UInt64
+    let cpuPct: Double
+    let count: Int
+    let children: [ProcessItem]
+}
+
+struct CachedTopApp: Codable, Sendable {
+    let name: String
+    let bytes: UInt64
+    let cpuPct: Double
+    let count: Int
 }

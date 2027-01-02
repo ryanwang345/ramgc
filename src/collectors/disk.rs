@@ -1,6 +1,6 @@
 use crate::collectors::iokit::{
     cf_dict_get_bytes, cf_dict_get_i64, cf_dict_get_string, cf_dict_get_subdict,
-    for_each_service_entry, for_each_service_properties,
+    for_each_service_entry, get_parent_service, io_registry_entry_t, read_entry_properties,
 };
 use crate::collectors::io_devices::read_nvme_smart_via_plugin;
 use crate::state::{DevJunkEntry, DiskMetrics, VolumeInfo};
@@ -8,17 +8,26 @@ use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOObjectRelease(object: io_registry_entry_t) -> i32;
+}
+
 #[derive(Default, Clone)]
 struct SsdHealth {
     temp_c: Option<f32>,
     health_pct: Option<u8>,
     tbw_tb: Option<f64>,
     smart_status: Option<String>,
+    ext_temp_c: Option<f32>,
+    ext_health_pct: Option<u8>,
 }
 
 pub struct DiskCollector {
-    prev_read: Option<u64>,
-    prev_write: Option<u64>,
+    prev_int_read: Option<u64>,
+    prev_int_write: Option<u64>,
+    prev_ext_read: Option<u64>,
+    prev_ext_write: Option<u64>,
     prev_time: Instant,
     volume_name: String,
     cached_health: SsdHealth,
@@ -28,11 +37,13 @@ pub struct DiskCollector {
 
 impl DiskCollector {
     pub fn new() -> Self {
-        let (r, w) = read_total_disk_io_bytes();
+        let (ir, iw, er, ew) = read_split_disk_io_bytes();
         let volume_name = detect_root_volume_name();
         Self {
-            prev_read: Some(r),
-            prev_write: Some(w),
+            prev_int_read: Some(ir),
+            prev_int_write: Some(iw),
+            prev_ext_read: Some(er),
+            prev_ext_write: Some(ew),
             prev_time: Instant::now(),
             volume_name,
             cached_health: SsdHealth::default(),
@@ -47,21 +58,31 @@ impl DiskCollector {
         ssd_power_watts: Option<f32>,
     ) -> DiskMetrics {
         let (used_bytes, total_bytes) = read_disk_capacity();
-        let (cur_read, cur_write) = read_total_disk_io_bytes();
+        let (cur_ir, cur_iw, cur_er, cur_ew) = read_split_disk_io_bytes();
         let now = Instant::now();
         let elapsed = now.duration_since(self.prev_time).as_secs_f64().max(0.05);
 
-        let read_bps = match self.prev_read {
-            Some(pr) => cur_read.saturating_sub(pr) as f64 / elapsed,
-            None => 0.0,
-        };
-        let write_bps = match self.prev_write {
-            Some(pw) => cur_write.saturating_sub(pw) as f64 / elapsed,
-            None => 0.0,
-        };
+        let int_read_bps = self
+            .prev_int_read
+            .map(|p| cur_ir.saturating_sub(p) as f64 / elapsed)
+            .unwrap_or(0.0);
+        let int_write_bps = self
+            .prev_int_write
+            .map(|p| cur_iw.saturating_sub(p) as f64 / elapsed)
+            .unwrap_or(0.0);
+        let ext_read_bps = self
+            .prev_ext_read
+            .map(|p| cur_er.saturating_sub(p) as f64 / elapsed)
+            .unwrap_or(0.0);
+        let ext_write_bps = self
+            .prev_ext_write
+            .map(|p| cur_ew.saturating_sub(p) as f64 / elapsed)
+            .unwrap_or(0.0);
 
-        self.prev_read = Some(cur_read);
-        self.prev_write = Some(cur_write);
+        self.prev_int_read = Some(cur_ir);
+        self.prev_int_write = Some(cur_iw);
+        self.prev_ext_read = Some(cur_er);
+        self.prev_ext_write = Some(cur_ew);
         self.prev_time = now;
 
         // Refresh SSD temperature, SMART health & mounted volume list every 5 seconds
@@ -81,9 +102,15 @@ impl DiskCollector {
             volume_name: self.volume_name.clone(),
             used_bytes,
             total_bytes,
-            read_bytes_per_sec: read_bps,
-            write_bytes_per_sec: write_bps,
+            read_bytes_per_sec: int_read_bps + ext_read_bps,
+            write_bytes_per_sec: int_write_bps + ext_write_bps,
+            internal_read_bytes_per_sec: int_read_bps,
+            internal_write_bytes_per_sec: int_write_bps,
+            external_read_bytes_per_sec: ext_read_bps,
+            external_write_bytes_per_sec: ext_write_bps,
             ssd_temp_c: self.cached_health.temp_c,
+            external_ssd_temp_c: self.cached_health.ext_temp_c,
+            external_ssd_health_pct: self.cached_health.ext_health_pct,
             ssd_power_watts,
             ssd_health_pct: self.cached_health.health_pct,
             ssd_tbw_tb: self.cached_health.tbw_tb,
@@ -97,58 +124,87 @@ fn read_ssd_health(iohid_ssd_temp: Option<f32>) -> SsdHealth {
     let mut h = SsdHealth::default();
 
     // 1. Check NVMe / BlockStorageDevice registry properties + official NVMeSMARTLib plugin
+    //    separately for internal and external drives.
     for class_name in ["IOBlockStorageDevice", "IONVMeBlockStorageDevice", "AppleANS3NVMeController"]
     {
         for_each_service_entry(class_name, |entry, dict| {
-            if h.smart_status.is_none() {
-                if let Some(s) = cf_dict_get_string(dict, "SMART Status") {
-                    h.smart_status = Some(s);
-                } else if cf_dict_get_i64(dict, "NVMe SMART Capable").is_some() {
-                    h.smart_status = Some("Verified".to_string());
-                }
-            }
-            if h.health_pct.is_none() {
-                if let Some(blob) = cf_dict_get_bytes(dict, "NVMeSMARTData") {
-                    if blob.len() >= 64 {
-                        let temp_k = u16::from_le_bytes([blob[1], blob[2]]);
-                        if temp_k > 273 && temp_k < 400 {
-                            h.temp_c = Some((temp_k as f32) - 273.15);
-                        }
-                        h.health_pct = Some(100u8.saturating_sub(blob[5]));
-                        let mut raw_16 = [0u8; 16];
-                        raw_16.copy_from_slice(&blob[48..64]);
-                        let units = u128::from_le_bytes(raw_16);
-                        if units > 0 {
-                            h.tbw_tb = Some((units as f64) * 512_000.0 / 1_000_000_000_000.0);
-                        }
-                    }
-                } else if cf_dict_get_subdict(dict, "IOCFPlugInTypes").is_some() {
-                    if let Some(smart) = read_nvme_smart_via_plugin(entry) {
-                        if let Some(t) = smart.temp_c {
-                            h.temp_c = Some(t);
-                        }
-                        if smart.health_pct.is_some() {
-                            h.health_pct = smart.health_pct;
-                        }
-                        if smart.written_tb.is_some() {
-                            h.tbw_tb = smart.written_tb;
-                        }
-                    }
-                }
-            }
+            let mut is_ext = false;
             if let Some(stats) = cf_dict_get_subdict(dict, "Protocol Characteristics") {
-                if h.smart_status.is_none() {
+                if let Some(loc) = cf_dict_get_string(&stats, "Physical Interconnect Location") {
+                    is_ext = loc.eq_ignore_ascii_case("External");
+                }
+                if h.smart_status.is_none() && !is_ext {
                     if let Some(s) = cf_dict_get_string(&stats, "Physical Interconnect") {
                         if s.contains("Apple Fabric") || s.contains("PCI") {
                             h.smart_status = Some(format!("{} NVMe", s));
                         }
                     }
                 }
+            } else {
+                is_ext = is_external_block_driver(entry);
+            }
+
+            if h.smart_status.is_none() && !is_ext {
+                if let Some(s) = cf_dict_get_string(dict, "SMART Status") {
+                    h.smart_status = Some(s);
+                } else if cf_dict_get_i64(dict, "NVMe SMART Capable").is_some() {
+                    h.smart_status = Some("Verified".to_string());
+                }
+            }
+
+            let need_this = if is_ext {
+                h.ext_temp_c.is_none() || h.ext_health_pct.is_none()
+            } else {
+                h.health_pct.is_none() || h.temp_c.is_none()
+            };
+            if need_this {
+                let mut found_t: Option<f32> = None;
+                let mut found_hp: Option<u8> = None;
+                let mut found_tbw: Option<f64> = None;
+                if let Some(blob) = cf_dict_get_bytes(dict, "NVMeSMARTData") {
+                    if blob.len() >= 64 {
+                        let temp_k = u16::from_le_bytes([blob[1], blob[2]]);
+                        if temp_k > 273 && temp_k < 400 {
+                            found_t = Some((temp_k as f32) - 273.15);
+                        }
+                        found_hp = Some(100u8.saturating_sub(blob[5]));
+                        let mut raw_16 = [0u8; 16];
+                        raw_16.copy_from_slice(&blob[48..64]);
+                        let units = u128::from_le_bytes(raw_16);
+                        if units > 0 {
+                            found_tbw = Some((units as f64) * 512_000.0 / 1_000_000_000_000.0);
+                        }
+                    }
+                } else if cf_dict_get_subdict(dict, "IOCFPlugInTypes").is_some() {
+                    if let Some(smart) = read_nvme_smart_via_plugin(entry) {
+                        found_t = smart.temp_c;
+                        found_hp = smart.health_pct;
+                        found_tbw = smart.written_tb;
+                    }
+                }
+                if is_ext {
+                    if h.ext_temp_c.is_none() {
+                        h.ext_temp_c = found_t;
+                    }
+                    if h.ext_health_pct.is_none() {
+                        h.ext_health_pct = found_hp;
+                    }
+                } else {
+                    if h.temp_c.is_none() {
+                        h.temp_c = found_t;
+                    }
+                    if h.health_pct.is_none() {
+                        h.health_pct = found_hp;
+                    }
+                    if h.tbw_tb.is_none() {
+                        h.tbw_tb = found_tbw;
+                    }
+                }
             }
         });
     }
 
-    // 2. Fallback to unified IOHID NAND thermal sensor reading (zero extra IOHID pass)
+    // 2. Fallback to unified IOHID NAND thermal sensor reading for internal SSD only
     if h.temp_c.is_none() {
         h.temp_c = iohid_ssd_temp;
     }
@@ -272,22 +328,62 @@ fn read_disk_capacity() -> (u64, u64) {
     (0, 0)
 }
 
-fn read_total_disk_io_bytes() -> (u64, u64) {
-    let mut total_read = 0u64;
-    let mut total_write = 0u64;
-
-    for_each_service_properties("IOBlockStorageDriver", |dict| {
-        if let Some(stats) = cf_dict_get_subdict(dict, "Statistics") {
-            if let Some(r) = cf_dict_get_i64(&stats, "Bytes (Read)") {
-                total_read = total_read.saturating_add(r.max(0) as u64);
+fn is_external_block_driver(entry: io_registry_entry_t) -> bool {
+    let mut cur = get_parent_service(entry);
+    let mut depth = 0usize;
+    let mut external = false;
+    while let Some(node) = cur {
+        if let Some(pd) = read_entry_properties(node) {
+            if let Some(pc) = cf_dict_get_subdict(&pd, "Protocol Characteristics") {
+                if let Some(loc) = cf_dict_get_string(&pc, "Physical Interconnect Location") {
+                    if loc.eq_ignore_ascii_case("External") {
+                        external = true;
+                        unsafe { IOObjectRelease(node) };
+                        break;
+                    }
+                    if loc.eq_ignore_ascii_case("Internal") {
+                        unsafe { IOObjectRelease(node) };
+                        break;
+                    }
+                }
             }
-            if let Some(w) = cf_dict_get_i64(&stats, "Bytes (Write)") {
-                total_write = total_write.saturating_add(w.max(0) as u64);
+        }
+        depth += 1;
+        let next = if depth < 6 {
+            get_parent_service(node)
+        } else {
+            None
+        };
+        unsafe { IOObjectRelease(node) };
+        cur = next;
+    }
+    external
+}
+
+fn read_split_disk_io_bytes() -> (u64, u64, u64, u64) {
+    let mut int_read = 0u64;
+    let mut int_write = 0u64;
+    let mut ext_read = 0u64;
+    let mut ext_write = 0u64;
+
+    for_each_service_entry("IOBlockStorageDriver", |entry, dict| {
+        if let Some(stats) = cf_dict_get_subdict(dict, "Statistics") {
+            let r = cf_dict_get_i64(&stats, "Bytes (Read)").unwrap_or(0).max(0) as u64;
+            let w = cf_dict_get_i64(&stats, "Bytes (Write)").unwrap_or(0).max(0) as u64;
+            if r == 0 && w == 0 {
+                return;
+            }
+            if is_external_block_driver(entry) {
+                ext_read = ext_read.saturating_add(r);
+                ext_write = ext_write.saturating_add(w);
+            } else {
+                int_read = int_read.saturating_add(r);
+                int_write = int_write.saturating_add(w);
             }
         }
     });
 
-    (total_read, total_write)
+    (int_read, int_write, ext_read, ext_write)
 }
 
 /// Scan common developer directories for large cache/build folders (fast bounded traversal).

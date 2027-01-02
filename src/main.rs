@@ -10,6 +10,7 @@
 mod cli;
 mod collectors;
 mod config;
+mod shared;
 mod state;
 mod ui;
 

@@ -1,3 +1,5 @@
 /target
 /menubar/build
+/menubar/.build
+/menubar/.swiftpm
 .DS_Store

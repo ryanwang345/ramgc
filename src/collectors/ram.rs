@@ -818,6 +818,81 @@ fn read_task_info(pid: i32) -> Option<libc::proc_taskinfo> {
     }
 }
 
+fn sample_cache_and_used_bytes() -> (u64, u64) {
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let Some(vm) = read_vm_stats64() else {
+        return (0, 0);
+    };
+    let cache = (vm.external_page_count as u64)
+        .saturating_add(vm.purgeable_count as u64)
+        .saturating_mul(page_size);
+    let app = (vm.internal_page_count as u64)
+        .saturating_sub(vm.purgeable_count as u64)
+        .saturating_mul(page_size);
+    let wired = (vm.wire_count as u64).saturating_mul(page_size);
+    let comp = (vm.compressor_page_count as u64).saturating_mul(page_size);
+    (cache, app.saturating_add(wired).saturating_add(comp))
+}
+
+/// Flush macOS disk buffer cache & purgeable memory via `/usr/sbin/purge`.
+/// Runs directly when already `root` (`sudo vitals`); otherwise prompts via native macOS Touch ID/password dialog.
+pub fn purge_memory_cache() -> crate::collectors::CachePurgeOutcome {
+    let (cache_before, used_before) = sample_cache_and_used_bytes();
+    let is_root = unsafe { libc::geteuid() } == 0;
+
+    let output = if is_root {
+        Command::new("/usr/sbin/purge").output()
+    } else {
+        Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "do shell script \"/usr/sbin/purge\" with administrator privileges",
+            ])
+            .output()
+    };
+
+    match output {
+        Ok(out) if out.status.success() => {
+            std::thread::sleep(Duration::from_millis(200));
+            let (cache_after, used_after) = sample_cache_and_used_bytes();
+            crate::collectors::CachePurgeOutcome {
+                ok: true,
+                cache_before_bytes: cache_before,
+                cache_after_bytes: cache_after,
+                used_before_bytes: used_before,
+                used_after_bytes: used_after,
+                error: None,
+            }
+        }
+        Ok(out) => {
+            let raw = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let err = if raw.contains("User canceled") || raw.contains("-128") {
+                "Cancelled by user".to_string()
+            } else if raw.is_empty() {
+                "purge failed".to_string()
+            } else {
+                raw
+            };
+            crate::collectors::CachePurgeOutcome {
+                ok: false,
+                cache_before_bytes: cache_before,
+                cache_after_bytes: cache_before,
+                used_before_bytes: used_before,
+                used_after_bytes: used_before,
+                error: Some(err),
+            }
+        }
+        Err(e) => crate::collectors::CachePurgeOutcome {
+            ok: false,
+            cache_before_bytes: cache_before,
+            cache_after_bytes: cache_before,
+            used_before_bytes: used_before,
+            used_after_bytes: used_before,
+            error: Some(format!("Failed to launch purge: {}", e)),
+        },
+    }
+}
+
 fn read_proc_cmdline(pid: i32) -> Option<String> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: libc::size_t = 0;

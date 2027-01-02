@@ -94,6 +94,10 @@ struct Cli {
     #[arg(long)]
     stream: bool,
 
+    /// Skip collecting the full process list in --stream / --json mode for ultra-low overhead
+    #[arg(long)]
+    no_procs: bool,
+
     /// Output ultra-compact single-line summary for tmux / SketchyBar / Starship
     #[arg(long)]
     status_bar: bool,
@@ -342,7 +346,7 @@ pub fn run() {
 
     if cli.stream {
         let interval_ms = cli.interval.unwrap_or(cfg.interval_ms).clamp(250, 60_000);
-        run_json_stream(interval_ms, cfg.protected_names.clone());
+        run_json_stream(interval_ms, !cli.no_procs, cfg.protected_names.clone());
         return;
     }
 
@@ -350,7 +354,7 @@ pub fn run() {
         let mut collector = SystemCollector::with_protected(cfg.protected_names.clone());
         // Wait 250ms so CPU / Disk IO / Network / VM paging deltas are real
         std::thread::sleep(Duration::from_millis(250));
-        let need_procs = cli.json || cli.once;
+        let need_procs = !cli.no_procs && (cli.json || cli.once);
         let snap = collector.sample(need_procs);
 
         if let Some(alert) = evaluate_alert(&snap, eff_alert_ram, eff_alert_temp) {
@@ -378,33 +382,43 @@ pub fn run() {
     run_tui_from_cli(&cli, &cfg);
 }
 
-fn run_json_stream(interval_ms: u64, protected_names: Vec<String>) {
+fn run_json_stream(interval_ms: u64, include_procs: bool, protected_names: Vec<String>) {
     use std::io::Write;
     use std::time::Instant;
 
     let mut collector = SystemCollector::with_protected(protected_names);
+    let mut hub = crate::shared::SharedHub::bind_default();
     let interval = Duration::from_millis(interval_ms);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let mut buf: Vec<u8> = Vec::with_capacity(32 * 1024);
+    let mut buf: Vec<u8> = Vec::with_capacity(if include_procs { 32 * 1024 } else { 4 * 1024 });
 
-    // One-time warm-up delta so the very first streamed snapshot has real CPU/IO/IOReport readings
-    std::thread::sleep(Duration::from_millis(interval_ms.min(500)));
+    // Brief warm-up delta so the very first streamed snapshot has real CPU/IO/IOReport readings
+    // without making popover open feel sluggish.
+    std::thread::sleep(Duration::from_millis(interval_ms.min(120)));
 
     loop {
         let cycle_start = Instant::now();
-        let snap = collector.sample(true);
+        let snap = collector.sample(include_procs);
         buf.clear();
         if serde_json::to_writer(&mut buf, &snap).is_ok() {
             buf.push(b'\n');
+            hub.broadcast(&buf);
             if out.write_all(&buf).is_err() || out.flush().is_err() {
                 // Reader closed the pipe (e.g. menu bar quit or restarted interval)
                 break;
             }
         }
         let elapsed = cycle_start.elapsed();
-        if let Some(remain) = interval.checked_sub(elapsed) {
-            std::thread::sleep(remain);
+        if let Some(mut remain) = interval.checked_sub(elapsed) {
+            // Wake briefly to serve newly connected TUI subscribers instantly without blocking
+            let slice = Duration::from_millis(50);
+            while remain > Duration::ZERO {
+                let s = remain.min(slice);
+                std::thread::sleep(s);
+                hub.accept_pending();
+                remain = remain.saturating_sub(s);
+            }
         }
     }
 }

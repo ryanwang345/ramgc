@@ -84,7 +84,15 @@ pub struct DiskMetrics {
     pub total_bytes: u64,
     pub read_bytes_per_sec: f64,
     pub write_bytes_per_sec: f64,
+    pub internal_read_bytes_per_sec: f64,
+    pub internal_write_bytes_per_sec: f64,
+    pub external_read_bytes_per_sec: f64,
+    pub external_write_bytes_per_sec: f64,
     pub ssd_temp_c: Option<f32>,
+    /// Real-time external SSD composite temperature in °C (native NVMe SMART plugin / registry)
+    pub external_ssd_temp_c: Option<f32>,
+    /// Real-time external SSD health percentage (0..=100)
+    pub external_ssd_health_pct: Option<u8>,
     /// Real-time NAND SSD power consumption in Watts (`AppleSMC` `PH*R` rails / Linux NVMe `hwmon`)
     pub ssd_power_watts: Option<f32>,
     pub ssd_health_pct: Option<u8>,

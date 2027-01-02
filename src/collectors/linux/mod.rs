@@ -7,7 +7,7 @@
 mod metrics;
 mod ram;
 
-pub use ram::{derive_app_group, inspect_process, scan_dev_junk, RamCollector};
+pub use ram::{derive_app_group, inspect_process, purge_memory_cache, scan_dev_junk, RamCollector};
 
 use crate::collectors::osinfo::collect_os_info;
 use crate::state::{BatteryMetrics, FanControlMode, OsInfo, SystemSnapshot};

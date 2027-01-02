@@ -212,6 +212,7 @@ pub enum UiAction {
     RamFreeze,
     RamResume,
     RamResumeAll,
+    RamPurgeCache,
     RamToggleSort,
     RamSortBy(SortMode),
     RamToggleGroup,
